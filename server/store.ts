@@ -19,9 +19,18 @@ const deliverySchema = z.object({
   at: z.number(),
 });
 
+const queuedSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  behavior: z.enum(["steer", "interrupt"]),
+  at: z.number(),
+});
+
 const stateSchema = z.object({
   version: z.literal(1),
   binding: bindingSchema.nullable(),
+  queue: z.record(z.string(), z.array(queuedSchema)).optional(),
+  sendBehavior: z.enum(["steer", "interrupt", "queue"]).optional(),
   deliveries: z.record(z.string(), deliverySchema),
   notified: z.array(z.object({ key: z.string(), at: z.number() })),
   decidedPermissions: z.record(
@@ -43,6 +52,8 @@ function trimState(state: PersistedState): PersistedState {
   return {
     version: 1,
     binding: state.binding ? { ...state.binding, pickerWorkspaceId: state.binding.pickerWorkspaceId ?? null } : null,
+    queue: state.queue,
+    sendBehavior: state.sendBehavior,
     deliveries: takeNewestRecord(state.deliveries),
     notified: state.notified.slice(-RECORD_LIMIT),
     decidedPermissions: takeNewestRecord(state.decidedPermissions),
@@ -69,8 +80,11 @@ export function createFileStore(filePath: string): Store {
       }
       const checked = stateSchema.safeParse(parsed);
       if (!checked.success) throw new StoreCorruptError(filePath, checked.error);
+      // 旧状态文件没有 queue 字段：补成空队列，不要让升级后第一次启动失败。
       return {
         ...checked.data,
+        queue: checked.data.queue ?? {},
+        sendBehavior: checked.data.sendBehavior ?? "queue",
         binding: checked.data.binding
           ? { ...checked.data.binding, pickerWorkspaceId: checked.data.binding.pickerWorkspaceId ?? null }
           : null,

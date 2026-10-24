@@ -429,7 +429,7 @@ describe("reading hierarchy", () => {
       (e) => typeof e.content === "string" && e.content.includes("/history more"),
     );
     expect(blocks).toHaveLength(1);
-    expect(blocks[0]!.content.split("\n")).toHaveLength(6);
+    expect(blocks[0]!.content.split("\n")).toHaveLength(8);
   });
 });
 

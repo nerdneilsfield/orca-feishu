@@ -218,6 +218,8 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
             "`/sessions` 选择会话",
             "`/overview` 查看 paseo 与宿主机状态",
             "`/status` 查看当前会话",
+            "`/behavior` 查看或切换忙时处置方式",
+            "`/queue` 查看排队中的消息",
             "`/history` 最近历史",
             "`/history more` 更早历史",
           ].join("\n"))] : []),

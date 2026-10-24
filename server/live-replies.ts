@@ -375,6 +375,10 @@ export function createLiveReplies(deps: {
         },
       };
     },
+    isTurnActive(s) {
+      if (!s || !scope || scope.generation !== s.generation || scope.agentId !== s.agentId) return false;
+      return turn !== null && !turn.sealed;
+    },
     waiting(s, question) {
       if (!scope || !deps.isCurrent(s) || !turn || turn.sealed) return;
       turn.view.phase = question ? "等待回答（请回 Paseo）" : "等待授权";

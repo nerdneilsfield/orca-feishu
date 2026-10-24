@@ -46,6 +46,7 @@ function setup() {
     currentScope: vi.fn(() => scope),
     isCurrentScope: (s: unknown) => s === scope,
     liveReplies: null as unknown as SessionController["liveReplies"],
+    flushQueue: vi.fn(),
     markNotified: vi.fn(async (key: string) => {
       if (notified.has(key)) return false;
       notified.add(key);

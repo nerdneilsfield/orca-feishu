@@ -73,13 +73,15 @@ class FakePaseo implements PaseoPort {
   }
   timelineCalls: TimelineReadOptions[] = [];
   timelineBehavior: (options: TimelineReadOptions) => Promise<TimelinePage> = async () => timelinePage([]);
+  /** 订阅建立后的第一次读取返回什么。用它把观测带进「正在跑」的状态。 */
+  initialPage: TimelinePage | null = null;
   async readTimeline(_agentId: string, options: TimelineReadOptions): Promise<TimelinePage> {
-    if (this.observationRead) { this.observationRead = false; return timelinePage([]); }
+    if (this.observationRead) { this.observationRead = false; return this.initialPage ?? timelinePage([]); }
     this.timelineCalls.push(options);
     return this.timelineBehavior(options);
   }
   agents = new Map<string, AgentSummary>();
-  sends: Array<{ agentId: string; text: string }> = [];
+  sends: Array<{ agentId: string; text: string; behavior?: string }> = [];
   sendQueue: SendResult[] = [];
   sendBehavior: ((agentId: string, text: string) => Promise<SendResult>) | null = null;
   refreshCalls: string[] = [];
@@ -105,8 +107,8 @@ class FakePaseo implements PaseoPort {
     if (this.refreshBehavior) return this.refreshBehavior(id);
     return this.agents.get(id) ?? null;
   }
-  async send(agentId: string, text: string): Promise<SendResult> {
-    this.sends.push({ agentId, text });
+  async send(agentId: string, text: string, behavior?: string): Promise<SendResult> {
+    this.sends.push({ agentId, text, behavior });
     if (this.sendBehavior) return this.sendBehavior(agentId, text);
     return this.sendQueue.shift() ?? { ok: true };
   }
@@ -802,6 +804,14 @@ function timelineEntry(seq: number, type: "user_message" | "assistant_message" |
   return { provider: "codex", item: { type, text: `message-${seq}` }, timestamp: "2026-10-19T10:00:00Z", seqStart: seq, seqEnd: seq, sourceSeqRanges: [{ startSeq: seq, endSeq: seq }], collapsed: [] };
 }
 
+/** 一页「正在跑」的时间线：观测据此建立未结束的轮次。 */
+function activeTurnPage(): TimelinePage {
+  return timelinePage(
+    [{ provider: "codex", turnId: "t1", timestamp: "now", seqStart: 1, seqEnd: 1, sourceSeqRanges: [], collapsed: [], item: { type: "assistant_message", text: "进展" } } as TimelinePage["entries"][number]],
+    { agent: { title: "会话", status: "running", activeTurn: { turnId: "t1" } } as TimelinePage["agent"] },
+  );
+}
+
 function timelinePage(entries: TimelinePage["entries"], over: Partial<TimelinePage> = {}): TimelinePage {
   const seqs = entries.map((e) => e.seqStart);
   return { requestId: "read", agentId: "a1", agent: null, direction: "tail", projection: "projected", epoch: "e1", reset: false, staleCursor: false, gap: false, window: { minSeq: 1, maxSeq: 500, nextSeq: 501 }, startCursor: seqs.length ? { epoch: "e1", seq: Math.min(...seqs) } : null, endCursor: seqs.length ? { epoch: "e1", seq: Math.max(...seqs) } : null, hasOlder: false, hasNewer: false, entries, error: null, ...over };
@@ -1126,5 +1136,76 @@ describe("session: /overview", () => {
     await fx.session.handleText(text({ messageId: "ov2", chatId: CHAT, text: "/overview" }));
     await new Promise((r) => setTimeout(r, 20));
     expect(fx.feishu.texts.at(-1)?.text).toContain("状态读取失败");
+  });
+});
+
+describe("queued messages", () => {
+  /** 绑定前就放好「正在跑」的初始页：观测是在绑定时建立并读取的。 */
+  async function busyFixture(): Promise<Fixture> {
+    const fx = await setup([agent({ id: "a1" })]);
+    fx.paseo.initialPage = activeTurnPage();
+    const picker = await currentPicker(fx);
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
+    await vi.waitFor(() => expect(fx.session.liveReplies.isTurnActive(fx.session.currentScope())).toBe(true));
+    return fx;
+  }
+
+  it("queues while a turn is active, sends only after the turn ends", async () => {
+    const fx = await busyFixture();
+    await fx.session.handleText(text({ messageId: "q1", text: "第一件" }));
+    await fx.session.handleText(text({ messageId: "q2", text: "第二件" }));
+    expect(fx.paseo.sends).toHaveLength(0);
+    expect(fx.feishu.texts.at(-1)?.text).toContain("已排队（第 2 条）");
+
+    const st = await createFileStore(fx.storePath).load();
+    expect(st.queue[fx.session.currentScope()!.agentId]?.map((q) => q.text)).toEqual(["第一件", "第二件"]);
+
+    // 本轮结束 → 只推第一条；剩下的留在队首等下一次。
+    const agentId = fx.session.currentScope()!.agentId;
+    fx.session.flushQueue(agentId);
+    // 出队是「发送成功之后」才落盘的，等到队列本身变了才算这次推送结束。
+    await vi.waitFor(async () => {
+      const after = await createFileStore(fx.storePath).load();
+      expect(after.queue[agentId]?.map((q) => q.text)).toEqual(["第二件"]);
+    });
+    expect(fx.paseo.sends[0]).toMatchObject({ text: "第一件" });
+  });
+
+  it("keeps the message at the head when the send fails", async () => {
+    const fx = await busyFixture();
+    await fx.session.handleText(text({ messageId: "q1", text: "别丢" }));
+    fx.paseo.sendQueue.push({ ok: false, reason: "unknown" });
+    fx.session.flushQueue(fx.session.currentScope()!.agentId);
+    await vi.waitFor(() => expect(fx.feishu.texts.at(-1)?.text).toContain("仍保留在队列中"));
+    const st = await createFileStore(fx.storePath).load();
+    expect(st.queue[fx.session.currentScope()!.agentId]?.map((q) => q.text)).toEqual(["别丢"]);
+  });
+
+  it("refuses to grow past the limit and says so", async () => {
+    const fx = await busyFixture();
+    for (let i = 0; i < 20; i++) {
+      await fx.session.handleText(text({ messageId: `q${i}`, text: `第 ${i} 条` }));
+    }
+    await fx.session.handleText(text({ messageId: "q-over", text: "超了" }));
+    expect(fx.feishu.texts.at(-1)?.text).toContain("队列已满");
+    const st = await createFileStore(fx.storePath).load();
+    expect(st.queue[fx.session.currentScope()!.agentId]).toHaveLength(20);
+  });
+
+  it("/queue shows and clears; /behavior switches how a busy agent is treated", async () => {
+    const fx = await busyFixture();
+    await fx.session.handleText(text({ messageId: "q1", text: "排队的内容" }));
+    await fx.session.handleText(text({ messageId: "c1", text: "/queue" }));
+    expect(fx.feishu.texts.at(-1)?.text).toContain("排队的内容");
+    await fx.session.handleText(text({ messageId: "c2", text: "/queue clear" }));
+    expect(fx.feishu.texts.at(-1)?.text).toContain("已清空 1 条");
+
+    await fx.session.handleText(text({ messageId: "c3", text: "/behavior steer" }));
+    expect(fx.feishu.texts.at(-1)?.text).toContain("插入");
+    // steer 下消息立刻发出，并带上插入语义。
+    await fx.session.handleText(text({ messageId: "q2", text: "插进去" }));
+    expect(fx.paseo.sends.at(-1)).toMatchObject({ agentId: fx.session.currentScope()!.agentId, text: "插进去", behavior: "steer" });
+    const st = await createFileStore(fx.storePath).load();
+    expect(st.sendBehavior).toBe("steer");
   });
 });

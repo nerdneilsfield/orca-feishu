@@ -116,6 +116,8 @@ export function registerNotifications(server: PluginServerContext, deps: Notific
     const key = `${agentId}:${turnId}`;
     const finish = session.liveReplies.seal(scope, turnId);
     if (!(await session.markNotified(key)) || !session.isCurrentScope(scope)) return;
+    // 本轮结束了，队列里的下一条可以走。放在去重之后：重复事件不该重复推进队列。
+    session.flushQueue(agentId);
     const title = event.agent.title ?? agentId.slice(0, 8);
     const phase = event.outcome.kind === "completed" ? "已完成" : event.outcome.kind === "failed" ? "失败" : "已取消";
     const rawReason = event.outcome.kind === "failed" ? event.outcome.error.message : event.outcome.kind === "canceled" ? event.outcome.reason : null;

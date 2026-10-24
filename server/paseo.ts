@@ -5,6 +5,7 @@ import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
 import { logError, logInfo } from "./log.js";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type {
+  ActiveTurnBehavior,
   AgentSummary,
   DaemonStatus,
   HostStatus,
@@ -280,7 +281,7 @@ export function createPaseoPort(
       return toAgentSummary(result.agent);
     },
 
-    async send(agentId: string, text: string): Promise<SendResult> {
+    async send(agentId: string, text: string, behavior?: ActiveTurnBehavior): Promise<SendResult> {
       if (!isConnected()) return { ok: false, reason: "not_connected" };
       const handle = client.agents.ref(agentId);
       let snapshot: PaseoAgent;
@@ -295,7 +296,7 @@ export function createPaseoPort(
       if (snapshot.archivedAt != null) return { ok: false, reason: "archived" };
       try {
         // 只发一次：不确定错误也不重试，避免重复执行。
-        await handle.send(text);
+        await handle.send(text, behavior ? { activeTurnBehavior: behavior } : undefined);
         return { ok: true };
       } catch (err) {
         console.error(

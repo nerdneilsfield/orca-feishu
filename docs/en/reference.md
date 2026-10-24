@@ -38,11 +38,13 @@ Any text outside this table is not a command. While a session is bound, the plug
 | `/sessions` | Sends the session picker card. |
 | `/overview` | Shows one status card for the Paseo daemon, the host machine, and every session. Read-only: it never changes the binding. |
 | `/status` | Shows the bound session title, short directory and current state. |
+| `/behavior` | Shows how a message is handled while the agent is busy; `/behavior queue\|steer\|interrupt` switches it. |
+| `/queue` | Lists queued messages; `/queue clear` empties the queue. |
 | `/help` | Opens local navigation, including when unbound or Paseo is offline. |
 | `/history` | Shows the latest ten user/assistant excerpts and resets the paging position. |
 | `/history more` | Shows earlier excerpts; first run `/history`. |
 
-Commands are case-sensitive; surrounding whitespace is ignored. `/sessions`, `/overview` and `/status` must be the whole message. The exact first word `/help` or `/history` is always handled locally, including invalid arguments (which return usage). `/helpful`, other provider commands such as `/compact`, and ordinary Chinese text keep the normal forwarding behavior.
+Commands are case-sensitive; surrounding whitespace is ignored. `/sessions`, `/overview` and `/status` must be the whole message. The exact first word `/help`, `/history`, `/behavior` or `/queue` is always handled locally, including invalid arguments (which return usage). `/helpful`, other provider commands such as `/compact`, and ordinary Chinese text keep the normal forwarding behavior.
 
 History uses projected SDK pages, filtering out reasoning and tools. Each command scans at most five pages of 50 entries, displays up to ten messages in sequence order, and buffers undisplayed excerpts in memory. Each excerpt is at most 1,000 characters; card text is limited to 12,000 with explicit truncation guidance to Paseo. A successful card send advances the position; failed reads or sends leave it unchanged. Switching, restarting or an invalid timeline cursor resets it. Read errors and gaps are reported separately from empty history. The menu configuration is described in [Setup](./setup.md#optional-bot-menu).
 
@@ -105,6 +107,20 @@ The channel checks callback structure and identity once. Session actions check t
 The card header turns orange when any part is degraded: unreadable daemon state, a disconnected plugin, an unavailable provider, or a session waiting on you. When the daemon cannot be reached, the card says so and shows the reason instead of silently omitting the section. The daemon read has a 5-second ceiling, and the request opens its own short-lived connection so status checks never disturb the live session.
 
 `daemon.get_status` exists only on the lower-level client, not on the public `PaseoApi`, so the plugin imports `@getpaseo/client/internal/daemon-client` for this one read. That path is documented upstream as an unsupported implementation detail; if it disappears, the status card loses the daemon section and the rest keeps working.
+
+**When the agent is already running.** `/behavior` decides what happens to a new message; the default is `queue`:
+
+| Mode | Behavior |
+| --- | --- |
+| `queue` | Store it and send it after the current turn ends. Default. |
+| `steer` | Insert it into the current turn. |
+| `interrupt` | Interrupt the current turn, then send it. |
+
+`queue` is not part of the upstream protocol: `activeTurnBehavior` only has `interrupt` and `steer`, and the desktop app's queue is its own in-memory frontend state. So the plugin owns this queue and persists it per agent in the state file, surviving a restart.
+
+One message leaves the queue per turn: each queued message gets its own turn, and the agent is never flooded. A failed send stays at the head and is retried when the next turn ends; a user's text is never silently dropped. Each agent is capped at 20 queued messages; a full queue is refused with a message rather than growing without bound.
+
+The queue advances only after a turn ends and that turn's notification has passed deduplication — a repeated `turn_ended` must not advance the queue twice.
 
 **Old cards expire.** Each new picker card increments the picker revision and records the new card's message ID. If a clicked card's message ID or revision does not match the record, the plugin answers "卡片已过期，请重新打开" (card expired; reopen it). Send `/sessions` to get a current card.
 

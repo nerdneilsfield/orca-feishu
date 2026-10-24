@@ -67,10 +67,11 @@ function makeFakeSdk(): FakeSdk {
 
 function makeSession(over: Partial<SessionController> = {}): SessionController {
   return {
-    liveReplies: { bind() {}, ensureReady: async () => true, seal: () => null, waiting() {}, close() {} },
+    liveReplies: { bind() {}, ensureReady: async () => true, seal: () => null, isTurnActive: () => false, waiting() {}, close() {} },
     handleText: vi.fn().mockResolvedValue(undefined),
     handleCardAction: vi.fn().mockResolvedValue({ toast: { type: "success", content: "ok" } }),
     resumeObservation() {},
+    flushQueue() {},
     currentScope: () => null,
     isCurrentScope: () => false,
     markNotified: vi.fn().mockResolvedValue(true),

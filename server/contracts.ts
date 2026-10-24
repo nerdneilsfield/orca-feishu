@@ -31,6 +31,8 @@ export interface LiveReplies {
   /** Failed observations retry only for explicit submissions, not startup completion. */
   ensureReady(scope: BindingScope, retryFailed?: boolean): Promise<boolean>;
   seal(scope: BindingScope, turnId: string | null): LiveFinish | null;
+  /** 该 scope 下是否还有未封口的轮次：决定新消息是排队还是直接发。 */
+  isTurnActive(scope: BindingScope | null): boolean;
   waiting(scope: BindingScope, question: boolean): void;
   close(): void;
 }
@@ -76,10 +78,35 @@ export interface PersistedState {
   notified: NotifiedMarker[];
   /** 已处理过的审批 requestId → 终态；有上限。 */
   decidedPermissions: Record<string, { decision: "allow" | "deny" | "resolved_elsewhere"; at: number }>;
+  /**
+   * 排队等本轮结束后再发的消息，按 agentId 分组、先进先出。
+   * 上游协议没有“队列”这个概念，所以队列由本插件管理并持久化。
+   */
+  queue: Record<string, QueuedMessage[]>;
+  /**
+   * agent 忙时新消息怎么处理。steer：插入当前轮次；interrupt：打断后发；
+   * queue：等本轮结束后再发。持久化，重启后保持用户的选择。
+   */
+  sendBehavior: SendBehavior;
 }
 
+/** 用户可选的消息处置方式。queue 是插件实现的，另外两个对应上游协议。 */
+export type SendBehavior = ActiveTurnBehavior | "queue";
+
+/** 一条排队中的消息。behavior 决定它真正发出时怎么插队。 */
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  behavior: ActiveTurnBehavior;
+  /** 入队时间，用于展示与排序。 */
+  at: number;
+}
+
+/** 队列长度上限：一个 agent 排太多说明用错了地方，早报错比默默堆积好。 */
+export const QUEUE_LIMIT_PER_AGENT = 20;
+
 export function emptyState(): PersistedState {
-  return { version: 1, binding: null, deliveries: {}, notified: [], decidedPermissions: {} };
+  return { version: 1, binding: null, deliveries: {}, notified: [], decidedPermissions: {}, queue: {}, sendBehavior: "queue" };
 }
 
 export interface Store {
@@ -144,6 +171,13 @@ export interface PendingPermission {
 
 export type PermissionDecision = "allow" | "deny";
 
+/**
+ * 用户对“agent 正在跑时又发来一条消息”的选择。
+ * steer：插进当前轮次继续跑；interrupt：打断当前轮次再看新消息。
+ * 上游协议只有这两个值；“排队”由本插件在本轮结束后自己发，见 session 的队列。
+ */
+export type ActiveTurnBehavior = "steer" | "interrupt";
+
 export type SendResult =
   | { ok: true }
   | { ok: false; reason: "not_connected" | "not_found" | "archived" | "rejected" }
@@ -196,7 +230,8 @@ export interface PaseoPort {
   readTimeline(agentId: string, options: TimelineReadOptions): Promise<TimelinePage>;
   /** 返回 null 表示不存在。内部必须先 refresh()。 */
   refreshAgent(agentId: string): Promise<AgentSummary | null>;
-  send(agentId: string, text: string): Promise<SendResult>;
+  /** behavior 决定 agent 忙时这条消息的处置方式，对应上游的 activeTurnBehavior。 */
+  send(agentId: string, text: string, behavior?: ActiveTurnBehavior): Promise<SendResult>;
   respondToPermission(
     agentId: string,
     requestId: string,
@@ -300,6 +335,8 @@ export interface SessionController {
   liveReplies: LiveReplies;
   /** Startup connection completion only; session remains the observation owner. */
   resumeObservation(): void;
+  /** 轮次结束时推进队列：一次只发一条，发不出去就留在队首。 */
+  flushQueue(agentId: string): void;
   currentScope(): BindingScope | null;
   isCurrentScope(scope: BindingScope): boolean;
   /** 通知/审批幂等记录。返回 true 表示首次（应当发送），false 表示已处理过。 */

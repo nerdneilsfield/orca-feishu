@@ -17,6 +17,8 @@ import type {
   WorkspaceSummary,
   ToastType,
 } from "./contracts.js";
+import { QUEUE_LIMIT_PER_AGENT } from "./contracts.js";
+import type { ActiveTurnBehavior, QueuedMessage, SendBehavior } from "./contracts.js";
 import { createLiveReplies } from "./live-replies.js";
 import { HistoryReadError, readHistory, type HistoryPosition } from "./history.js";
 import { logError, logInfo } from "./log.js";
@@ -74,6 +76,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   const liveReplies = createLiveReplies({ paseo, feishu, cards, isCurrent: isCurrentScope, invalidateHistory: () => { history = null; }, now });
+
   liveReplies.bind(currentScope());
 
   function rememberNavigation(messageId: string, chatId: string): void {
@@ -308,6 +311,122 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return work;
   }
 
+  const BEHAVIOR_LABEL: Record<SendBehavior, string> = {
+    queue: "排队（本轮结束后再发）",
+    steer: "插入（插进当前轮次继续跑）",
+    interrupt: "打断（中断当前轮次再发）",
+  };
+
+  /** /behavior 切换忙时处置方式；/queue 查看或清空队列。都是本地命令，不产生 agent turn。 */
+  async function handleQueueCommands(
+    chatId: string,
+    command: "/behavior" | "/queue",
+    args: string[],
+  ): Promise<void> {
+    if (command === "/behavior") {
+      if (args.length === 0) {
+        const lines = (Object.keys(BEHAVIOR_LABEL) as SendBehavior[])
+          .map((k) => `${k === state.sendBehavior ? "**→**" : "　"} \`${k}\` ${BEHAVIOR_LABEL[k]}`)
+          .join("\n");
+        await safeSendText(chatId, `忙时新消息的处理方式：\n${lines}\n\n用 /behavior queue|steer|interrupt 切换。`);
+        return;
+      }
+      const value = args[0];
+      if (value !== "queue" && value !== "steer" && value !== "interrupt") {
+        await safeSendText(chatId, "用法：/behavior queue|steer|interrupt");
+        return;
+      }
+      state.sendBehavior = value;
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save send behavior", err);
+      }
+      await safeSendText(chatId, `已切换为：${BEHAVIOR_LABEL[value]}`);
+      return;
+    }
+
+    const agentId = state.binding?.agentId;
+    if (!agentId) {
+      await safeSendText(chatId, "当前未绑定会话，没有队列。");
+      return;
+    }
+    if (args[0] === "clear") {
+      const removed = queuedCount(agentId);
+      delete state.queue[agentId];
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save queue clear", err);
+      }
+      await safeSendText(chatId, `已清空 ${removed} 条排队消息。`);
+      return;
+    }
+    if (args.length > 0) {
+      await safeSendText(chatId, "用法：/queue 或 /queue clear");
+      return;
+    }
+    const queue = queueFor(agentId);
+    if (queue.length === 0) {
+      await safeSendText(chatId, `队列为空。当前方式：${BEHAVIOR_LABEL[state.sendBehavior]}`);
+      return;
+    }
+    const lines = queue
+      .map((q, i) => `${i + 1}. ${q.text.replace(/\s+/g, " ").slice(0, 80)}`)
+      .join("\n");
+    await safeSendText(chatId, `排队中 ${queue.length} 条（本轮结束后逐条发送）：\n${lines}\n\n用 /queue clear 清空。`);
+  }
+
+  /** 当前绑定对应的队列（按 agentId），没有就是空数组。 */
+  function queueFor(agentId: string): QueuedMessage[] {
+    return state.queue[agentId] ?? [];
+  }
+
+  function queuedCount(agentId: string): number {
+    return queueFor(agentId).length;
+  }
+
+  async function enqueueMessage(agentId: string, text: string, behavior: ActiveTurnBehavior): Promise<{ ok: true; depth: number } | { ok: false; reason: "full" }> {
+    const list = queueFor(agentId);
+    if (list.length >= QUEUE_LIMIT_PER_AGENT) return { ok: false, reason: "full" };
+    const queue = state.queue[agentId] ?? (state.queue[agentId] = []);
+    queue.push({ id: `q-${now()}-${queue.length}`, text, behavior, at: now() });
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save queue", err, [text]);
+    }
+    return { ok: true, depth: queue.length };
+  }
+
+  /**
+   * 本轮结束后把队列里的第一条发出去，一次只发一条：
+   * 让每条排队的消息都能被单独的轮次承接，也避免一次塞爆 agent。
+   */
+  async function flushQueueOnce(agentId: string): Promise<void> {
+    const queue = state.queue[agentId];
+    if (!queue || queue.length === 0) return;
+    const next = queue[0]!;
+    const result = await paseo.send(agentId, next.text, next.behavior).catch((err: unknown) => {
+      logErr("queue flush send", err, [next.text]);
+      return { ok: false, reason: "unknown" } as SendResult;
+    });
+    if (!result.ok) {
+      // 发不出去就留在队首，下轮再试；不悄悄丢掉用户的输入。
+      logInfo("session.queue.flush.failed", { agentId: short(agentId), reason: result.reason });
+      await safeSendText(state.binding?.chatId ?? "", `排队消息发送失败（${result.reason}），仍保留在队列中。`).catch(() => undefined);
+      return;
+    }
+    queue.shift();
+    if (queue.length === 0) delete state.queue[agentId];
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save queue after flush", err);
+    }
+    logInfo("session.queue.flushed", { agentId: short(agentId), remaining: queue.length });
+  }
+
   /** 状态页：只读，不改绑定。daemon + 宿主机 + 会话三层一起看。 */
   async function sendOverview(chatId: string): Promise<void> {
     const expectedGeneration = generation;
@@ -428,6 +547,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       } else await safeSendText(msg.chatId, "用法：/history 或 /history more");
       return;
     }
+    if (first === "/behavior" || first === "/queue") {
+      await consume();
+      await handleQueueCommands(msg.chatId, first, args);
+      return;
+    }
     if (cmd === "/sessions" || cmd === "/status" || cmd === "/overview") {
       const action = cmd === "/sessions" ? "picker" : cmd === "/overview" ? "overview" : "status";
       logInfo("session.routed", { messageId: msg.messageId, action });
@@ -476,9 +600,33 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       if (targetScope && isCurrentScope(targetScope)) await safeSendText(targetChatId, "动态回复观察尚未就绪，消息未发送，请稍后重试。");
       return;
     }
+    // agent 忙的时候，按用户选的行为处理：排队，或带 steer/interrupt 立即发。
+    // 忙闲以本地观察到的 turn 为准：那也是“本轮结束”事件能对上的依据。
+    const agentBusy = liveReplies.isTurnActive(targetScope);
+    const behavior = state.sendBehavior;
+    // queue 真正发出时用 steer：那时本轮已结束，steer 等于“在当前上下文继续”。
+    const steerBehavior: ActiveTurnBehavior = "steer";
+    if (behavior === "queue" && agentBusy) {
+      const queued = await enqueueMessage(targetAgentId, body, steerBehavior);
+      if (!queued.ok) {
+        state.deliveries[msg.messageId] = { state: "rejected", at: now() };
+        await enqueueSave().catch((err) => logErr("save queue rejection", err));
+        await safeSendText(targetChatId, `队列已满（上限 ${QUEUE_LIMIT_PER_AGENT} 条），本条未加入。先发 /queue 查看或清空。`);
+        return;
+      }
+      state.deliveries[msg.messageId] = { state: "accepted", at: now() };
+      await enqueueSave().catch((err) => logErr("save queued delivery", err));
+      logInfo("session.forward.queued", { messageId: msg.messageId, agentId: short(targetAgentId), depth: queued.depth });
+      if (isCurrentScope(targetScope)) {
+        await safeSendText(targetChatId, `已排队（第 ${queued.depth} 条），本轮结束后发送。发 /queue 可查看。`);
+      }
+      return;
+    }
     let result: SendResult;
     try {
-      result = await paseo.send(targetAgentId, body);
+      // agent 空闲时没有“忙时行为”可言：不传参数，交给 daemon 的默认处置。
+      const explicit = agentBusy && behavior !== "queue" ? behavior : undefined;
+      result = explicit ? await paseo.send(targetAgentId, body, explicit) : await paseo.send(targetAgentId, body);
     } catch (err) {
       logErr(`send to ${short(targetAgentId)}`, err, [body]);
       result = { ok: false, reason: "unknown" };
@@ -794,6 +942,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   const controller: SessionController = {
     liveReplies,
+    /** 由 notifications 在轮次结束时调用：把队列里的下一条发出去。 */
+    flushQueue(agentId: string) {
+      if (!closed && paseo.isReady()) runBackground(flushQueueOnce(agentId), "queue_flush");
+    },
     resumeObservation() {
       const scope = currentScope();
       if (scope && paseo.isReady()) void liveReplies.ensureReady(scope, false);

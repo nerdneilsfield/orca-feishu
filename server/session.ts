@@ -13,6 +13,7 @@ import type {
   SendResult,
   SessionController,
   SessionDeps,
+  StatusSnapshot,
   ToastType,
 } from "./contracts.js";
 import { createLiveReplies } from "./live-replies.js";
@@ -256,9 +257,44 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return work;
   }
 
-  async function navigate(chatId: string, destination: "sessions" | "status" | "history" | "help" | "commands"): Promise<void> {
+  /** 状态页：只读，不改绑定。daemon + 宿主机 + 会话三层一起看。 */
+  async function sendOverview(chatId: string): Promise<void> {
+    const expectedGeneration = generation;
+    // listAgents 与 readStatus 互相独立，串行只是白白多等一轮。
+    let status: StatusSnapshot;
+    let agents: AgentSummary[];
+    try {
+      [status, agents] = await Promise.all([
+        paseo.readStatus(),
+        paseo.isReady()
+          ? paseo.listAgents().catch((err: unknown) => {
+              logErr("listAgents", err);
+              return [] as AgentSummary[];
+            })
+          : Promise.resolve([] as AgentSummary[]),
+      ]);
+    } catch (err) {
+      logErr("overview", err);
+      await safeSendText(chatId, "状态读取失败，请稍后重试。");
+      return;
+    }
+    if (closed || expectedGeneration !== generation) return;
+    await sendNavigationCard(
+      chatId,
+      cards.overview({
+        agents,
+        currentAgentId: state.binding?.agentId ?? null,
+        boundChatId: state.binding?.chatId ?? null,
+        status,
+      }),
+      expectedGeneration,
+    );
+  }
+
+  async function navigate(chatId: string, destination: "sessions" | "status" | "overview" | "history" | "help" | "commands"): Promise<void> {
     switch (destination) {
       case "sessions": return sendPicker(chatId);
+      case "overview": return sendOverview(chatId);
       case "status": return sendStatus(chatId);
       case "history": return sendHistory(chatId, false);
       case "help":
@@ -341,10 +377,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       } else await safeSendText(msg.chatId, "用法：/history 或 /history more");
       return;
     }
-    if (cmd === "/sessions" || cmd === "/status") {
-      logInfo("session.routed", { messageId: msg.messageId, action: cmd === "/sessions" ? "picker" : "status" });
+    if (cmd === "/sessions" || cmd === "/status" || cmd === "/overview") {
+      const action = cmd === "/sessions" ? "picker" : cmd === "/overview" ? "overview" : "status";
+      logInfo("session.routed", { messageId: msg.messageId, action });
       await consume();
-      await navigate(msg.chatId, cmd === "/sessions" ? "sessions" : "status");
+      await navigate(msg.chatId, action === "picker" ? "sessions" : action === "overview" ? "overview" : "status");
       return;
     }
     if (switching) {

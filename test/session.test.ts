@@ -15,6 +15,7 @@ import type {
   PendingPermission,
   PermissionDecision,
   SendResult,
+  StatusSnapshot,
 } from "../server/contracts.js";
 import { createFileStore } from "../server/store.js";
 import { createSession } from "../server/session.js";
@@ -31,12 +32,24 @@ function agent(over: Partial<AgentSummary> & { id: string }): AgentSummary {
     status: "idle",
     archived: false,
     lastActivityAt: 100,
+    pendingCount: 0,
     ...over,
   };
 }
 
 class FakePaseo implements PaseoPort {
   ready = true;
+  statusBehavior: (() => Promise<StatusSnapshot>) | null = null;
+  async readStatus(): Promise<StatusSnapshot> {
+    if (this.statusBehavior) return this.statusBehavior();
+    return {
+      daemon: { version: "0.13.0", serverId: "srv_test", pid: 42, startedAt: null, listen: "127.0.0.1:6767", relay: null, providers: [] },
+      daemonError: null,
+      host: { hostname: "test-host", platform: "linux", cpuCount: 4, loadAvg: [0, 0, 0], totalMemBytes: 1_000_000, freeMemBytes: 500_000, uptimeSec: 100 },
+      paseoConnected: this.ready,
+      pluginRssBytes: 1024,
+    };
+  }
   observationRead = false;
   subscriptions = 0;
   releases = 0;
@@ -121,6 +134,7 @@ class FakeFeishu implements FeishuPort {
 }
 
 const fakeCards: CardBuilders = {
+  overview: (input) => ({ kind: "overview", ...input }),
   reply: (input) => ({ kind: "reply", ...input }),
   help: (input) => ({ kind: "help", ...input }),
   history: (input) => ({ kind: "history", ...input }),
@@ -1024,4 +1038,35 @@ it("failed switch releases old observation and registers the restored binding wi
   expect(fx.paseo.releases).toBe(1);
   await fx.session.close();
   expect(fx.paseo.releases).toBe(2);
+});
+
+describe("session: /overview", () => {
+  it("shows paseo and host status without touching the binding", async () => {
+    const fx = await setup([agent({ id: "a1" })]);
+    const picker = await currentPicker(fx);
+    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    // 等切换真正落盘，否则读到的是切换前的绑定
+    await vi.waitFor(async () => {
+      const b = (await createFileStore(fx.storePath).load()).binding;
+      expect(b?.agentId).toBe("a1");
+    });
+    const before = (await createFileStore(fx.storePath).load()).binding;
+
+    await fx.session.handleText(text({ messageId: "ov1", text: "/overview" }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    const after = (await createFileStore(fx.storePath).load()).binding;
+    expect(after).toEqual(before);
+    // 状态页是本地命令，不该转发给 agent
+    expect(fx.paseo.sends).toHaveLength(0);
+    expect(JSON.stringify(fx.feishu.cards.at(-1))).toContain("overview");
+  });
+
+  it("still answers when the daemon status read fails", async () => {
+    const fx = await setup([agent({ id: "a1" })]);
+    fx.paseo.statusBehavior = async () => { throw new Error("status boom"); };
+    await fx.session.handleText(text({ messageId: "ov2", chatId: CHAT, text: "/overview" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fx.feishu.texts.at(-1)?.text).toContain("状态读取失败");
+  });
 });

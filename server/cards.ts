@@ -12,6 +12,10 @@ import type {
 
 const SCHEMA = "2.0";
 const PAGE_SIZE = 5;
+/** 总览里最多列几个空闲会话，其余交给选择卡。 */
+const OVERVIEW_IDLE_LIMIT = 8;
+/** 总览里的标题上限：一行同时要有状态、provider、目录和时间。 */
+const OVERVIEW_TITLE_LIMIT = 28;
 
 /** 审批卡按钮的去重 salt：同一请求重发新卡时按钮 value 不同，不撞 SDK 去重键。 */
 let approvalSeq = 0;
@@ -76,12 +80,13 @@ function actionRows(buttons: Array<Record<string, unknown>>): Array<Record<strin
   return rows;
 }
 
-type NavigationDestination = "sessions" | "status" | "history" | "help" | "commands";
+type NavigationDestination = "sessions" | "status" | "overview" | "history" | "help" | "commands";
 
 /** 本地导航行。不挂当前卡自己的入口：点了只会再发一张同样的卡。命令说明卡以「帮助」返回。 */
 function navigation(current: NavigationDestination): Array<Record<string, unknown>> {
   const entries: Array<[string, NavigationDestination]> = [
     ["选择会话", "sessions"],
+    ["总览", "overview"],
     ["状态", "status"],
     ["历史", "history"],
     [current === "commands" ? "帮助" : "命令说明", current === "commands" ? "help" : "commands"],
@@ -104,11 +109,11 @@ function oneLine(s: string): string {
 const SYNTHETIC_TITLE = /<(chat-history-summary|system)[^>]*>/i;
 const TITLE_LIMIT = 60;
 
-export function displayTitle(raw: string | null | undefined, fallback: string): string {
+export function displayTitle(raw: string | null | undefined, fallback: string, limit = TITLE_LIMIT): string {
   const text = oneLine(raw ?? "");
   if (!text) return fallback;
   if (SYNTHETIC_TITLE.test(text)) return fallback;
-  return text.length > TITLE_LIMIT ? `${text.slice(0, TITLE_LIMIT)}…` : text;
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 
 function formatTime(ts: number): string {
@@ -116,6 +121,22 @@ function formatTime(ts: number): string {
   const d = new Date(ts);
   const p = (n: number): string => String(n).padStart(2, "0");
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / 1024 ** i;
+  return `${value >= 10 || i === 0 ? Math.round(value) : value.toFixed(1)} ${units[i]}`;
+}
+
+function formatDuration(ms: number): string {
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec} 秒`;
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟`;
+  if (sec < 86_400) return `${Math.floor(sec / 3600)} 小时`;
+  return `${Math.floor(sec / 86_400)} 天`;
 }
 
 /** 活动时间读相对值：判断「新不新」时不需要换算日期。 */
@@ -195,7 +216,8 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
           ...(commands ? [md([
             "`/help` 打开帮助",
             "`/sessions` 选择会话",
-            "`/status` 查看状态",
+            "`/overview` 查看 paseo 与宿主机状态",
+            "`/status` 查看当前会话",
             "`/history` 最近历史",
             "`/history more` 更早历史",
           ].join("\n"))] : []),
@@ -222,6 +244,92 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       return {
         schema: SCHEMA,
         header: { title: { tag: "plain_text", content: "Paseo · 会话历史（摘录）" }, template: "grey" },
+        body: { elements },
+      };
+    },
+    overview(input) {
+      const { agents, currentAgentId, boundChatId, status } = input;
+      const { daemon, daemonError, host, paseoConnected, pluginRssBytes } = status;
+      const elements: Array<Record<string, unknown>> = [];
+
+      // ── daemon ──
+      elements.push(md("**Paseo daemon**"));
+      if (daemon === null) {
+        elements.push(md(`⚠️ 读不到状态：${oneLine(daemonError ?? "未知原因")}`));
+      } else {
+        const started = daemon.startedAt ? Date.parse(daemon.startedAt) : NaN;
+        const up = Number.isNaN(started) ? "—" : formatDuration(now() - started);
+        const down = daemon.providers.filter((p) => !p.available);
+        elements.push(md([
+          `${oneLine(daemon.version ?? "未知版本")} · pid ${daemon.pid} · 已运行 ${up}`,
+          `监听：${oneLine(daemon.listen ?? "—")}`,
+          daemon.relay?.enabled ? `中继：${oneLine(daemon.relay.endpoint)}` : "中继：未启用",
+          down.length === 0
+            ? `provider：${daemon.providers.length} 个全部可用`
+            : `provider：⚠️ ${down.map((p) => oneLine(p.provider)).join("、")} 不可用`,
+        ].join("\n")));
+        // 只有不可用时才把错误原文摊开：正常时这些是噪音。
+        for (const p of down) elements.push(md(`\`${oneLine(p.provider)}\`：${oneLine(p.error ?? "无详细信息")}`));
+      }
+      // 插件自己的连接状态和 daemon 存活是两件事：这个区别直接决定能不能发消息。
+      elements.push(md(paseoConnected ? "插件连接：已连接" : "插件连接：⚠️ 未连接，消息发不出去"));
+
+      // ── 宿主 ──
+      elements.push(md("**宿主机**"));
+      const memUsed = host.totalMemBytes - host.freeMemBytes;
+      const memPct = host.totalMemBytes > 0 ? Math.round((memUsed / host.totalMemBytes) * 100) : 0;
+      elements.push(md([
+        `${oneLine(host.hostname)} · ${oneLine(host.platform)} · ${host.cpuCount} 核`,
+        `负载：${host.loadAvg.map((v) => v.toFixed(2)).join(" / ")}（1/5/15 分钟）`,
+        `内存：${formatBytes(memUsed)} / ${formatBytes(host.totalMemBytes)}（${memPct}%）`,
+        `开机：${formatDuration(host.uptimeSec * 1000)}`,
+        `插件内存：${formatBytes(pluginRssBytes)}`,
+      ].join("\n")));
+
+      // ── 会话 ──
+      const live = agents.filter((a) => !a.archived);
+      const waiting = live.filter((a) => a.pendingCount > 0);
+      const running = live.filter((a) => a.pendingCount === 0 && a.status === "running");
+      const idle = live.filter((a) => a.pendingCount === 0 && a.status !== "running");
+      elements.push(md("**会话**"));
+      const summary = [
+        `${live.length} 个`,
+        waiting.length > 0 ? `**${waiting.length} 个待你处理**` : null,
+        running.length > 0 ? `${running.length} 个运行中` : null,
+        idle.length > 0 ? `${idle.length} 个空闲` : null,
+      ].filter(Boolean).join(" · ");
+      elements.push(md(summary));
+
+      const line = (a: AgentSummary): string => {
+        const marks: string[] = [];
+        if (a.id === currentAgentId) marks.push("**当前**");
+        if (a.pendingCount > 0) marks.push(`⚠️ 待处理 ${a.pendingCount}`);
+        else marks.push(STATUS_TEXT[a.status]);
+        marks.push(oneLine(a.provider), oneLine(a.cwdLabel), formatRelative(a.lastActivityAt, now()));
+        // 总览一行要塞下标题加四项元数据，标题必须比别处更短。
+        return `**${displayTitle(a.title, a.id.slice(0, 8), OVERVIEW_TITLE_LIMIT)}** · ${marks.join(" · ")}`;
+      };
+      // 需要你动手的必须全部列出；空闲的只取最近的几个，其余交给选择卡。
+      for (const a of waiting) elements.push(md(line(a)));
+      for (const a of [...running, ...idle].slice(0, OVERVIEW_IDLE_LIMIT)) elements.push(md(line(a)));
+      const restCount = running.length + idle.length - Math.min(running.length + idle.length, OVERVIEW_IDLE_LIMIT);
+      if (restCount > 0) elements.push(md(`另有 ${restCount} 个未展开，用「选择会话」查看。`));
+      if (live.length === 0) elements.push(md("目前没有会话。请先在 Paseo 创建会话。"));
+      if (boundChatId === null) elements.push(md("尚未绑定会话；选择会话后才能发消息。"));
+
+      elements.push(...actionRows([
+        button("刷新", { action: "navigate", destination: "overview" }, "primary"),
+        button("选择会话", { action: "navigate", destination: "sessions" }),
+      ]));
+      elements.push(...navigation("overview"));
+      // 有问题才用醒目色：待处理、daemon 读不到、provider 挂了都算。
+      const degraded = daemon === null || !paseoConnected || (daemon?.providers ?? []).some((p) => !p.available);
+      return {
+        schema: SCHEMA,
+        header: {
+          title: { tag: "plain_text", content: "Paseo · 状态" },
+          template: waiting.length > 0 || degraded ? "orange" : "grey",
+        },
         body: { elements },
       };
     },

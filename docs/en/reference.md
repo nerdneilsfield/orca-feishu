@@ -36,12 +36,13 @@ Any text outside this table is not a command. While a session is bound, the plug
 | Input | Effect |
 | --- | --- |
 | `/sessions` | Sends the session picker card. |
+| `/overview` | Shows one status card for the Paseo daemon, the host machine, and every session. Read-only: it never changes the binding. |
 | `/status` | Shows the bound session title, short directory and current state. |
 | `/help` | Opens local navigation, including when unbound or Paseo is offline. |
 | `/history` | Shows the latest ten user/assistant excerpts and resets the paging position. |
 | `/history more` | Shows earlier excerpts; first run `/history`. |
 
-Commands are case-sensitive; surrounding whitespace is ignored. `/sessions` and `/status` must be the whole message. The exact first word `/help` or `/history` is always handled locally, including invalid arguments (which return usage). `/helpful`, other provider commands such as `/compact`, and ordinary Chinese text keep the normal forwarding behavior.
+Commands are case-sensitive; surrounding whitespace is ignored. `/sessions`, `/overview` and `/status` must be the whole message. The exact first word `/help` or `/history` is always handled locally, including invalid arguments (which return usage). `/helpful`, other provider commands such as `/compact`, and ordinary Chinese text keep the normal forwarding behavior.
 
 History uses projected SDK pages, filtering out reasoning and tools. Each command scans at most five pages of 50 entries, displays up to ten messages in sequence order, and buffers undisplayed excerpts in memory. Each excerpt is at most 1,000 characters; card text is limited to 12,000 with explicit truncation guidance to Paseo. A successful card send advances the position; failed reads or sends leave it unchanged. Switching, restarting or an invalid timeline cursor resets it. Read errors and gaps are reported separately from empty history. The menu configuration is described in [Setup](./setup.md#optional-bot-menu).
 
@@ -76,8 +77,9 @@ After a message is sent to the agent, the bot replies with one of four results:
 | --- | --- | --- |
 | Session picker | Paseo · 选择会话 | One **切换** (switch) per unbound agent, a **当前** (current) label in that place for the bound agent; **上一页** (previous) and **下一页** (next); **刷新** (refresh). |
 | Current session | Paseo · 当前会话 | **选择会话** (choose session), **历史** (history), **命令说明** (commands). |
-| Help | Paseo · 帮助 | The four local navigation buttons. |
+| Help | Paseo · 帮助 | The local navigation buttons. |
 | Commands | Paseo · 命令说明 | The command list, plus **帮助** (help) and the other local navigation buttons. |
+| Status | Paseo · 状态 | **刷新** (refresh), **选择会话** (session picker), and local navigation. |
 | History | Paseo · 会话历史（摘录） | **更早** (earlier, when available), **回到最新** (latest), and local navigation. |
 | Approval request | Paseo · 审批请求 | **允许本次** (allow once) and **拒绝** (deny). |
 | Approval handled | Paseo · 审批已处理 | None. |
@@ -91,6 +93,16 @@ Each agent takes one block: a bold title, then provider, status, directory, and 
 The reply card leads with the session title and the assistant text, and closes with the last-event time. Header colour marks only states that need you: 处理中 and 正在使用工具 (working) are blue, 等待授权 and 等待回答 (needs approval or an answer) are orange, 已完成 is green, 失败 is red, and 已取消 is grey. While a turn is running with no public assistant text yet, the body reads 等待公开进展… (waiting for visible progress); a finished turn with no text reads 暂无公开助手内容 (no public assistant content).
 
 The channel checks callback structure and identity once. Session actions check the current card and binding; history paging uses the latest history card’s message ID.
+
+**Status card.** `/overview` answers "is Paseo healthy and what needs me" without touching the binding. It has three parts.
+
+- **Paseo daemon**, read through `daemon.get_status`: version, pid, uptime, listen address, relay endpoint, and provider availability. Providers are listed only when unavailable, each with its error; a healthy set is summarized as one line. The plugin's own connection state is shown separately, because "daemon alive" and "this plugin can send" are different facts.
+- **Host**, read from the machine the plugin runs on: hostname, platform, core count, 1/5/15-minute load, used and total memory, uptime, and the plugin process's own RSS.
+- **Sessions**, split into waiting for you, running, and idle. Sessions with pending approvals are always listed; idle ones stop at eight with a count for the rest.
+
+The card header turns orange when any part is degraded: unreadable daemon state, a disconnected plugin, an unavailable provider, or a session waiting on you. When the daemon cannot be reached, the card says so and shows the reason instead of silently omitting the section. The daemon read has a 5-second ceiling, and the request opens its own short-lived connection so status checks never disturb the live session.
+
+`daemon.get_status` exists only on the lower-level client, not on the public `PaseoApi`, so the plugin imports `@getpaseo/client/internal/daemon-client` for this one read. That path is documented upstream as an unsupported implementation detail; if it disappears, the status card loses the daemon section and the rest keeps working.
 
 **Old cards expire.** Each new picker card increments the picker revision and records the new card's message ID. If a clicked card's message ID or revision does not match the record, the plugin answers "卡片已过期，请重新打开" (card expired; reopen it). Send `/sessions` to get a current card.
 

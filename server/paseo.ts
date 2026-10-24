@@ -1,9 +1,14 @@
+import * as os from "node:os";
 import { createPaseoClient } from "@getpaseo/client";
 import type { PaseoAgent, PaseoClient } from "@getpaseo/client";
 import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
 import { logError, logInfo } from "./log.js";
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type {
   AgentSummary,
+  DaemonStatus,
+  HostStatus,
+  StatusSnapshot,
   ConnectablePaseoPort,
   PendingPermission,
   PermissionDecision,
@@ -16,6 +21,8 @@ const PERMISSION_SUMMARY_LIMIT = 300;
 const AGENTS_PAGE_LIMIT = 200;
 /** 分页上限：游标不自进时，无限循环会把等待中的飞书 handler 一起拖住。 */
 const AGENTS_PAGE_MAX = 20;
+/** 状态探查的上限：状态页不能因为 daemon 卡住而挂住。 */
+const STATUS_TIMEOUT_MS = 5000;
 
 /** cwd 只保留末两级目录名，不暴露完整本机路径。 */
 function cwdLabel(cwd: string): string {
@@ -34,6 +41,7 @@ function toAgentSummary(agent: PaseoAgent): AgentSummary {
     status: agent.status,
     archived: agent.archivedAt != null,
     lastActivityAt: Number.isNaN(parsed) ? 0 : parsed,
+    pendingCount: agent.pendingPermissions?.length ?? 0,
   };
 }
 
@@ -104,10 +112,62 @@ export function createPaseoPort(
     }
   }
 
+  // daemon.get_status 只存在于底层 DaemonClient，公开的 PaseoApi 不暴露它。
+  // 因此状态探查自己开一条短连接，用完立刻关，不与主连接共享生命周期。
+  async function readStatus(): Promise<StatusSnapshot> {
+    const host: HostStatus = {
+      hostname: os.hostname(),
+      platform: `${os.platform()} ${os.release()}`,
+      cpuCount: os.cpus().length,
+      loadAvg: os.loadavg() as [number, number, number],
+      totalMemBytes: os.totalmem(),
+      freeMemBytes: os.freemem(),
+      uptimeSec: os.uptime(),
+    };
+    let daemon: DaemonStatus | null = null;
+    let daemonError: string | null = null;
+    let probe: DaemonClient | null = null;
+    try {
+      probe = new DaemonClient({
+        url: config.paseoUrl,
+        clientId: `paseo-feishu-status`,
+        clientType: "cli",
+        ...(config.paseoPassword ? { password: config.paseoPassword } : {}),
+        reconnect: { enabled: false },
+      });
+      await probe.connect();
+      const raw = await probe.getDaemonStatus({ timeout: STATUS_TIMEOUT_MS });
+      daemon = {
+        version: raw.version ?? null,
+        serverId: raw.serverId,
+        pid: raw.pid,
+        startedAt: raw.startedAt ?? null,
+        listen: raw.listen ?? null,
+        relay: raw.relay ? { enabled: raw.relay.enabled, endpoint: raw.relay.endpoint } : null,
+        providers: raw.providers.map((p) => ({ provider: p.provider, available: p.available, error: p.error ?? null })),
+      };
+    } catch (err) {
+      // 状态页本身不能因为读不到状态就失败：如实报告原因。
+      daemonError = err instanceof Error ? err.message : String(err);
+      logError("paseo.status.failed", err, {}, [config.paseoPassword ?? ""]);
+    } finally {
+      if (probe) await probe.close().catch(() => undefined);
+    }
+    return {
+      daemon,
+      daemonError,
+      host,
+      paseoConnected: isConnected(),
+      pluginRssBytes: process.memoryUsage().rss,
+    };
+  }
+
   return {
     isReady(): boolean {
       return isConnected();
     },
+
+    readStatus,
 
     async connect(): Promise<void> {
       logInfo("paseo.connect.started");

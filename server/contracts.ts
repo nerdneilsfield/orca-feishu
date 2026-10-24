@@ -113,6 +113,9 @@ export interface AgentSummary {
   archived: boolean;
   /** epoch ms，用于排序。 */
   lastActivityAt: number;
+  /** 待你处理的权限/提问数量：总览用它回答“现在需要我什么”。 */
+  pendingCount: number;
+  /** 本机当前绑定的会话在渲染层标出来。 */
 }
 
 /** 只有 kind==="tool" 且恰有一个 allow 与一个 deny 动作时 mappable 才为 true。 */
@@ -134,9 +137,45 @@ export type SendResult =
   /** 请求已发出但结果不确定（超时/断线）。调用方必须标记 unknown 且不得自动重发。 */
   | { ok: false; reason: "unknown" };
 
+/** daemon 自身的运行状态，来自 daemon.get_status。 */
+export interface DaemonStatus {
+  version: string | null;
+  serverId: string;
+  pid: number;
+  startedAt: string | null;
+  listen: string | null;
+  relay: { enabled: boolean; endpoint: string } | null;
+  providers: Array<{ provider: string; available: boolean; error: string | null }>;
+}
+
+/** 宿主机状态：插件与 daemon 同机，直接读本机即可。 */
+export interface HostStatus {
+  hostname: string;
+  platform: string;
+  cpuCount: number;
+  loadAvg: [number, number, number];
+  totalMemBytes: number;
+  freeMemBytes: number;
+  uptimeSec: number;
+}
+
+/** 一屏能回答“paseo 和这台机器现在怎么样”的全部信息。 */
+export interface StatusSnapshot {
+  daemon: DaemonStatus | null;
+  /** daemon 状态读取失败的原因；null 表示读到了。 */
+  daemonError: string | null;
+  host: HostStatus;
+  /** 插件进程自己持有的 Paseo 连接状态，未必等于 daemon 是否活着。 */
+  paseoConnected: boolean;
+  /** 插件进程的内存占用：判断插件是否在膨胀。 */
+  pluginRssBytes: number;
+}
+
 export interface PaseoPort {
   /** client 当前是否已连通。未连通时所有操作应被调用方拒绝，而不是排队。 */
   isReady(): boolean;
+  /** daemon 与宿主机状态。daemon 读不到时返回 daemonError，不抛。 */
+  readStatus(): Promise<StatusSnapshot>;
   listAgents(): Promise<AgentSummary[]>;
   subscribeTimeline(agentId: string, handler: (event: TimelineEvent) => void): TimelineSubscription;
   readTimeline(agentId: string, options: TimelineReadOptions): Promise<TimelinePage>;
@@ -170,6 +209,13 @@ export interface CardBuilders {
   reply(input: ReplyView): FeishuCard;
   help(input: { commands: boolean }): FeishuCard;
   history(input: { agent: AgentSummary; messages: HistoryMessage[]; hasOlder: boolean }): FeishuCard;
+  /** 一屏状态：daemon、宿主机、所有会话。不改变绑定。 */
+  overview(input: {
+    agents: AgentSummary[];
+    currentAgentId: string | null;
+    boundChatId: string | null;
+    status: StatusSnapshot;
+  }): FeishuCard;
   picker(input: {
     agents: AgentSummary[];
     page: number;
@@ -191,7 +237,7 @@ export interface CardBuilders {
 // value 里的 agentId / requestId / revision 只是待校验的指示，不是信任凭据。
 
 export type CardAction =
-  | { action: "navigate"; destination: "sessions" | "status" | "history" | "help" | "commands" }
+  | { action: "navigate"; destination: "sessions" | "status" | "overview" | "history" | "help" | "commands" }
   | { action: "history_page"; latest: boolean }
   | { action: "select_agent"; agentId: string; pickerRevision: number }
   | { action: "refresh_agents"; pickerRevision: number }

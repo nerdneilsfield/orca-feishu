@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import type { AgentSummary } from "../server/contracts.js";
+import type { AgentSummary, StatusSnapshot } from "../server/contracts.js";
 import { excerpt } from "../server/history.js";
 import { createCardBuilders, displayTitle } from "../server/cards.js";
 
@@ -13,6 +13,7 @@ function agent(over: Partial<AgentSummary> & { id: string }): AgentSummary {
     status: "idle",
     archived: false,
     lastActivityAt: 1000,
+    pendingCount: 0,
     ...over,
   };
 }
@@ -279,16 +280,17 @@ describe("审批卡", () => {
 
 
 describe("local navigation cards", () => {
-  test("help has four local navigation buttons and commands explain forwarding", () => {
+  test("help lists the local navigation buttons and commands explain forwarding", () => {
     const help = builders.help({ commands: false });
     expect(collectButtons(help).map(callbackValue)).toEqual([
       { action: "navigate", destination: "sessions" },
+      { action: "navigate", destination: "overview" },
       { action: "navigate", destination: "status" },
       { action: "navigate", destination: "history" },
       { action: "navigate", destination: "commands" },
     ]);
     const commands = collectMarkdown(builders.help({ commands: true }));
-    for (const command of ["/help", "/sessions", "/status", "/history", "/history more"]) expect(commands).toContain(command);
+    for (const command of ["/help", "/sessions", "/overview", "/status", "/history", "/history more"]) expect(commands).toContain(command);
     expect(commands).toContain("普通文字");
   });
 
@@ -421,7 +423,7 @@ describe("reading hierarchy", () => {
       (e) => typeof e.content === "string" && e.content.includes("/history more"),
     );
     expect(blocks).toHaveLength(1);
-    expect(blocks[0]!.content.split("\n")).toHaveLength(5);
+    expect(blocks[0]!.content.split("\n")).toHaveLength(6);
   });
 });
 
@@ -452,7 +454,101 @@ describe("synthetic titles", () => {
         status: "idle",
         archived: false,
         lastActivityAt: 0,
+        pendingCount: 0,
       },
     });
   }
+});
+
+describe("status overview", () => {
+  const NOW = Date.parse("2026-10-24T12:00:00Z");
+  const at = createCardBuilders(() => NOW);
+  const status = (over: Partial<StatusSnapshot> = {}): StatusSnapshot => ({
+    daemon: {
+      version: "0.13.0", serverId: "srv_1", pid: 42, startedAt: "2026-10-20T12:00:00Z",
+      listen: "127.0.0.1:6767", relay: { enabled: true, endpoint: "relay.paseo.sh:443" },
+      providers: [{ provider: "codex", available: true, error: null }],
+    },
+    daemonError: null,
+    host: {
+      hostname: "voyager", platform: "linux 6.8", cpuCount: 12, loadAvg: [0.5, 0.4, 0.3],
+      totalMemBytes: 16 * 1024 ** 3, freeMemBytes: 8 * 1024 ** 3, uptimeSec: 3 * 86_400,
+    },
+    paseoConnected: true,
+    pluginRssBytes: 200 * 1024 ** 2,
+    ...over,
+  });
+
+  test("shows daemon, host and sessions in one card", () => {
+    const card = at.overview({
+      agents: [agent({ id: "a1", title: "修复登录", status: "running" })],
+      currentAgentId: "a1", boundChatId: "c", status: status(),
+    });
+    const text = collectMarkdown(card);
+    expect(text).toContain("Paseo daemon");
+    expect(text).toContain("0.13.0");
+    expect(text).toContain("pid 42");
+    expect(text).toContain("已运行 4 天");
+    expect(text).toContain("127.0.0.1:6767");
+    expect(text).toContain("宿主机");
+    expect(text).toContain("voyager");
+    expect(text).toContain("12 核");
+    expect(text).toContain("0.50 / 0.40 / 0.30");
+    expect(text).toContain("内存：8.0 GB / 16 GB（50%）");
+    expect(text).toContain("会话");
+    expect(text).toContain("修复登录");
+  });
+
+  test("an unreachable daemon is reported, not hidden, and turns the header orange", () => {
+    const card = at.overview({
+      agents: [], currentAgentId: null, boundChatId: null,
+      status: status({ daemon: null, daemonError: "connection refused", paseoConnected: false }),
+    });
+    const text = collectMarkdown(card);
+    expect(text).toContain("读不到状态");
+    expect(text).toContain("connection refused");
+    expect(text).toContain("插件连接：⚠️ 未连接");
+    expect((card as { header: { template: string } }).header.template).toBe("orange");
+  });
+
+  test("unavailable providers are named with their error, healthy ones are not listed", () => {
+    const card = at.overview({
+      agents: [], currentAgentId: null, boundChatId: null,
+      status: status({
+        daemon: {
+          ...status().daemon!,
+          providers: [
+            { provider: "codex", available: true, error: null },
+            { provider: "kimi", available: false, error: "binary not found" },
+          ],
+        },
+      }),
+    });
+    const text = collectMarkdown(card);
+    expect(text).toContain("kimi 不可用");
+    expect(text).toContain("binary not found");
+    // 可用的 provider 不该逐个列出：正常状态是噪音
+    expect(text).not.toContain("codex：");
+  });
+
+  test("sessions waiting for the user come first and are always listed", () => {
+    const agents = [
+      ...Array.from({ length: 10 }, (_, i) => agent({ id: `idle${i}`, title: `空闲${i}`, lastActivityAt: NOW - i * 1000 })),
+      agent({ id: "wait", title: "等我审批", pendingCount: 2, lastActivityAt: NOW - 99_000 }),
+    ];
+    const card = at.overview({ agents, currentAgentId: null, boundChatId: null, status: status() });
+    const text = collectMarkdown(card);
+    expect(text).toContain("1 个待你处理");
+    expect(text).toContain("等我审批");
+    expect(text).toContain("⚠️ 待处理 2");
+    // 空闲会话有上限，但待处理的永远不会被截掉
+    expect(text.indexOf("等我审批")).toBeGreaterThan(text.indexOf("会话"));
+    const idleShown = agents.filter((a) => a.pendingCount === 0 && text.includes(a.title)).length;
+    expect(idleShown).toBeLessThanOrEqual(8);
+  });
+
+  test("no binding is stated instead of implied", () => {
+    const text = collectMarkdown(at.overview({ agents: [], currentAgentId: null, boundChatId: null, status: status() }));
+    expect(text).toContain("尚未绑定会话");
+  });
 });

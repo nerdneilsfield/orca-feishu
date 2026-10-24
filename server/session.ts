@@ -14,6 +14,7 @@ import type {
   SessionController,
   SessionDeps,
   StatusSnapshot,
+  WorkspaceSummary,
   ToastType,
 } from "./contracts.js";
 import { createLiveReplies } from "./live-replies.js";
@@ -49,6 +50,17 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   const navigationCards = new Map<string, { generation: number; chatId: string }>();
   let history: { position: HistoryPosition; messageId: string; chatId: string } | null = null;
   let historyChain: Promise<void> = Promise.resolve();
+  // 最近一次列出的 workspace：点「展开」时直接从缓存渲染，避免在 3 秒回调里再跑一次 RPC。
+  let workspaceCache: WorkspaceSummary[] | null = null;
+  let workspaceCacheAt = 0;
+
+  function setWorkspaceCache(next: WorkspaceSummary[]): void {
+    workspaceCache = next;
+    workspaceCacheAt = now();
+  }
+
+  /** 缓存只用于即时展开；超过这个时间就重新拉，避免展示过期分组。 */
+  const WORKSPACE_CACHE_MS = 60_000;
 
   function currentScope(): BindingScope | null {
     const binding = state.binding;
@@ -140,20 +152,20 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const cardEpoch = nextCardEpoch();
     const nextRev = (state.binding?.pickerRevision ?? 0) + 1;
     const connected = paseo.isReady();
-    let agents: AgentSummary[] = [];
+    let workspaces: WorkspaceSummary[] = [];
     let ok = connected;
     if (connected) {
       try {
-        agents = await paseo.listAgents();
+        workspaces = await paseo.listWorkspaces();
       } catch (err) {
-        logErr("listAgents", err);
+        logErr("listWorkspaces", err);
         ok = false;
-        agents = [];
+        workspaces = [];
       }
     }
     if (closed || expectedGeneration !== generation || cardEpoch !== sessionCardEpoch) return;
     const currentAgentId = state.binding?.agentId ?? null;
-    const card = cards.picker({ agents, page, pickerRevision: nextRev, currentAgentId, connected: ok });
+    const card = cards.workspacePicker({ workspaces, page, pickerRevision: nextRev, currentAgentId, connected: ok });
     let messageId: string;
     try {
       messageId = await feishu.sendCard(chatId, card);
@@ -170,11 +182,50 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       bindingRevision: state.binding?.bindingRevision ?? 0,
       pickerMessageId: messageId,
       pickerRevision: nextRev,
+      pickerWorkspaceId: null,
     };
+    setWorkspaceCache(workspaces);
     try {
       await enqueueSave();
     } catch (err) {
       logErr("save picker state", err);
+    }
+  }
+
+  /**
+   * 第二层：展开某个 workspace 下的会话。缓存最近一次列举，
+   * 点「展开」时不必再问 daemon（回调只有 3 秒）。
+   */
+  async function sendSessionPicker(chatId: string, workspaceId: string, messageId: string, rev: number): Promise<void> {
+    const workspaces = workspaceCache ?? (paseo.isReady() ? await paseo.listWorkspaces().catch(() => []) : []);
+    setWorkspaceCache(workspaces);
+    if (closed || rev !== state.binding?.pickerRevision) return;
+    const workspace = workspaces.find((w) => w.id === workspaceId);
+    if (!workspace) {
+      await safeSendText(chatId, "这个 workspace 已不可用，请重新打开选择卡。");
+      return;
+    }
+    // 先画卡再记层级：层级落盘即代表这次绘制已经结束（成功或失败），
+    // 否则「刷新留在原层」可能和用户眼前那张卡不一致。
+    await paintSessionCard(
+      nextCardEpoch(),
+      messageId,
+      cards.sessionPicker({
+        workspace,
+        workspaces,
+        pickerRevision: rev,
+        currentAgentId: state.binding?.agentId ?? null,
+        connected: paseo.isReady(),
+      }),
+      generation,
+    );
+    if (state.binding && state.binding.pickerMessageId === messageId) {
+      state.binding = { ...state.binding, pickerWorkspaceId: workspaceId };
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save picker level", err);
+      }
     }
   }
 
@@ -503,6 +554,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           bindingRevision: nextBindingRev,
           pickerMessageId: evt.messageId,
           pickerRevision: nextRev,
+          pickerWorkspaceId: state.binding?.pickerWorkspaceId ?? null,
         };
         // 可观测翻转必须是原子的：绑定与 switching 在同一同步块内一起变，
         // 落盘只影响崩溃恢复，不影响当前内存路由。
@@ -545,29 +597,35 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     runBackground(
       (async () => {
         const connected = paseo.isReady();
-        let agents: AgentSummary[] = [];
+        let workspaces: WorkspaceSummary[] = [];
         let ok = connected;
         if (connected) {
           try {
-            agents = await paseo.listAgents();
+            workspaces = await paseo.listWorkspaces();
           } catch (err) {
-            logErr("listAgents", err);
+            logErr("listWorkspaces", err);
             ok = false;
-            agents = [];
+            workspaces = [];
           }
         }
         if (closed || generation !== expectedGeneration) return;
+        setWorkspaceCache(workspaces);
+        // 刷新留在用户当前那一层：在会话列表里点刷新不该被弹回 workspace 列表。
+        const openWorkspaceId = state.binding?.pickerWorkspaceId ?? null;
+        const openWorkspace = openWorkspaceId ? workspaces.find((w) => w.id === openWorkspaceId) : undefined;
         try {
           await paintSessionCard(
             cardEpoch,
             evt.messageId,
-            cards.picker({
-              agents,
-              page,
-              pickerRevision,
-              currentAgentId,
-              connected: ok,
-            }),
+            openWorkspace
+              ? cards.sessionPicker({ workspace: openWorkspace, workspaces, pickerRevision, currentAgentId, connected: ok })
+              : cards.workspacePicker({
+                  workspaces,
+                  page,
+                  pickerRevision,
+                  currentAgentId,
+                  connected: ok,
+                }),
             expectedGeneration,
           );
         } catch (err) {
@@ -661,6 +719,22 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       case "history_page":
         runBackground(sendHistory(evt.chatId, !action.latest, { ...action, messageId: evt.messageId }), "history_page");
         return toast("loading", "正在读取历史…");
+      case "select_workspace": {
+        const binding = state.binding;
+        if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== action.pickerRevision) {
+          return toast("warning", "卡片已过期，请重新打开");
+        }
+        runBackground(sendSessionPicker(evt.chatId, action.workspaceId, evt.messageId, action.pickerRevision), "select_workspace");
+        return toast("loading", "正在打开…");
+      }
+      case "back_workspaces": {
+        const binding = state.binding;
+        if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== action.pickerRevision) {
+          return toast("warning", "卡片已过期，请重新打开");
+        }
+        runBackground(sendPicker(evt.chatId), "back_workspaces");
+        return toast("loading", "正在返回…");
+      }
       case "select_agent":
         return handleSelect(evt, action.agentId, action.pickerRevision);
       case "refresh_agents":

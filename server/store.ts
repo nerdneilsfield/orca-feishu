@@ -11,6 +11,7 @@ const bindingSchema = z.object({
   bindingRevision: z.number().int().nonnegative(),
   pickerMessageId: z.string().nullable(),
   pickerRevision: z.number().int().nonnegative(),
+  pickerWorkspaceId: z.string().nullable().optional(),
 });
 
 const deliverySchema = z.object({
@@ -41,7 +42,7 @@ function takeNewestRecord<T>(
 function trimState(state: PersistedState): PersistedState {
   return {
     version: 1,
-    binding: state.binding,
+    binding: state.binding ? { ...state.binding, pickerWorkspaceId: state.binding.pickerWorkspaceId ?? null } : null,
     deliveries: takeNewestRecord(state.deliveries),
     notified: state.notified.slice(-RECORD_LIMIT),
     decidedPermissions: takeNewestRecord(state.decidedPermissions),
@@ -68,7 +69,12 @@ export function createFileStore(filePath: string): Store {
       }
       const checked = stateSchema.safeParse(parsed);
       if (!checked.success) throw new StoreCorruptError(filePath, checked.error);
-      return checked.data;
+      return {
+        ...checked.data,
+        binding: checked.data.binding
+          ? { ...checked.data.binding, pickerWorkspaceId: checked.data.binding.pickerWorkspaceId ?? null }
+          : null,
+      };
     },
 
     async save(state: PersistedState): Promise<void> {

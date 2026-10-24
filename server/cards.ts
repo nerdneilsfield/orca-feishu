@@ -333,46 +333,74 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         body: { elements },
       };
     },
-    picker(input) {
-      const { agents, page, pickerRevision, currentAgentId, connected } = input;
-      const sorted = sortAgents(agents, currentAgentId);
-      const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
+    workspacePicker(input) {
+      const { workspaces, page, pickerRevision, currentAgentId, connected } = input;
+      const totalPages = Math.max(1, Math.ceil(workspaces.length / PAGE_SIZE));
       const safePage = Math.min(Math.max(0, page), totalPages - 1);
-      const items = sorted.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
+      const items = workspaces.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
 
       const elements: Array<Record<string, unknown>> = [];
       if (!connected) elements.push(md("⚠️ Paseo 未连接，操作不可用"));
-      else if (agents.length > 0) elements.push(md(`${agents.length} 个会话`));
-      if (items.length === 0 && connected) {
-        elements.push(md("目前没有可用的已有会话。请先在 Paseo 创建会话。"));
+      else if (workspaces.length === 0) elements.push(md("目前没有 workspace。请先在 Paseo 创建。"));
+
+      for (const w of items) {
+        const total = w.agents.length;
+        const pending = w.agents.reduce((n, a) => n + a.pendingCount, 0);
+        const running = w.agents.filter((a) => a.status === "running").length;
+        const holdsCurrent = currentAgentId !== null && w.agents.some((a) => a.id === currentAgentId);
+        const meta = [
+          w.projectName || null,
+          `${total} 个会话`,
+          running > 0 ? `${running} 运行中` : null,
+          pending > 0 ? `⚠️ ${pending} 待处理` : null,
+          holdsCurrent ? "**当前**" : null,
+        ].filter(Boolean).join(" · ");
+        elements.push(splitRow(
+          md(`**${oneLine(w.name)}**\n${meta}`),
+          button("展开", { action: "select_workspace", workspaceId: w.id, pickerRevision }, "primary"),
+        ));
       }
-      for (const a of items) {
-        const isCurrent = a.id === currentAgentId;
-        const row = md(agentRow(a, now()));
-        // 同一栅格：当前会话不给按钮（点了只会重发同一张卡），但右列保留占位，否则标题会错位。
-        elements.push(
-          isCurrent
-            ? splitRow(row, md("当前"))
-            : splitRow(row, button(
-                "切换",
-                { action: "select_agent", agentId: a.id, pickerRevision },
-                "primary",
-              )),
-        );
-      }
+
       const pager: Array<Record<string, unknown>> = [];
-      if (safePage > 0) {
-        pager.push(button("上一页", { action: "page_agents", page: safePage - 1, pickerRevision }));
-      }
-      if (safePage < totalPages - 1) {
-        pager.push(button("下一页", { action: "page_agents", page: safePage + 1, pickerRevision }));
-      }
+      if (safePage > 0) pager.push(button("上一页", { action: "page_agents", page: safePage - 1, pickerRevision }));
+      if (safePage < totalPages - 1) pager.push(button("下一页", { action: "page_agents", page: safePage + 1, pickerRevision }));
       pager.push(button("刷新", { action: "refresh_agents", pickerRevision }));
-      // 页码只说明已经拿到的范围，放按钮上方一行，不占一块。
       if (totalPages > 1) elements.push(md(`第 ${safePage + 1}/${totalPages} 页`));
-      elements.push(...actionRows(pager));
+      if (pager.length > 0) elements.push(...actionRows(pager));
       elements.push(...navigation("sessions"));
 
+      return {
+        schema: SCHEMA,
+        header: {
+          title: { tag: "plain_text", content: "Paseo · 选择 workspace" },
+          template: connected ? "grey" : "orange",
+        },
+        body: { elements },
+      };
+    },
+
+    sessionPicker(input) {
+      const { workspace, workspaces, pickerRevision, currentAgentId, connected } = input;
+      const elements: Array<Record<string, unknown>> = [
+        md(`**${oneLine(workspace.name)}**${workspace.projectName ? ` · ${oneLine(workspace.projectName)}` : ""}\n${workspace.agents.length} 个会话`),
+      ];
+      if (workspace.agents.length === 0) {
+        elements.push(md("这个 workspace 下还没有会话。"));
+      }
+      for (const a of workspace.agents) {
+        const isCurrent = a.id === currentAgentId;
+        const state = a.pendingCount > 0 ? `⚠️ 待处理 ${a.pendingCount}` : STATUS_TEXT[a.status];
+        const marks = [oneLine(a.provider), state, oneLine(a.cwdLabel), formatRelative(a.lastActivityAt, now())];
+        elements.push(splitRow(
+          md(`**${displayTitle(a.title, a.id.slice(0, 8), OVERVIEW_TITLE_LIMIT)}**\n${marks.join(" · ")}`),
+          isCurrent ? md("当前") : button("切换", { action: "select_agent", agentId: a.id, pickerRevision }, "primary"),
+        ));
+      }
+      elements.push(...actionRows([
+        button("返回 workspace", { action: "back_workspaces", pickerRevision }),
+        button("刷新", { action: "refresh_agents", pickerRevision }),
+      ]));
+      elements.push(...navigation("sessions"));
       return {
         schema: SCHEMA,
         header: {

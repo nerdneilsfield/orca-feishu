@@ -43,7 +43,7 @@ describe("real startup assembly with restored session", () => {
     mocks.channel.mockReturnValue(channel as FeishuChannel); mocks.store.mockReturnValue(store);
     const cleanup = contribute({ on: vi.fn() } as unknown as Parameters<typeof contribute>[0]);
     const state = emptyState();
-    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null };
+    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null , pickerWorkspaceId: null};
     if (order === "connection first") {
       connection.resolve(); await flush();
       expect(channel.start).not.toHaveBeenCalled();
@@ -72,7 +72,7 @@ describe("real startup assembly with restored session", () => {
     const feishu = { sendCard: vi.fn(async () => "reply"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) };
     const channel = { port: feishu, start: vi.fn(async (created: SessionController) => { session = created; }), stop: vi.fn(async () => {}) };
     const state = emptyState();
-    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null };
+    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null , pickerWorkspaceId: null};
     mocks.paseo.mockReturnValue(paseo as unknown as ConnectablePaseoPort);
     mocks.channel.mockReturnValue(channel as FeishuChannel);
     mocks.store.mockReturnValue({ load: async () => state, save: vi.fn(async () => {}) } satisfies Store);

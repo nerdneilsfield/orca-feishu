@@ -212,7 +212,7 @@ describe("session observation gate", () => {
     const paseo = { isReady: () => connected, readTimeline: read, send,
       subscribeTimeline: vi.fn((_id: string, cb: typeof listener) => { listener = cb; return subscription; }) };
     const state = emptyState();
-    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerMessageId: null, pickerRevision: 0 };
+    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerMessageId: null, pickerWorkspaceId: null, pickerRevision: 0 };
     const feishu = { sendCard: vi.fn(async () => "card"), updateCard: vi.fn(async (_messageId: string, _card: FeishuCard) => {}), sendText: vi.fn(async () => {}) };
     const session = await createSession({ ownerOpenId: "owner", store: { load: async () => state, save: async () => {} }, paseo: paseo as unknown as PaseoPort, cards: createCardBuilders(), feishu });
     expect(paseo.subscribeTimeline).not.toHaveBeenCalled();

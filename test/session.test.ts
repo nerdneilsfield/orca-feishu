@@ -16,6 +16,7 @@ import type {
   PermissionDecision,
   SendResult,
   StatusSnapshot,
+  WorkspaceSummary,
 } from "../server/contracts.js";
 import { createFileStore } from "../server/store.js";
 import { createSession } from "../server/session.js";
@@ -33,6 +34,7 @@ function agent(over: Partial<AgentSummary> & { id: string }): AgentSummary {
     archived: false,
     lastActivityAt: 100,
     pendingCount: 0,
+    workspaceId: null,
     ...over,
   };
 }
@@ -40,6 +42,17 @@ function agent(over: Partial<AgentSummary> & { id: string }): AgentSummary {
 class FakePaseo implements PaseoPort {
   ready = true;
   statusBehavior: (() => Promise<StatusSnapshot>) | null = null;
+  workspacesBehavior: (() => Promise<WorkspaceSummary[]>) | null = null;
+  async listWorkspaces(): Promise<WorkspaceSummary[]> {
+    this.listCalls++;
+    if (this.workspacesBehavior) return this.workspacesBehavior();
+    const byWs = new Map<string, AgentSummary[]>();
+    for (const a of this.agents.values()) {
+      const key = a.workspaceId ?? "__orphan__";
+      byWs.set(key, [...(byWs.get(key) ?? []), a]);
+    }
+    return [...byWs.entries()].map(([id, agents]) => ({ id, name: id, projectName: "", agents }));
+  }
   async readStatus(): Promise<StatusSnapshot> {
     if (this.statusBehavior) return this.statusBehavior();
     return {
@@ -138,7 +151,8 @@ const fakeCards: CardBuilders = {
   reply: (input) => ({ kind: "reply", ...input }),
   help: (input) => ({ kind: "help", ...input }),
   history: (input) => ({ kind: "history", ...input }),
-  picker: (input) => ({ kind: "picker", ...input }) as FeishuCard,
+  workspacePicker: (input) => ({ kind: "workspacePicker", ...input }) as FeishuCard,
+  sessionPicker: (input) => ({ kind: "sessionPicker", ...input }) as FeishuCard,
   current: (input) => ({ kind: "current", agentId: input.agent.id, ...input }) as FeishuCard,
   permission: (input) => ({ kind: "permission", ...input }) as FeishuCard,
   permissionResolved: (input) => ({ kind: "resolved", ...input }) as FeishuCard,
@@ -198,11 +212,37 @@ async function currentPicker(fx: Fixture): Promise<{ messageId: string; revision
   return { messageId: b.pickerMessageId, revision: b.pickerRevision };
 }
 
-function selectAction(
+/** 第二层卡片的 id 与 revision 和第一层相同：卡片是就地更新的。 */
+type Picker = { messageId: string; revision: number };
+
+/**
+ * 选择会话要走两层：先展开目标所在的 workspace，再点那条会话。
+ * 这个 helper 把两步合起来，让各用例只关心「选了谁」。
+ */
+async function selectAction(
   fx: Fixture,
-  picker: { messageId: string; revision: number },
+  picker: Picker,
   agentId: string,
-): IncomingCardAction {
+): Promise<IncomingCardAction> {
+  const workspaces = await fx.paseo.listWorkspaces();
+  const holder = workspaces.find((w) => w.agents.some((a) => a.id === agentId));
+  if (!holder) throw new Error(`no workspace holds ${agentId}`);
+  // 展开前后各记一次写入数：展开自己会画一次卡，而用例关心的是「选会话」那一次。
+  const before = fx.feishu.updates.length;
+  const expanded = await fx.session.handleCardAction({
+    messageId: picker.messageId,
+    chatId: CHAT,
+    action: { action: "select_workspace", workspaceId: holder.id, pickerRevision: picker.revision },
+  });
+  if (expanded.toast.type !== "loading") throw new Error(`expand failed: ${expanded.toast.content}`);
+  // 层级落盘发生在画卡之后：等它，就等于等这次展开的卡片写入结束。
+  await vi.waitFor(async () => {
+    const level = (await createFileStore(fx.storePath).load()).binding?.pickerWorkspaceId ?? null;
+    expect(level).toBe(holder.id);
+  });
+  // 展开是这次点击的第一步，不是用例关心的那一次更新：把它移出记录，
+  // 后面的断言仍然可以按「选一次会话 = 一次卡片更新」来读。
+  if (fx.feishu.updates.length > before) fx.feishu.updates.pop();
   return {
     messageId: picker.messageId,
     chatId: CHAT,
@@ -226,7 +266,7 @@ describe("session: text routing (A01/A03/A10/A13)", () => {
   it("A03: bound text forwards original text to the bound agent id", async () => {
     const fx = await setup([agent({ id: "a1" }), agent({ id: "a2" })]);
     const picker = await currentPicker(fx);
-    const res = await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    const res = await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     expect(res.toast.type).toBe("loading");
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     // fake 里没有 create 方法：绑定前后 agent 数量不变是结构保证，这里断言无 send 外调用。
@@ -240,7 +280,7 @@ describe("session: text routing (A01/A03/A10/A13)", () => {
   it("sends to the snapshot agent even if binding changes mid-send", async () => {
     const fx = await setup([agent({ id: "a1" }), agent({ id: "a2" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
 
     let release!: (v: SendResult) => void;
@@ -251,7 +291,7 @@ describe("session: text routing (A01/A03/A10/A13)", () => {
     await fx.session.handleText(text({ messageId: "m-picker2", text: "/sessions" }));
     const st = await createFileStore(fx.storePath).load();
     const cur = { messageId: st.binding?.pickerMessageId ?? "", revision: st.binding?.pickerRevision ?? 0 };
-    await fx.session.handleCardAction(selectAction(fx, cur, "a2"));
+    await fx.session.handleCardAction(await selectAction(fx, cur, "a2"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a2"));
     release({ ok: true });
     await inFlight;
@@ -263,7 +303,7 @@ describe("session: text routing (A01/A03/A10/A13)", () => {
     const picker = await currentPicker(fx);
     let release!: (v: AgentSummary | null) => void;
     fx.paseo.refreshBehavior = () => new Promise<AgentSummary | null>((res) => void (release = res));
-    const res = await fx.session.handleCardAction(selectAction(fx, picker, "a2"));
+    const res = await fx.session.handleCardAction(await selectAction(fx, picker, "a2"));
     expect(res.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.paseo.refreshCalls).toHaveLength(1));
 
@@ -281,7 +321,7 @@ describe("session: text routing (A01/A03/A10/A13)", () => {
     await fx.session.handleText(text({ messageId: "m-first", text: "不该发出去" }));
     await fx.session.handleText(text({ messageId: "m-cmd", text: "/status" }));
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
 
     // 飞书重投同一批 messageId。
@@ -298,7 +338,7 @@ describe("session: text routing (A01/A03/A10/A13)", () => {
   it("A13: duplicate messageId never re-sends", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     const m = text({ messageId: "m-dup", text: "once" });
     await fx.session.handleText(m);
@@ -314,7 +354,7 @@ describe("session: text routing (A01/A03/A10/A13)", () => {
     await fx.session.handleText(text({ messageId: "c2", text: "/status" }));
     expect(fx.feishu.texts.at(-1)?.text).toContain("未绑定");
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     await fx.session.handleText(text({ messageId: "c3", text: "/status" }));
     const statusCard = fx.feishu.cards.at(-1)!.card;
@@ -331,7 +371,7 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
     const fx = await setup([agent({ id: "relay", status: "running", title: "KVMux · Relay 审阅" })]);
     const picker = await currentPicker(fx);
     const revBefore = (await createFileStore(fx.storePath).load()).binding?.bindingRevision ?? 0;
-    await fx.session.handleCardAction(selectAction(fx, picker, "relay"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "relay"));
     // updateCard 发生在落盘之后，等它即等切换完全持久化。
     await vi.waitFor(() => expect(fx.feishu.updates).toHaveLength(1));
     expect((fx.session.currentScope()?.agentId ?? null)).toBe("relay");
@@ -346,7 +386,7 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
   it("A08: repeat click on the bound agent is idempotent with zero side effects", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect(fx.feishu.updates).toHaveLength(1));
     const rev = (await createFileStore(fx.storePath).load()).binding?.bindingRevision;
     const updatesBefore = fx.feishu.updates.length;
@@ -369,10 +409,14 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
   it("A09: stale pickerRevision is rejected without changing binding", async () => {
     const fx = await setup([agent({ id: "a1" }), agent({ id: "a2" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
-    // 旧卡片（旧 revision + 旧 messageId）再次点击。
-    const res = await fx.session.handleCardAction(selectAction(fx, picker, "a2"));
+    // 旧卡片（旧 revision + 旧 messageId）再次点击：第一层展开就该被拒。
+    const res = await fx.session.handleCardAction({
+      messageId: picker.messageId,
+      chatId: CHAT,
+      action: { action: "select_workspace", workspaceId: "w", pickerRevision: picker.revision },
+    });
     expect(res.toast.content).toContain("卡片已过期");
     expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1");
     expect(fx.paseo.refreshCalls).toHaveLength(1);
@@ -383,8 +427,8 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
     const picker = await currentPicker(fx);
     let release!: (v: AgentSummary | null) => void;
     fx.paseo.refreshBehavior = () => new Promise<AgentSummary | null>((res) => void (release = res));
-    const r1 = await fx.session.handleCardAction(selectAction(fx, picker, "a2"));
-    const r2 = await fx.session.handleCardAction(selectAction(fx, picker, "a2"));
+    const r1 = await fx.session.handleCardAction(await selectAction(fx, picker, "a2"));
+    const r2 = await fx.session.handleCardAction(await selectAction(fx, picker, "a2"));
     expect(r1.toast.type).toBe("loading");
     expect(r2.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.paseo.refreshCalls).toHaveLength(1));
@@ -397,10 +441,10 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
     const fx = await setup([]);
     await fx.session.handleText(text({ messageId: "m-empty", text: "hi" }));
     const pickerCard = fx.feishu.cards[0]?.card as unknown as {
-      agents: AgentSummary[];
+      workspaces: WorkspaceSummary[];
       connected: boolean;
     };
-    expect(pickerCard.agents).toHaveLength(0);
+    expect(pickerCard.workspaces).toHaveLength(0);
     expect(pickerCard.connected).toBe(true);
 
     const fx2 = await setup([
@@ -408,13 +452,13 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
       agent({ id: "resumable", status: "closed" }),
     ]);
     const picker2 = await currentPicker(fx2);
-    const bad = await fx2.session.handleCardAction(selectAction(fx2, picker2, "gone"));
+    const bad = await fx2.session.handleCardAction(await selectAction(fx2, picker2, "gone"));
     expect(bad.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx2.feishu.texts.length).toBeGreaterThan(0));
     expect(fx2.feishu.texts.at(-1)?.text).toContain("未切换");
     expect((fx2.session.currentScope()?.agentId ?? null)).toBeNull();
 
-    const ok = await fx2.session.handleCardAction(selectAction(fx2, picker2, "resumable"));
+    const ok = await fx2.session.handleCardAction(await selectAction(fx2, picker2, "resumable"));
     expect(ok.toast.type).toBe("loading");
     await vi.waitFor(() => expect((fx2.session.currentScope()?.agentId ?? null)).toBe("resumable"));
   });
@@ -422,14 +466,18 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
   it("missing agent cannot bind and keeps prior binding", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect(fx.feishu.updates).toHaveLength(1));
     const st = await createFileStore(fx.storePath).load();
     const cur = {
       messageId: st.binding?.pickerMessageId ?? "",
       revision: st.binding?.pickerRevision ?? 0,
     };
-    const res = await fx.session.handleCardAction(selectAction(fx, cur, "nope"));
+    const res = await fx.session.handleCardAction({
+      messageId: cur.messageId,
+      chatId: CHAT,
+      action: { action: "select_agent", agentId: "nope", pickerRevision: cur.revision },
+    });
     expect(res.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.feishu.texts.length).toBeGreaterThan(0));
     expect(fx.feishu.texts.at(-1)?.text).toContain("未切换");
@@ -439,8 +487,9 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
   it("updateCard failure does not roll back a saved binding", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
+    const action = await selectAction(fx, picker, "a1");
     fx.feishu.failUpdate = true;
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(action);
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     // updateCard 失败后的文字确认发生在落盘之后，等它即等绑定已持久化。
     await vi.waitFor(() => expect(fx.feishu.texts.length).toBeGreaterThan(0));
@@ -450,11 +499,12 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
     expect(fx.feishu.texts.at(-1)?.text).toContain("卡片更新失败");
   });
 
-  it("refresh returns before listAgents settles so the card callback is not held", async () => {
+  it("refresh returns before listWorkspaces settles so the card callback is not held", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    let release!: (agents: AgentSummary[]) => void;
-    fx.paseo.listAgents = () =>
+    const real = fx.paseo.listWorkspaces.bind(fx.paseo);
+    let release!: (workspaces: WorkspaceSummary[]) => void;
+    fx.paseo.listWorkspaces = () =>
       new Promise((resolve) => {
         release = resolve;
       });
@@ -468,15 +518,17 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
       new Promise((resolve) => setTimeout(() => resolve("held"), 200)),
     ]);
     expect(raced).toBe("loading");
-    release([...fx.paseo.agents.values()]);
+    fx.paseo.listWorkspaces = real;
+    release(await real());
     await pending;
   });
 
   it("a slow refresh cannot paint the picker over a selection that already landed", async () => {
     const fx = await setup([agent({ id: "a1", title: "Relay" })]);
     const picker = await currentPicker(fx);
-    let release!: (agents: AgentSummary[]) => void;
-    fx.paseo.listAgents = () =>
+    const real = fx.paseo.listWorkspaces.bind(fx.paseo);
+    let release!: (workspaces: WorkspaceSummary[]) => void;
+    fx.paseo.listWorkspaces = () =>
       new Promise((resolve) => {
         release = resolve;
       });
@@ -486,17 +538,18 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
       action: { action: "refresh_agents", pickerRevision: picker.revision },
     });
     expect((await pending).toast.type).toBe("loading");
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    fx.paseo.listWorkspaces = real;
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     await vi.waitFor(() =>
       expect((fx.feishu.updates.at(-1)?.card as { kind: string }).kind).toBe("current"),
     );
-    release([agent({ id: "a1", title: "Relay" })]);
+    release(await real());
     await new Promise((r) => setTimeout(r, 30));
     expect((fx.feishu.updates.at(-1)?.card as { kind: string }).kind).toBe("current");
   });
 
-  it("refresh_agents re-list fresh and update the card; offline card when disconnected", async () => {
+  it("refresh re-lists fresh and updates the card; offline card when disconnected", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
     fx.paseo.agents.set("a2", agent({ id: "a2" }));
@@ -508,8 +561,9 @@ describe("session: switching (A02/A04/A08/A09/A15)", () => {
     expect(res.toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.feishu.updates.length).toBeGreaterThan(0));
     expect(fx.paseo.listCalls).toBeGreaterThan(0);
-    const card = fx.feishu.updates.at(-1)?.card as unknown as { agents: AgentSummary[] };
-    expect(card.agents.map((a) => a.id)).toContain("a2");
+    const card = fx.feishu.updates.at(-1)?.card as unknown as { workspaces: WorkspaceSummary[] };
+    const ids = card.workspaces.flatMap((w) => w.agents.map((a) => a.id));
+    expect(ids).toContain("a2");
 
     fx.paseo.ready = false;
     const off = await fx.session.handleCardAction({
@@ -532,7 +586,7 @@ describe("session: send outcomes + readiness", () => {
   it("unknown send result is recorded once, never retried", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     fx.paseo.sendQueue.push({ ok: false, reason: "unknown" });
     await fx.session.handleText(text({ messageId: "m-u", text: "risky" }));
@@ -548,7 +602,7 @@ describe("session: send outcomes + readiness", () => {
   it("not_found / archived / rejected map to rejected with reselect guidance", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     fx.paseo.sendQueue.push({ ok: false, reason: "archived" });
     await fx.session.handleText(text({ messageId: "m-a", text: "x" }));
@@ -563,7 +617,7 @@ describe("session: send outcomes + readiness", () => {
   it("not-ready paseo rejects text without queueing", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     fx.paseo.ready = false;
     await fx.session.handleText(text({ messageId: "m-off", text: "queued?" }));
@@ -591,7 +645,7 @@ describe("session: permissions (A07)", () => {
   async function boundWithPending(): Promise<Fixture> {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     fx.paseo.pendings.set("a1", [perm]);
     return fx;
@@ -709,7 +763,7 @@ describe("session: persistence + lifecycle (A12)", () => {
   it("A12: restart restores binding and keeps forwarding", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     await fx.session.close();
 
@@ -735,7 +789,7 @@ describe("session: persistence + lifecycle (A12)", () => {
   it("close stops new work and resolves within budget", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1"));
     await fx.session.close();
     await fx.session.handleText(text({ messageId: "m-late", text: "late" }));
@@ -756,7 +810,7 @@ function timelinePage(entries: TimelinePage["entries"], over: Partial<TimelinePa
 async function boundFixture(): Promise<Fixture> {
   const fx = await setup([agent({ id: "a1" }), agent({ id: "a2" })]);
   const picker = await currentPicker(fx);
-  await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+  await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
   await vi.waitFor(() => expect(fx.feishu.updates).toHaveLength(1));
   return fx;
 }
@@ -918,7 +972,7 @@ describe("local navigation and history", () => {
     if (operation === "switch") {
       await fx.session.handleText(text({ text: "/sessions" }));
       const card = fx.feishu.cards.at(-1)!.card;
-      await fx.session.handleCardAction(selectAction(fx, { messageId: `picker-${fx.feishu.seq}`, revision: card.pickerRevision as number }, "a2"));
+      await fx.session.handleCardAction(await selectAction(fx, { messageId: `picker-${fx.feishu.seq}`, revision: card.pickerRevision as number }, "a2"));
       await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a2"));
     } else await fx.session.close();
     expect(fx.session.isCurrentScope(scope)).toBe(false);
@@ -945,16 +999,16 @@ describe("local navigation and history", () => {
     fx.paseo.refreshBehavior = (id) => id === "a1" ? gate.promise : Promise.resolve(fx.paseo.agents.get(id) ?? null);
     const status = fx.session.handleText(text({ text: "/status" }));
     await vi.waitFor(() => expect(fx.paseo.refreshCalls.filter((id) => id === "a1").length).toBeGreaterThan(1));
-    const listGate = deferred<AgentSummary[]>();
-    const list = vi.spyOn(fx.paseo, "listAgents").mockReturnValueOnce(listGate.promise);
+    const listGate = deferred<WorkspaceSummary[]>();
+    const list = vi.spyOn(fx.paseo, "listWorkspaces").mockReturnValueOnce(listGate.promise);
     const picker = fx.session.handleText(text({ text: "/sessions" }));
     await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1));
     const st = await createFileStore(fx.storePath).load();
-    await fx.session.handleCardAction(selectAction(fx, { messageId: st.binding!.pickerMessageId!, revision: st.binding!.pickerRevision }, "a2"));
+    await fx.session.handleCardAction(await selectAction(fx, { messageId: st.binding!.pickerMessageId!, revision: st.binding!.pickerRevision }, "a2"));
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a2"));
     const count = fx.feishu.cards.length;
     gate.resolve(agent({ id: "a1", title: "stale title" }));
-    listGate.resolve([agent({ id: "a1" })]);
+    listGate.resolve([{ id: "__orphan__", name: "w", projectName: "", agents: [agent({ id: "a1" })] }]);
     await Promise.all([status, picker]);
     expect(fx.feishu.cards).toHaveLength(count);
     expect(fx.session.currentScope()!.agentId).toBe("a2");
@@ -1030,7 +1084,11 @@ it("failed switch releases old observation and registers the restored binding wi
   const fx = await boundFixture();
   const oldScope = fx.session.currentScope()!;
   const binding = (await createFileStore(fx.storePath).load()).binding!;
-  await fx.session.handleCardAction(selectAction(fx, { messageId: binding.pickerMessageId!, revision: binding.pickerRevision }, "missing"));
+  await fx.session.handleCardAction({
+    messageId: binding.pickerMessageId!,
+    chatId: CHAT,
+    action: { action: "select_agent", agentId: "missing", pickerRevision: binding.pickerRevision },
+  });
   await vi.waitFor(() => expect(fx.feishu.texts.at(-1)?.text).toContain("未切换"));
   expect((fx.session.currentScope()?.agentId ?? null)).toBe("a1");
   expect(fx.session.isCurrentScope(oldScope)).toBe(false);
@@ -1044,7 +1102,7 @@ describe("session: /overview", () => {
   it("shows paseo and host status without touching the binding", async () => {
     const fx = await setup([agent({ id: "a1" })]);
     const picker = await currentPicker(fx);
-    await fx.session.handleCardAction(selectAction(fx, picker, "a1"));
+    await fx.session.handleCardAction(await selectAction(fx, picker, "a1"));
     // 等切换真正落盘，否则读到的是切换前的绑定
     await vi.waitFor(async () => {
       const b = (await createFileStore(fx.storePath).load()).binding;

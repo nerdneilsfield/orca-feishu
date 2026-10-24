@@ -32,6 +32,15 @@ const cardActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("navigate"), destination: z.enum(["sessions", "status", "overview", "history", "help", "commands"]) }),
   z.object({ action: z.literal("history_page"), latest: z.boolean() }),
   z.object({
+    action: z.literal("select_workspace"),
+    workspaceId: z.string().min(1),
+    pickerRevision: z.number().int(),
+  }),
+  z.object({
+    action: z.literal("back_workspaces"),
+    pickerRevision: z.number().int(),
+  }),
+  z.object({
     action: z.literal("select_agent"),
     agentId: z.string().min(1),
     pickerRevision: z.number().int(),

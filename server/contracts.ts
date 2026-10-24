@@ -50,6 +50,8 @@ export interface Binding {
   pickerMessageId: string | null;
   /** 每次发出新的选择卡 +1；旧版本卡片的点击一律拒绝。 */
   pickerRevision: number;
+  /** 选择卡当前停在哪一层：null = workspace 列表，否则是展开中的 workspace。刷新时留在原层。 */
+  pickerWorkspaceId: string | null;
 }
 
 /** claimed: 已占位未发送；accepted: Paseo 已受理；rejected: Paseo 明确拒绝；unknown: 结果不确定，禁止自动重发。 */
@@ -115,7 +117,18 @@ export interface AgentSummary {
   lastActivityAt: number;
   /** 待你处理的权限/提问数量：总览用它回答“现在需要我什么”。 */
   pendingCount: number;
-  /** 本机当前绑定的会话在渲染层标出来。 */
+  /** 所属 workspace；null 表示旧版 daemon 没给或该 agent 不属于任何 workspace。 */
+  workspaceId: string | null;
+}
+
+/** 一个 workspace（Paseo 的工作区）以及它下面的会话。 */
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  /** project 名，用来区分同名 workspace。 */
+  projectName: string;
+  /** 该 workspace 下的非归档会话。 */
+  agents: AgentSummary[];
 }
 
 /** 只有 kind==="tool" 且恰有一个 allow 与一个 deny 动作时 mappable 才为 true。 */
@@ -177,6 +190,8 @@ export interface PaseoPort {
   /** daemon 与宿主机状态。daemon 读不到时返回 daemonError，不抛。 */
   readStatus(): Promise<StatusSnapshot>;
   listAgents(): Promise<AgentSummary[]>;
+  /** 按 project/workspace 分组列出会话。排序与分组由实现决定，渲染层不再重排。 */
+  listWorkspaces(): Promise<WorkspaceSummary[]>;
   subscribeTimeline(agentId: string, handler: (event: TimelineEvent) => void): TimelineSubscription;
   readTimeline(agentId: string, options: TimelineReadOptions): Promise<TimelinePage>;
   /** 返回 null 表示不存在。内部必须先 refresh()。 */
@@ -216,9 +231,18 @@ export interface CardBuilders {
     boundChatId: string | null;
     status: StatusSnapshot;
   }): FeishuCard;
-  picker(input: {
-    agents: AgentSummary[];
+  /** 第一层：选 workspace。 */
+  workspacePicker(input: {
+    workspaces: WorkspaceSummary[];
     page: number;
+    pickerRevision: number;
+    currentAgentId: string | null;
+    connected: boolean;
+  }): FeishuCard;
+  /** 第二层：某个 workspace 下的会话。 */
+  sessionPicker(input: {
+    workspace: WorkspaceSummary;
+    workspaces: WorkspaceSummary[];
     pickerRevision: number;
     currentAgentId: string | null;
     connected: boolean;
@@ -239,6 +263,8 @@ export interface CardBuilders {
 export type CardAction =
   | { action: "navigate"; destination: "sessions" | "status" | "overview" | "history" | "help" | "commands" }
   | { action: "history_page"; latest: boolean }
+  | { action: "select_workspace"; workspaceId: string; pickerRevision: number }
+  | { action: "back_workspaces"; pickerRevision: number }
   | { action: "select_agent"; agentId: string; pickerRevision: number }
   | { action: "refresh_agents"; pickerRevision: number }
   | { action: "page_agents"; page: number; pickerRevision: number }

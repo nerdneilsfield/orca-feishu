@@ -38,6 +38,7 @@ describe("createFileStore", () => {
       bindingRevision: 3,
       pickerMessageId: "mid-1",
       pickerRevision: 2,
+      pickerWorkspaceId: "w1",
     };
     s.deliveries["m1"] = { state: "accepted", at: 7 };
     await store.save(s);
@@ -84,6 +85,7 @@ describe("createFileStore", () => {
       bindingRevision: 1,
       pickerMessageId: null,
       pickerRevision: 1,
+      pickerWorkspaceId: null,
     };
     await store.save(first);
 

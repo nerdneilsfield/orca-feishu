@@ -9,6 +9,7 @@ import type {
   DaemonStatus,
   HostStatus,
   StatusSnapshot,
+  WorkspaceSummary,
   ConnectablePaseoPort,
   PendingPermission,
   PermissionDecision,
@@ -23,6 +24,8 @@ const AGENTS_PAGE_LIMIT = 200;
 const AGENTS_PAGE_MAX = 20;
 /** 状态探查的上限：状态页不能因为 daemon 卡住而挂住。 */
 const STATUS_TIMEOUT_MS = 5000;
+/** 不属于任何 workspace 的会话归到这个伪 workspace 下，避免它们在选择卡里消失。 */
+export const ORPHAN_WORKSPACE_ID = "__orphan__";
 
 /** cwd 只保留末两级目录名，不暴露完整本机路径。 */
 function cwdLabel(cwd: string): string {
@@ -42,6 +45,7 @@ function toAgentSummary(agent: PaseoAgent): AgentSummary {
     archived: agent.archivedAt != null,
     lastActivityAt: Number.isNaN(parsed) ? 0 : parsed,
     pendingCount: agent.pendingPermissions?.length ?? 0,
+    workspaceId: agent.workspaceId ?? null,
   };
 }
 
@@ -162,6 +166,30 @@ export function createPaseoPort(
     };
   }
 
+  async function listAgentsImpl(): Promise<AgentSummary[]> {
+    ensureReady();
+    const out: AgentSummary[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    for (;;) {
+      const page = await client.agents.list(
+        cursor
+          ? { page: { limit: AGENTS_PAGE_LIMIT, cursor } }
+          : { page: { limit: AGENTS_PAGE_LIMIT } },
+      );
+      for (const entry of page.entries) {
+        if (entry.agent.archivedAt != null) continue;
+        out.push(toAgentSummary(entry.agent));
+      }
+      // 游标不前进或返回异常多页就不该继续转：调用方在飞书 handler 里等它。
+      if (!page.pageInfo.hasMore || !page.pageInfo.nextCursor) break;
+      if (page.pageInfo.nextCursor === cursor) break;
+      if (++pages >= AGENTS_PAGE_MAX) break;
+      cursor = page.pageInfo.nextCursor;
+    }
+    return out;
+  }
+
   return {
     isReady(): boolean {
       return isConnected();
@@ -191,29 +219,58 @@ export function createPaseoPort(
       return client.agents.ref(agentId).timeline.refetch(options);
     },
 
-    async listAgents(): Promise<AgentSummary[]> {
+    /**
+     * 按 workspace 分组：飞书侧先选 workspace 再选会话，与桌面端的层级一致。
+     * 排序按“最近活动”，空 workspace 用 workspace 自己的 activityAt 参与排序。
+     */
+    async listWorkspaces(): Promise<WorkspaceSummary[]> {
       ensureReady();
-      const out: AgentSummary[] = [];
-      let cursor: string | undefined;
-      let pages = 0;
-      for (;;) {
-        const page = await client.agents.list(
-          cursor
-            ? { page: { limit: AGENTS_PAGE_LIMIT, cursor } }
-            : { page: { limit: AGENTS_PAGE_LIMIT } },
-        );
-        for (const entry of page.entries) {
-          if (entry.agent.archivedAt != null) continue;
-          out.push(toAgentSummary(entry.agent));
-        }
-        // 游标不前进或返回异常多页就不该继续转：调用方在飞书 handler 里等它。
-        if (!page.pageInfo.hasMore || !page.pageInfo.nextCursor) break;
-        if (page.pageInfo.nextCursor === cursor) break;
-        if (++pages >= AGENTS_PAGE_MAX) break;
-        cursor = page.pageInfo.nextCursor;
+      const [workspaces, agents] = await Promise.all([
+        client.workspaces.list(),
+        listAgentsImpl(),
+      ]).catch(() => [null, [] as AgentSummary[]] as const);
+      if (workspaces === null) return [];
+      const byWorkspace = new Map<string, AgentSummary[]>();
+      const orphans: AgentSummary[] = [];
+      for (const agent of agents) {
+        if (agent.workspaceId === null) { orphans.push(agent); continue; }
+        const list = byWorkspace.get(agent.workspaceId);
+        if (list) list.push(agent);
+        else byWorkspace.set(agent.workspaceId, [agent]);
       }
-      return out;
+      const out: WorkspaceSummary[] = [];
+      for (const w of workspaces.entries) {
+        const own = byWorkspace.get(w.id) ?? [];
+        out.push({
+          id: w.id,
+          name: w.name ?? w.title ?? w.id.slice(0, 12),
+          projectName: w.projectDisplayName ?? "",
+          agents: own,
+        });
+        byWorkspace.delete(w.id);
+      }
+      // daemon 没列到的 workspace id 也不能丢会话：挂一个占位组，用目录名兜底。
+      for (const [workspaceId, own] of byWorkspace) {
+        out.push({
+          id: workspaceId,
+          name: own[0]?.cwdLabel ?? workspaceId.slice(0, 12),
+          projectName: "",
+          agents: own,
+        });
+      }
+      if (orphans.length > 0) {
+        out.push({ id: ORPHAN_WORKSPACE_ID, name: "未归属 workspace", projectName: "", agents: orphans });
+      }
+      const newest = (w: WorkspaceSummary): number =>
+        w.agents.reduce((max, a) => Math.max(max, a.lastActivityAt), 0);
+      return out.sort((a, b) => {
+        const byActivity = newest(b) - newest(a);
+        if (byActivity !== 0) return byActivity;
+        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+      });
     },
+
+    listAgents: listAgentsImpl,
 
     async refreshAgent(agentId: string): Promise<AgentSummary | null> {
       ensureReady();

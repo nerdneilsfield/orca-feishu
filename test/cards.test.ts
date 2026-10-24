@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import type { AgentSummary, StatusSnapshot } from "../server/contracts.js";
+import type { AgentSummary, StatusSnapshot, WorkspaceSummary } from "../server/contracts.js";
 import { excerpt } from "../server/history.js";
 import { createCardBuilders, displayTitle } from "../server/cards.js";
 
@@ -14,8 +14,13 @@ function agent(over: Partial<AgentSummary> & { id: string }): AgentSummary {
     archived: false,
     lastActivityAt: 1000,
     pendingCount: 0,
+    workspaceId: null,
     ...over,
   };
+}
+
+function workspace(id: string, name: string, agents: AgentSummary[], projectName = "proj"): WorkspaceSummary {
+  return { id, name, projectName, agents };
 }
 
 function collectButtons(card: Record<string, unknown>): Array<Record<string, unknown>> {
@@ -59,14 +64,19 @@ function collectMarkdown(card: Record<string, unknown>): string {
 
 describe("schema 2.0", () => {
   test("全部卡片顶层 schema 为 2.0", () => {
-    const picker = builders.picker({
-      agents: [agent({ id: "a1" })],
+    const picker = builders.workspacePicker({
+      workspaces: [workspace("w1", "W", [agent({ id: "a1" })])],
       page: 0,
       pickerRevision: 1,
       currentAgentId: null,
       connected: true,
     });
     expect(picker["schema"]).toBe("2.0");
+    const sessions = builders.sessionPicker({
+      workspace: workspace("w1", "W", [agent({ id: "a1" })]),
+      workspaces: [], pickerRevision: 1, currentAgentId: null, connected: true,
+    });
+    expect(sessions["schema"]).toBe("2.0");
 
     const current = builders.current({ agent: agent({ id: "a1" }) });
     expect(current["schema"]).toBe("2.0");
@@ -92,122 +102,118 @@ describe("schema 2.0", () => {
   });
 });
 
-describe("picker 排序与分页", () => {
-  test("当前绑定置顶，其余按 lastActivityAt 倒序、相同时间按 id", () => {
-    const agents = [
-      agent({ id: "b", title: "B", lastActivityAt: 300 }),
-      agent({ id: "a2", title: "A2", lastActivityAt: 200 }),
-      agent({ id: "a1", title: "A1", lastActivityAt: 200 }),
-      agent({ id: "old", title: "旧", lastActivityAt: 100 }),
-    ];
-    const card = builders.picker({
-      agents,
+describe("workspace picker", () => {
+  const ws = (id: string, name: string, agents: AgentSummary[], projectName = "proj"): WorkspaceSummary =>
+    workspace(id, name, agents, projectName);
+
+  test("one row per workspace, aggregated counts, current marked", () => {
+    const card = builders.workspacePicker({
+      workspaces: [
+        ws("w1", "修复登录", [
+          agent({ id: "a1", status: "running" }),
+          agent({ id: "a2", pendingCount: 2 }),
+        ]),
+        ws("w2", "文档", [agent({ id: "a3" })]),
+      ],
       page: 0,
       pickerRevision: 1,
-      currentAgentId: "old",
+      currentAgentId: "a1",
       connected: true,
     });
     const text = collectMarkdown(card);
-    const idxOld = text.indexOf("旧");
-    const idxB = text.indexOf("**B**");
-    const idxA1 = text.indexOf("A1");
-    const idxA2 = text.indexOf("A2");
-    expect(idxOld).toBeGreaterThanOrEqual(0);
-    expect(idxOld).toBeLessThan(idxB);
-    expect(idxB).toBeLessThan(idxA1);
-    expect(idxA1).toBeLessThan(idxA2);
+    expect(text).toContain("**修复登录**");
+    expect(text).toContain("2 个会话");
+    expect(text).toContain("1 运行中");
+    expect(text).toContain("⚠️ 2 待处理");
+    expect(text).toContain("**当前**");
+    expect(text).toContain("**文档**");
   });
 
-  test("每页最多 5 条，翻页按钮按边界出现", () => {
-    const agents = Array.from({ length: 7 }, (_, i) =>
-      agent({ id: `a${i}`, title: `T${i}`, lastActivityAt: 1000 - i }),
-    );
-    const p0 = builders.picker({
-      agents,
-      page: 0,
-      pickerRevision: 1,
-      currentAgentId: null,
-      connected: true,
+  test("expanding a workspace carries its id and the picker revision", () => {
+    const card = builders.workspacePicker({
+      workspaces: [ws("w1", "W", [agent({ id: "a1" })])],
+      page: 0, pickerRevision: 7, currentAgentId: null, connected: true,
     });
-    const selects0 = collectButtons(p0).filter(
-      (b) => (callbackValue(b) as { action: string }).action === "select_agent",
+    const selects = collectButtons(card).filter(
+      (b) => (callbackValue(b) as { action: string }).action === "select_workspace",
     );
-    expect(selects0).toHaveLength(5);
+    expect(selects).toHaveLength(1);
+    expect(callbackValue(selects[0]!)).toMatchObject({ action: "select_workspace", workspaceId: "w1", pickerRevision: 7 });
+  });
+
+  test("paginates at five per page and only shows the buttons that exist", () => {
+    const workspaces = Array.from({ length: 7 }, (_, i) => ws(`w${i}`, `W${i}`, [agent({ id: `a${i}` })]));
+    const p0 = builders.workspacePicker({ workspaces, page: 0, pickerRevision: 1, currentAgentId: null, connected: true });
     const labels0 = collectButtons(p0).map((b) => (b["text"] as { content: string }).content);
+    expect(labels0.filter((l) => l === "展开")).toHaveLength(5);
     expect(labels0).toContain("下一页");
     expect(labels0).not.toContain("上一页");
 
-    const p1 = builders.picker({
-      agents,
-      page: 1,
-      pickerRevision: 1,
-      currentAgentId: null,
-      connected: true,
-    });
-    const selects1 = collectButtons(p1).filter(
-      (b) => (callbackValue(b) as { action: string }).action === "select_agent",
-    );
-    expect(selects1).toHaveLength(2);
+    const p1 = builders.workspacePicker({ workspaces, page: 1, pickerRevision: 1, currentAgentId: null, connected: true });
     const labels1 = collectButtons(p1).map((b) => (b["text"] as { content: string }).content);
+    expect(labels1.filter((l) => l === "展开")).toHaveLength(2);
     expect(labels1).toContain("上一页");
     expect(labels1).not.toContain("下一页");
   });
 
-  test("connected=false 显示离线", () => {
-    const card = builders.picker({
-      agents: [],
-      page: 0,
-      pickerRevision: 1,
-      currentAgentId: null,
-      connected: false,
-    });
-    expect(collectMarkdown(card)).toContain("未连接");
+  test("offline and empty states are stated, not implied", () => {
+    const offline = builders.workspacePicker({ workspaces: [], page: 0, pickerRevision: 1, currentAgentId: null, connected: false });
+    expect(collectMarkdown(offline)).toContain("未连接");
+    expect((offline as { header: { template: string } }).header.template).toBe("orange");
+    const empty = builders.workspacePicker({ workspaces: [], page: 0, pickerRevision: 1, currentAgentId: null, connected: true });
+    expect(collectMarkdown(empty)).toContain("没有 workspace");
   });
 
-  test("空列表提示去 Paseo 创建，不在飞书创建", () => {
-    const card = builders.picker({
-      agents: [],
-      page: 0,
-      pickerRevision: 1,
-      currentAgentId: null,
-      connected: true,
-    });
-    expect(collectMarkdown(card)).toContain("Paseo");
-  });
-
-  test("select 按钮携带 agentId 与 pickerRevision", () => {
-    const card = builders.picker({
-      agents: [agent({ id: "ax", title: "X", lastActivityAt: 5 })],
-      page: 0,
-      pickerRevision: 7,
-      currentAgentId: null,
-      connected: true,
-    });
-    const selects = collectButtons(card).filter(
-      (b) => (callbackValue(b) as { action: string }).action === "select_agent",
-    );
-    expect(selects).toHaveLength(1);
-    expect(callbackValue(selects[0]!)).toMatchObject({
-      action: "select_agent",
-      agentId: "ax",
-      pickerRevision: 7,
-    });
-  });
-
-  test("2.0 按钮用 behaviors callback，没有 1.0 的 action 容器", () => {
-    const card = builders.picker({
-      agents: [agent({ id: "ax" })],
-      page: 0,
-      pickerRevision: 1,
-      currentAgentId: null,
-      connected: true,
+  test("buttons use 2.0 behaviors callback, not a 1.0 action container", () => {
+    const card = builders.workspacePicker({
+      workspaces: [ws("w1", "W", [agent({ id: "a1" })])],
+      page: 0, pickerRevision: 1, currentAgentId: null, connected: true,
     });
     const body = card["body"] as { elements: Array<Record<string, unknown>> };
     expect(body.elements.some((el) => el["tag"] === "action")).toBe(false);
     const btn = collectButtons(card)[0]!;
     expect(btn["tag"]).toBe("button");
     expect(btn["value"]).toBeUndefined();
-    expect(callbackValue(btn)).toMatchObject({ action: "select_agent", agentId: "ax" });
+  });
+});
+
+describe("session picker", () => {
+  const ws = (agents: AgentSummary[]): WorkspaceSummary => workspace("w1", "修复登录", agents, "paseo-feishu");
+
+  test("lists only this workspace's sessions and marks the bound one without a button", () => {
+    const card = builders.sessionPicker({
+      workspace: ws([agent({ id: "a1", title: "甲" }), agent({ id: "a2", title: "乙" })]),
+      workspaces: [], pickerRevision: 1, currentAgentId: "a1", connected: true,
+    });
+    const text = collectMarkdown(card);
+    expect(text).toContain("修复登录");
+    expect(text).toContain("甲");
+    expect(text).toContain("乙");
+    expect(text).toContain("当前");
+    const selects = collectButtons(card).filter(
+      (b) => (callbackValue(b) as { action: string }).action === "select_agent",
+    );
+    // 只有未绑定的那条有「选择」按钮
+    expect(selects).toHaveLength(1);
+    expect(callbackValue(selects[0]!)).toMatchObject({ agentId: "a2" });
+  });
+
+  test("offers a way back to the workspace list", () => {
+    const card = builders.sessionPicker({
+      workspace: ws([agent({ id: "a1" })]),
+      workspaces: [], pickerRevision: 3, currentAgentId: null, connected: true,
+    });
+    const back = collectButtons(card).find(
+      (b) => (callbackValue(b) as { action: string }).action === "back_workspaces",
+    );
+    expect(callbackValue(back!)).toMatchObject({ action: "back_workspaces", pickerRevision: 3 });
+  });
+
+  test("an empty workspace says so instead of showing an empty card", () => {
+    const card = builders.sessionPicker({
+      workspace: ws([]), workspaces: [], pickerRevision: 1, currentAgentId: null, connected: true,
+    });
+    expect(collectMarkdown(card)).toContain("还没有会话");
   });
 });
 
@@ -302,7 +308,7 @@ describe("local navigation cards", () => {
     expect(collectMarkdown(current)).toContain("后续消息将发送到此会话");
     expect(JSON.stringify(current)).not.toContain("bindingRevision");
     expect(current.header).toMatchObject({ template: "grey" });
-    const picker = builders.picker({ agents: [agent({ id: "a1" })], page: 0, pickerRevision: 1, currentAgentId: "a1", connected: true });
+    const picker = builders.sessionPicker({ workspace: workspace("w1", "W", [agent({ id: "a1" })]), workspaces: [], pickerRevision: 1, currentAgentId: "a1", connected: true });
     expect(collectButtons(picker).every((b) => b.type === "default")).toBe(true);
   });
 
@@ -362,12 +368,12 @@ describe("reading hierarchy", () => {
   });
 
   test("picker shows one compact line per agent and only the current one lacks a switch button", () => {
-    const card = at.picker({
-      agents: [
+    const card = at.sessionPicker({
+      workspace: workspace("w1", "W", [
         agent({ id: "a1", title: "甲", status: "running", cwdLabel: "a/b", lastActivityAt: ago(125_000) }),
         agent({ id: "a2", title: "乙", cwdLabel: "c/d", lastActivityAt: ago(60_000) }),
-      ],
-      page: 0,
+      ]),
+      workspaces: [],
       pickerRevision: 1,
       currentAgentId: "a1",
       connected: true,
@@ -384,9 +390,9 @@ describe("reading hierarchy", () => {
   });
 
   test("person rows keep their button in the same column as the description", () => {
-    const card = at.picker({
-      agents: [agent({ id: "a1" }), agent({ id: "a2", lastActivityAt: 5 })],
-      page: 0,
+    const card = at.sessionPicker({
+      workspace: workspace("w1", "W", [agent({ id: "a1" }), agent({ id: "a2", lastActivityAt: 5 })]),
+      workspaces: [],
       pickerRevision: 1,
       currentAgentId: null,
       connected: true,
@@ -455,6 +461,7 @@ describe("synthetic titles", () => {
         archived: false,
         lastActivityAt: 0,
         pendingCount: 0,
+        workspaceId: null,
       },
     });
   }

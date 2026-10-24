@@ -26,8 +26,9 @@ const feishuPort = (over: Partial<Record<string, unknown>> = {}) => ({
 });
 
 const cards = {
-  picker: () => ({}), current: () => ({}), help: () => ({}), history: () => ({}),
-  reply: () => ({}), permission: () => ({}), permissionResolved: () => ({}), notice: () => ({}),
+  workspacePicker: () => ({}), sessionPicker: () => ({}), current: () => ({}), help: () => ({}),
+  history: () => ({}), reply: () => ({}), permission: () => ({}), permissionResolved: () => ({}),
+  notice: () => ({}), overview: () => ({}),
 } as never;
 
 /** 一个带 activeTurn 的尾页：让观测真的建立 turn，从而开始写进度卡。 */
@@ -124,7 +125,7 @@ describe("a hung history page", () => {
   it("frees the serialized history chain for the next request", async () => {
     vi.useRealTimers();
     const state = emptyState();
-    state.binding = { agentId: "a", chatId: "c", openId: "o", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null };
+    state.binding = { agentId: "a", chatId: "c", openId: "o", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null , pickerWorkspaceId: null};
     let reads = 0;
     const session = await createSession({
       ownerOpenId: "o",
@@ -152,14 +153,14 @@ describe("a hung picker update", () => {
   it("does not block later picker refreshes", async () => {
     vi.useRealTimers();
     const state = emptyState();
-    state.binding = { agentId: "a", chatId: "c", openId: "o", bindingRevision: 1, pickerRevision: 1, pickerMessageId: "p1" };
+    state.binding = { agentId: "a", chatId: "c", openId: "o", bindingRevision: 1, pickerRevision: 1, pickerMessageId: "p1" , pickerWorkspaceId: null};
     let writes = 0;
     const session = await createSession({
       ownerOpenId: "o",
       store: { load: async () => state, save: async () => {} },
       paseo: {
         isReady: () => true,
-        listAgents: async () => [],
+        listWorkspaces: async () => [],
         refreshAgent: async () => ({ id: "a", title: "t", provider: "p", cwdLabel: "c", status: "idle", archived: false, lastActivityAt: 0 }),
         subscribeTimeline: () => Object.assign(() => {}, { ready: Promise.resolve(), subscriptionId: null, release: async () => {} }),
         readTimeline: async () => page(),

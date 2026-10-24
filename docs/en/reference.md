@@ -40,11 +40,15 @@ Any text outside this table is not a command. While a session is bound, the plug
 | `/status` | Shows the bound session title, short directory and current state. |
 | `/behavior` | Shows how a message is handled while the agent is busy; `/behavior queue\|steer\|interrupt` switches it. |
 | `/queue` | Lists queued messages; `/queue clear` empties the queue. |
+| `/shell <command>` | Runs a command on the host machine and returns the result as a card. |
+| `/shell` | Lists the five most recent jobs and their states. |
+| `/shell log <id>` | Shows the current output of one job. |
+| `/shell kill <id>` | Ends one job's whole process group. |
 | `/help` | Opens local navigation, including when unbound or Paseo is offline. |
 | `/history` | Shows the latest ten user/assistant excerpts and resets the paging position. |
 | `/history more` | Shows earlier excerpts; first run `/history`. |
 
-Commands are case-sensitive; surrounding whitespace is ignored. `/sessions`, `/overview` and `/status` must be the whole message. The exact first word `/help`, `/history`, `/behavior` or `/queue` is always handled locally, including invalid arguments (which return usage). `/helpful`, other provider commands such as `/compact`, and ordinary Chinese text keep the normal forwarding behavior.
+Commands are case-sensitive; surrounding whitespace is ignored. `/sessions`, `/overview` and `/status` must be the whole message. The exact first word `/help`, `/history`, `/behavior`, `/queue` or `/shell` is always handled locally, including invalid arguments (which return usage). `/helpful`, other provider commands such as `/compact`, and ordinary Chinese text keep the normal forwarding behavior.
 
 History uses projected SDK pages, filtering out reasoning and tools. Each command scans at most five pages of 50 entries, displays up to ten messages in sequence order, and buffers undisplayed excerpts in memory. Each excerpt is at most 1,000 characters; card text is limited to 12,000 with explicit truncation guidance to Paseo. A successful card send advances the position; failed reads or sends leave it unchanged. Switching, restarting or an invalid timeline cursor resets it. Read errors and gaps are reported separately from empty history. The menu configuration is described in [Setup](./setup.md#optional-bot-menu).
 
@@ -121,6 +125,20 @@ The card header turns orange when any part is degraded: unreadable daemon state,
 One message leaves the queue per turn: each queued message gets its own turn, and the agent is never flooded. A failed send stays at the head and is retried when the next turn ends; a user's text is never silently dropped. Each agent is capped at 20 queued messages; a full queue is refused with a message rather than growing without bound.
 
 The queue advances only after a turn ends and that turn's notification has passed deduplication — a repeated `turn_ended` must not advance the queue twice.
+
+**Running commands on the host.** `/shell` spawns its own process from the plugin. It does not go through Paseo and produces no agent turn. It exists for updating a plugin, upgrading the system, or restarting Paseo — none of which should require picking a session first.
+
+It uses the `$SHELL` the daemon inherited (falling back to `/bin/sh`), not a hard-coded `/bin/sh`. The command runs in a subshell, so a command's own `exit` cannot end the shell before the exit code is written, and each command stays independent of the next. stdin is `/dev/null`: commands that want input — `sudo` asking for a password, an editor — get EOF and fail immediately instead of hanging on input that will never come.
+
+The default working directory is the bound session's workspace directory; with no binding, or when the daemon does not report a directory, it falls back to the plugin's process directory. The command itself is not confined to that directory — `cd` anywhere the daemon's user can reach.
+
+**Started first, result later.** The command is detached into its own process group. The plugin answers "已启动" (started) immediately and sends the result as a card when the job ends. Both the log and the exit code are written to files (in a `jobs/` directory next to `$STATE_FILE`), so a plugin restart can still tell whether a job is alive and deliver any result that was never pushed. This is deliberate: `/shell systemctl restart paseo` takes the plugin down with it, and the result can only arrive after the restart.
+
+Polling runs only while a job is unfinished, once every two seconds; with nothing running it holds no timer.
+
+**Dangerous commands need one confirmation.** When a command matches the list (`rm`, partitioning and disk tools, shutdown or reboot, stopping a service, killing processes, system package installs, dependency installs, anything touching Paseo itself, `git reset --hard` or forced pushes, recursive permission changes, `sudo`, overwriting system files), the plugin sends a confirmation card first and only runs it after you press 执行 (run). This is a **confirmation** list, not a deny list: one `sudo` rephrases the same action, and the list neither stops that nor tries to. Its job is catching a slip of the hand, so it asks once too often rather than too seldom.
+
+Only the last 3,000 characters of output come back; the full log stays in its file and the card shows the path. A non-zero exit code turns the card header red, and a missing exit code (killed by a signal) turns it orange.
 
 **Old cards expire.** Each new picker card increments the picker revision and records the new card's message ID. If a clicked card's message ID or revision does not match the record, the plugin answers "卡片已过期，请重新打开" (card expired; reopen it). Send `/sessions` to get a current card.
 

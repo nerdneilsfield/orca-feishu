@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSession } from "../server/session.js";
 import { emptyState } from "../server/contracts.js";
 import { createLiveReplies } from "../server/live-replies.js";
+import { fakeShell } from "./fake-shell.js";
 import { createCardBuilders } from "../server/cards.js";
 import type { BindingScope, FeishuCard, PaseoPort, ReplyView, TimelineEvent, TimelinePage } from "../server/contracts.js";
 
@@ -214,7 +215,7 @@ describe("session observation gate", () => {
     const state = emptyState();
     state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerMessageId: null, pickerWorkspaceId: null, pickerRevision: 0 };
     const feishu = { sendCard: vi.fn(async () => "card"), updateCard: vi.fn(async (_messageId: string, _card: FeishuCard) => {}), sendText: vi.fn(async () => {}) };
-    const session = await createSession({ ownerOpenId: "owner", store: { load: async () => state, save: async () => {} }, paseo: paseo as unknown as PaseoPort, cards: createCardBuilders(), feishu });
+    const session = await createSession({ ownerOpenId: "owner", store: { load: async () => state, save: async () => {} }, paseo: paseo as unknown as PaseoPort, cards: createCardBuilders(), feishu, shell: fakeShell(), defaultCwd: "/tmp" });
     expect(paseo.subscribeTimeline).not.toHaveBeenCalled();
     connected = true;
     const message = { messageId: "m1", chatId: "c", text: "hello" };

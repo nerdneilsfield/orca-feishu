@@ -88,6 +88,70 @@ export interface PersistedState {
    * queue：等本轮结束后再发。持久化，重启后保持用户的选择。
    */
   sendBehavior: SendBehavior;
+  /** 后台 shell 任务，最新在后。进程与插件解耦，记录持久化，重启后继续跟进。 */
+  shellJobs: ShellJob[];
+  /** 等待二次确认的命令；同一时刻最多一条。 */
+  shellPending: PendingShellCommand | null;
+}
+
+/**
+ * 一条后台 shell 任务。命令一旦启动就与插件进程解耦：日志和退出码都写在文件里，
+ * 所以插件重启后仍能判定它是死是活、并补发结果。
+ */
+export interface ShellJob {
+  id: string;
+  command: string;
+  /** 实际工作目录。命令可以自己 cd 到别处。 */
+  cwd: string;
+  /** 发起它的聊天，结果回到这里。 */
+  chatId: string;
+  startedAt: number;
+  /** null 表示还没结束。 */
+  endedAt: number | null;
+  /** 退出码；进程被杀或没写出退出码时为 null。 */
+  exitCode: number | null;
+  /** 进程 pid。detached 启动，用进程组 id 判断存活。 */
+  pid: number | null;
+  logPath: string;
+  /** 结果是否已经推送过，避免重启后重复通知。 */
+  notified: boolean;
+}
+
+/** 命中危险模式后暂存，等用户点确认。 */
+export interface PendingShellCommand {
+  id: string;
+  command: string;
+  cwd: string;
+  chatId: string;
+  /** 命中的风险标签，展示在确认卡上。 */
+  risk: string;
+  at: number;
+}
+
+/** 最多保留多少条 shell 任务记录。 */
+export const SHELL_JOB_LIMIT = 20;
+
+/**
+ * 执行宿主机命令的端口。故意不放进 PaseoPort：这条路径与 daemon 无关，
+ * 是插件自己开进程，混在一起会让「端口只暴露 Paseo 操作」这条约束失效。
+ */
+export interface ShellPort {
+  /** 启动一条后台命令，立刻返回任务记录。 */
+  start(input: { id: string; command: string; cwd: string; chatId: string }): Promise<ShellJob>;
+  /** 补全任务的终态：读退出码文件，或判断进程已消失。已结束则原样返回。 */
+  poll(job: ShellJob): Promise<ShellJob>;
+  /** 日志尾部；超出 maxChars 时从尾部截断并注明。 */
+  readTail(job: ShellJob, maxChars: number): Promise<string>;
+  /** 结束整个进程组。 */
+  kill(job: ShellJob): Promise<void>;
+}
+
+/** 命令与宿主机交互的方式：默认继承 daemon 的 shell。 */
+export interface ShellConfig {
+  /** 用哪个 shell 跑 -c。默认取 daemon 环境里的 $SHELL。 */
+  shell: string;
+  /** 日志与退出码文件的目录。 */
+  jobsDir: string;
 }
 
 /** 用户可选的消息处置方式。queue 是插件实现的，另外两个对应上游协议。 */
@@ -106,7 +170,17 @@ export interface QueuedMessage {
 export const QUEUE_LIMIT_PER_AGENT = 20;
 
 export function emptyState(): PersistedState {
-  return { version: 1, binding: null, deliveries: {}, notified: [], decidedPermissions: {}, queue: {}, sendBehavior: "queue" };
+  return {
+    version: 1,
+    binding: null,
+    deliveries: {},
+    notified: [],
+    decidedPermissions: {},
+    queue: {},
+    sendBehavior: "queue",
+    shellJobs: [],
+    shellPending: null,
+  };
 }
 
 export interface Store {
@@ -156,6 +230,8 @@ export interface WorkspaceSummary {
   projectName: string;
   /** 该 workspace 下的非归档会话。 */
   agents: AgentSummary[];
+  /** 真实目录，用作 /shell 的默认工作目录。daemon 没给就是 null。 */
+  directory: string | null;
 }
 
 /** 只有 kind==="tool" 且恰有一个 allow 与一个 deny 动作时 mappable 才为 true。 */
@@ -266,6 +342,10 @@ export interface CardBuilders {
     boundChatId: string | null;
     status: StatusSnapshot;
   }): FeishuCard;
+  /** shell 任务的输出。结果本身是卡片，不是一段裸文本。 */
+  shellResult(input: { job: ShellJob; output: string }): FeishuCard;
+  /** 危险命令的二次确认：把完整命令和风险一起摆出来。 */
+  shellConfirm(input: { pending: PendingShellCommand; connected: boolean }): FeishuCard;
   /** 第一层：选 workspace。 */
   workspacePicker(input: {
     workspaces: WorkspaceSummary[];
@@ -300,6 +380,8 @@ export type CardAction =
   | { action: "history_page"; latest: boolean }
   | { action: "select_workspace"; workspaceId: string; pickerRevision: number }
   | { action: "back_workspaces"; pickerRevision: number }
+  | { action: "shell_confirm"; id: string }
+  | { action: "shell_cancel"; id: string }
   | { action: "select_agent"; agentId: string; pickerRevision: number }
   | { action: "refresh_agents"; pickerRevision: number }
   | { action: "page_agents"; page: number; pickerRevision: number }
@@ -372,6 +454,12 @@ export interface SessionDeps {
   paseo: PaseoPort;
   feishu: FeishuPort;
   cards: CardBuilders;
+  /** 执行宿主机命令。与 Paseo 无关，所以单独注入。 */
+  shell: ShellPort;
+  /** 未绑定会话或拿不到目录时的默认工作目录。 */
+  defaultCwd: string;
+  /** 后台任务的结果轮询周期，默认 2 秒。测试用它把等待压到毫秒级。 */
+  shellPollMs?: number;
   /** 测试注入时钟。 */
   now?: () => number;
 }

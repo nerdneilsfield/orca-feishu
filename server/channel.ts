@@ -51,6 +51,8 @@ const cardActionSchema = z.discriminatedUnion("action", [
     page: z.number().int(),
     pickerRevision: z.number().int(),
   }),
+  z.object({ action: z.literal("shell_confirm"), id: z.string().min(1) }),
+  z.object({ action: z.literal("shell_cancel"), id: z.string().min(1) }),
   z.object({
     action: z.literal("approve_permission"),
     agentId: z.string().min(1),

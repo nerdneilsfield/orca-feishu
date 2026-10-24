@@ -247,6 +247,7 @@ export function createPaseoPort(
           name: w.name ?? w.title ?? w.id.slice(0, 12),
           projectName: w.projectDisplayName ?? "",
           agents: own,
+          directory: w.workspaceDirectory ?? w.project?.checkout?.cwd ?? null,
         });
         byWorkspace.delete(w.id);
       }
@@ -257,10 +258,13 @@ export function createPaseoPort(
           name: own[0]?.cwdLabel ?? workspaceId.slice(0, 12),
           projectName: "",
           agents: own,
+          // daemon 没列这个 workspace，就拿不到目录：让 /shell 退回进程目录，
+          // 而不是猜一个可能不存在的路径。
+          directory: null,
         });
       }
       if (orphans.length > 0) {
-        out.push({ id: ORPHAN_WORKSPACE_ID, name: "未归属 workspace", projectName: "", agents: orphans });
+        out.push({ id: ORPHAN_WORKSPACE_ID, name: "未归属 workspace", projectName: "", agents: orphans, directory: null });
       }
       const newest = (w: WorkspaceSummary): number =>
         w.agents.reduce((max, a) => Math.max(max, a.lastActivityAt), 0);

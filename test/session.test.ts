@@ -20,6 +20,7 @@ import type {
 } from "../server/contracts.js";
 import { createFileStore } from "../server/store.js";
 import { createSession } from "../server/session.js";
+import { fakeShell, type FakeShell } from "./fake-shell.js";
 import type { SessionController } from "../server/contracts.js";
 
 const OWNER = "ou_owner";
@@ -51,7 +52,7 @@ class FakePaseo implements PaseoPort {
       const key = a.workspaceId ?? "__orphan__";
       byWs.set(key, [...(byWs.get(key) ?? []), a]);
     }
-    return [...byWs.entries()].map(([id, agents]) => ({ id, name: id, projectName: "", agents }));
+    return [...byWs.entries()].map(([id, agents]) => ({ id, name: id, projectName: "", agents, directory: `/tmp/${agents[0]?.id ?? id}` }));
   }
   async readStatus(): Promise<StatusSnapshot> {
     if (this.statusBehavior) return this.statusBehavior();
@@ -155,6 +156,8 @@ const fakeCards: CardBuilders = {
   history: (input) => ({ kind: "history", ...input }),
   workspacePicker: (input) => ({ kind: "workspacePicker", ...input }) as FeishuCard,
   sessionPicker: (input) => ({ kind: "sessionPicker", ...input }) as FeishuCard,
+  shellResult: (input) => ({ kind: "shellResult", ...input }) as FeishuCard,
+  shellConfirm: (input) => ({ kind: "shellConfirm", ...input }) as FeishuCard,
   current: (input) => ({ kind: "current", agentId: input.agent.id, ...input }) as FeishuCard,
   permission: (input) => ({ kind: "permission", ...input }) as FeishuCard,
   permissionResolved: (input) => ({ kind: "resolved", ...input }) as FeishuCard,
@@ -175,11 +178,13 @@ interface Fixture {
   paseo: FakePaseo;
   feishu: FakeFeishu;
   storePath: string;
+  shell: FakeShell;
 }
 
 async function setup(agents: AgentSummary[] = []): Promise<Fixture> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-session-"));
   const storePath = path.join(dir, "state.json");
+  const fxShell = fakeShell();
   const paseo = new FakePaseo();
   for (const a of agents) paseo.agents.set(a.id, a);
   const feishu = new FakeFeishu();
@@ -189,8 +194,11 @@ async function setup(agents: AgentSummary[] = []): Promise<Fixture> {
     paseo,
     feishu,
     cards: fakeCards,
+    shell: fxShell,
+    defaultCwd: "/tmp",
+    shellPollMs: 5,
   });
-  return { session, paseo, feishu, storePath };
+  return { session, paseo, feishu, storePath, shell: fxShell };
 }
 
 async function reopen(fx: Fixture): Promise<SessionController> {
@@ -202,6 +210,9 @@ async function reopen(fx: Fixture): Promise<SessionController> {
     paseo,
     feishu,
     cards: fakeCards,
+    shell: fx.shell,
+    defaultCwd: "/tmp",
+    shellPollMs: 5,
   });
 }
 
@@ -1018,7 +1029,7 @@ describe("local navigation and history", () => {
     await vi.waitFor(() => expect((fx.session.currentScope()?.agentId ?? null)).toBe("a2"));
     const count = fx.feishu.cards.length;
     gate.resolve(agent({ id: "a1", title: "stale title" }));
-    listGate.resolve([{ id: "__orphan__", name: "w", projectName: "", agents: [agent({ id: "a1" })] }]);
+    listGate.resolve([{ id: "__orphan__", name: "w", projectName: "", agents: [agent({ id: "a1" })], directory: null }]);
     await Promise.all([status, picker]);
     expect(fx.feishu.cards).toHaveLength(count);
     expect(fx.session.currentScope()!.agentId).toBe("a2");
@@ -1207,5 +1218,108 @@ describe("queued messages", () => {
     expect(fx.paseo.sends.at(-1)).toMatchObject({ agentId: fx.session.currentScope()!.agentId, text: "插进去", behavior: "steer" });
     const st = await createFileStore(fx.storePath).load();
     expect(st.sendBehavior).toBe("steer");
+  });
+});
+
+describe("shell jobs", () => {
+  it("runs a plain command in the bound workspace directory", async () => {
+    const fx = await boundFixture();
+    await fx.session.handleText(text({ messageId: "s1", text: "/shell ls -la" }));
+    expect(fx.shell.started).toHaveLength(1);
+    expect(fx.shell.started[0]).toMatchObject({ command: "ls -la", cwd: "/tmp/a1", chatId: CHAT });
+    expect(fx.feishu.texts.at(-1)?.text).toContain("已启动");
+  });
+
+  it("asks before running a command that cannot be undone", async () => {
+    const fx = await boundFixture();
+    await fx.session.handleText(text({ messageId: "s2", text: "/shell rm -rf build" }));
+    expect(fx.shell.started).toHaveLength(0);
+    const confirm = fx.feishu.cards.at(-1)?.card as unknown as { kind: string; pending: { id: string } };
+    expect(confirm.kind).toBe("shellConfirm");
+    const st = await createFileStore(fx.storePath).load();
+    expect(st.shellPending?.command).toBe("rm -rf build");
+  });
+
+  it("runs it only after the confirm button, and clears the pending command", async () => {
+    const fx = await boundFixture();
+    await fx.session.handleText(text({ messageId: "s3", text: "/shell rm -rf build" }));
+    const st = await createFileStore(fx.storePath).load();
+    const id = st.shellPending!.id;
+
+    const stale = await fx.session.handleCardAction({
+      messageId: "c", chatId: CHAT, action: { action: "shell_confirm", id: "nope" },
+    });
+    expect(stale.toast.type).toBe("info");
+    expect(fx.shell.started).toHaveLength(0);
+
+    const ok = await fx.session.handleCardAction({
+      messageId: "c", chatId: CHAT, action: { action: "shell_confirm", id },
+    });
+    expect(ok.toast.type).toBe("loading");
+    await vi.waitFor(() => expect(fx.shell.started).toHaveLength(1));
+    expect(fx.shell.started[0]?.command).toBe("rm -rf build");
+    expect((await createFileStore(fx.storePath).load()).shellPending).toBeNull();
+  });
+
+  it("cancel does not run anything", async () => {
+    const fx = await boundFixture();
+    await fx.session.handleText(text({ messageId: "s4", text: "/shell reboot" }));
+    const st = await createFileStore(fx.storePath).load();
+    const res = await fx.session.handleCardAction({
+      messageId: "c", chatId: CHAT, action: { action: "shell_cancel", id: st.shellPending!.id },
+    });
+    expect(res.toast.type).toBe("success");
+    expect(fx.shell.started).toHaveLength(0);
+    expect(fx.feishu.texts.at(-1)?.text).toContain("已取消");
+  });
+
+  it("reports the result as a card when the job ends", async () => {
+    const fx = await boundFixture();
+    fx.shell.exit = { code: 2, output: "boom" };
+    await fx.session.handleText(text({ messageId: "s5", text: "/shell ls" }));
+    await vi.waitFor(() => {
+      const cards = fx.feishu.cards.filter((c) => (c.card as unknown as { kind: string }).kind === "shellResult");
+      expect(cards).toHaveLength(1);
+    });
+    const card = fx.feishu.cards.at(-1)!.card as unknown as { kind: string; job: { exitCode: number }; output: string };
+    expect(card.job.exitCode).toBe(2);
+    expect(card.output).toBe("boom");
+  });
+
+  it("keeps a command intact past spaces, pipes and quotes", async () => {
+    const fx = await boundFixture();
+    await fx.session.handleText(text({ messageId: "s6", text: "/shell   git log --oneline | head -3  " }));
+    expect(fx.shell.started[0]?.command).toBe("git log --oneline | head -3");
+  });
+
+  it("/shell lists recent jobs and can tail one", async () => {
+    const fx = await boundFixture();
+    fx.shell.exit = { code: 0, output: "some output" };
+    await fx.session.handleText(text({ messageId: "s7", text: "/shell df -h" }));
+    await fx.session.handleText(text({ messageId: "s8", text: "/shell" }));
+    expect(fx.feishu.texts.at(-1)?.text).toContain("df -h");
+    const id = fx.shell.started[0]!.id;
+    await fx.session.handleText(text({ messageId: "s9", text: `/shell log ${id}` }));
+    const card = fx.feishu.cards.at(-1)!.card as unknown as { kind: string; output: string };
+    expect(card.kind).toBe("shellResult");
+    expect(card.output).toBe("some output");
+  });
+
+  it("a finished job is not reported twice after a restart", async () => {
+    const fx = await boundFixture();
+    fx.shell.exit = { code: 0, output: "done" };
+    await fx.session.handleText(text({ messageId: "sa", text: "/shell ls" }));
+    await vi.waitFor(() => expect(fx.shell.polled.length).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(fx.feishu.cards.filter((c) => (c.card as unknown as { kind: string }).kind === "shellResult")).toHaveLength(1));
+    // 先推结果再落盘：宁可重复也不能静默丢掉结果。所以这里要等到记录本身落盘。
+    await vi.waitFor(async () => {
+      const st = await createFileStore(fx.storePath).load();
+      expect(st.shellJobs.at(-1)?.notified).toBe(true);
+    });
+    const before = fx.feishu.cards.length;
+    const reopened = await reopen(fx);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(fx.feishu.cards.length).toBe(before);
+    await reopened.close();
   });
 });

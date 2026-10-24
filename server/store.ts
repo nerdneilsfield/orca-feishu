@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
-import { emptyState, RECORD_LIMIT, StoreCorruptError } from "./contracts.js";
+import { emptyState, RECORD_LIMIT, SHELL_JOB_LIMIT, StoreCorruptError } from "./contracts.js";
 import type { PersistedState, Store } from "./contracts.js";
 
 const bindingSchema = z.object({
@@ -26,11 +26,35 @@ const queuedSchema = z.object({
   at: z.number(),
 });
 
+const shellJobSchema = z.object({
+  id: z.string(),
+  command: z.string(),
+  cwd: z.string(),
+  chatId: z.string(),
+  startedAt: z.number(),
+  endedAt: z.number().nullable(),
+  exitCode: z.number().nullable(),
+  pid: z.number().nullable(),
+  logPath: z.string(),
+  notified: z.boolean(),
+});
+
+const pendingShellSchema = z.object({
+  id: z.string(),
+  command: z.string(),
+  cwd: z.string(),
+  chatId: z.string(),
+  risk: z.string(),
+  at: z.number(),
+});
+
 const stateSchema = z.object({
   version: z.literal(1),
   binding: bindingSchema.nullable(),
   queue: z.record(z.string(), z.array(queuedSchema)).optional(),
   sendBehavior: z.enum(["steer", "interrupt", "queue"]).optional(),
+  shellJobs: z.array(shellJobSchema).optional(),
+  shellPending: pendingShellSchema.nullable().optional(),
   deliveries: z.record(z.string(), deliverySchema),
   notified: z.array(z.object({ key: z.string(), at: z.number() })),
   decidedPermissions: z.record(
@@ -54,6 +78,8 @@ function trimState(state: PersistedState): PersistedState {
     binding: state.binding ? { ...state.binding, pickerWorkspaceId: state.binding.pickerWorkspaceId ?? null } : null,
     queue: state.queue,
     sendBehavior: state.sendBehavior,
+    shellJobs: state.shellJobs.slice(-SHELL_JOB_LIMIT),
+    shellPending: state.shellPending,
     deliveries: takeNewestRecord(state.deliveries),
     notified: state.notified.slice(-RECORD_LIMIT),
     decidedPermissions: takeNewestRecord(state.decidedPermissions),
@@ -85,6 +111,8 @@ export function createFileStore(filePath: string): Store {
         ...checked.data,
         queue: checked.data.queue ?? {},
         sendBehavior: checked.data.sendBehavior ?? "queue",
+        shellJobs: checked.data.shellJobs ?? [],
+        shellPending: checked.data.shellPending ?? null,
         binding: checked.data.binding
           ? { ...checked.data.binding, pickerWorkspaceId: checked.data.binding.pickerWorkspaceId ?? null }
           : null,

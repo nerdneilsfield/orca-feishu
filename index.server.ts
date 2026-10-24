@@ -1,6 +1,6 @@
 import "./server/shim";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createCardBuilders } from "./server/cards";
 import { createFeishuChannel } from "./server/channel";
@@ -8,6 +8,7 @@ import type { PluginConfig, SessionController } from "./server/contracts";
 import { registerNotifications } from "./server/notifications";
 import { createPaseoPort } from "./server/paseo";
 import { createSession } from "./server/session";
+import { createShellPort, defaultShell } from "./server/shell";
 import { createFileStore } from "./server/store";
 import { idHint, logError, logInfo } from "./server/log";
 
@@ -69,6 +70,13 @@ export default function contribute(server: PluginServerContext): () => void {
   let session: SessionController | null = null;
   let stopped = false;
 
+  const shell = createShellPort({
+    // 用 daemon 继承来的 $SHELL，而不是写死 /bin/sh：命令里的语法和 PATH
+    // 与你在终端里跑的一致。拿不到就退回 /bin/sh。
+    shell: defaultShell(process.env),
+    jobsDir: join(dirname(config.stateFile), "jobs"),
+  });
+
   // hook 路径用 context.paseo 之外的独立 client 只做主动操作；hook 本身不依赖它。
   registerNotifications(server, { session: () => session, feishu: channel.port, cards });
 
@@ -85,6 +93,8 @@ export default function contribute(server: PluginServerContext): () => void {
       paseo,
       feishu: channel.port,
       cards,
+      shell,
+      defaultCwd: process.cwd(),
     });
     if (stopped) {
       await created.close();

@@ -20,7 +20,7 @@ function agent(over: Partial<AgentSummary> & { id: string }): AgentSummary {
 }
 
 function workspace(id: string, name: string, agents: AgentSummary[], projectName = "proj"): WorkspaceSummary {
-  return { id, name, projectName, agents };
+  return { id, name, projectName, agents, directory: `/tmp/${id}` };
 }
 
 function collectButtons(card: Record<string, unknown>): Array<Record<string, unknown>> {
@@ -429,7 +429,7 @@ describe("reading hierarchy", () => {
       (e) => typeof e.content === "string" && e.content.includes("/history more"),
     );
     expect(blocks).toHaveLength(1);
-    expect(blocks[0]!.content.split("\n")).toHaveLength(8);
+    expect(blocks[0]!.content.split("\n")).toHaveLength(9);
   });
 });
 

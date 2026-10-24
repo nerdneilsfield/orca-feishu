@@ -4,6 +4,7 @@ import type {
   AgentSummary,
   CardBuilders,
   FeishuCard,
+  PendingShellCommand,
 } from "./contracts.js";
 
 // 飞书 Card JSON Schema 2.0 卡片构造器。
@@ -220,6 +221,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
             "`/status` 查看当前会话",
             "`/behavior` 查看或切换忙时处置方式",
             "`/queue` 查看排队中的消息",
+            "`/shell` 在宿主机上跑命令",
             "`/history` 最近历史",
             "`/history more` 更早历史",
           ].join("\n"))] : []),
@@ -335,6 +337,49 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         body: { elements },
       };
     },
+    shellResult(input) {
+      const { job, output } = input;
+      const running = job.endedAt === null;
+      const failed = job.exitCode !== null && job.exitCode !== 0;
+      // 配色只回答「成没成」：跑着是蓝，成功绿，非零退出红，没退出码是橙。
+      const template = running ? "blue" : failed ? "red" : job.exitCode === null ? "orange" : "green";
+      const state = running
+        ? "运行中"
+        : job.exitCode === null
+          ? "已结束（没有退出码，可能被信号终止）"
+          : `退出码 ${job.exitCode}`;
+      const duration = formatDuration((job.endedAt ?? now()) - job.startedAt);
+      const body = output.trim() === "" ? "（没有输出）" : output;
+      return {
+        schema: SCHEMA,
+        header: { title: { tag: "plain_text", content: `Paseo · shell #${job.id}` }, template },
+        body: { elements: [
+          md(`**${state}** · ${duration} · \`${oneLine(job.cwd)}\``),
+          md(`\`\`\`\n${job.command}\n\`\`\``),
+          md(`\`\`\`\n${body}\n\`\`\``),
+          ...(running ? [] : [md(`完整日志：\`${job.logPath}\``)]),
+        ] },
+      };
+    },
+
+    shellConfirm(input) {
+      const { pending, connected } = input;
+      return {
+        schema: SCHEMA,
+        header: { title: { tag: "plain_text", content: "Paseo · 确认执行" }, template: "orange" },
+        body: { elements: [
+          md(`**${pending.risk}**\n命令不可恢复或影响面较大，确认后才会执行。`),
+          md(`\`\`\`\n${pending.command}\n\`\`\``),
+          md(`工作目录：\`${oneLine(pending.cwd)}\``),
+          ...actionRows([
+            button("执行", { action: "shell_confirm", id: pending.id }, "primary"),
+            button("取消", { action: "shell_cancel", id: pending.id }),
+          ]),
+          ...(connected ? [] : [md("⚠️ Paseo 未连接；shell 命令不经过 Paseo，仍可执行。")]),
+        ] },
+      };
+    },
+
     workspacePicker(input) {
       const { workspaces, page, pickerRevision, currentAgentId, connected } = input;
       const totalPages = Math.max(1, Math.ceil(workspaces.length / PAGE_SIZE));

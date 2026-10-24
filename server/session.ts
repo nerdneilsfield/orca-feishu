@@ -17,8 +17,9 @@ import type {
   WorkspaceSummary,
   ToastType,
 } from "./contracts.js";
-import { QUEUE_LIMIT_PER_AGENT } from "./contracts.js";
-import type { ActiveTurnBehavior, QueuedMessage, SendBehavior } from "./contracts.js";
+import { QUEUE_LIMIT_PER_AGENT, SHELL_JOB_LIMIT } from "./contracts.js";
+import type { ActiveTurnBehavior, PendingShellCommand, QueuedMessage, SendBehavior, ShellJob } from "./contracts.js";
+import { describeRisk } from "./shell.js";
 import { createLiveReplies } from "./live-replies.js";
 import { HistoryReadError, readHistory, type HistoryPosition } from "./history.js";
 import { logError, logInfo } from "./log.js";
@@ -311,6 +312,205 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return work;
   }
 
+  /** 结果回传的正文上限。完整日志留在文件里，正文只给结论。 */
+  const SHELL_LOG_TAIL = 3000;
+  /** 轮询周期。只为了知道「结束了没有」，不需要更密；有任务在跑时才转。 */
+  const SHELL_POLL_MS = deps.shellPollMs ?? 2000;
+  let shellPoll: NodeJS.Timeout | null = null;
+  let shellPolling = false;
+  let shellSeq = 0;
+
+  /**
+   * 后台任务的默认工作目录：当前绑定会话的 workspace 目录。
+   * 拿不到就退回进程目录，而不是猜一个可能不存在的路径。
+   */
+  async function resolveShellCwd(): Promise<string> {
+    const agentId = state.binding?.agentId;
+    if (!agentId || !paseo.isReady()) return deps.defaultCwd;
+    try {
+      const workspaces = await paseo.listWorkspaces();
+      setWorkspaceCache(workspaces);
+      const holder = workspaces.find((w) => w.agents.some((a) => a.id === agentId));
+      return holder?.directory ?? deps.defaultCwd;
+    } catch (err) {
+      logErr("shell cwd", err);
+      return deps.defaultCwd;
+    }
+  }
+
+  /**
+   * 只在有未结束的任务时轮询。命令跑在独立进程里，退出码写在文件里，
+   * 所以插件重启后照样能判定结果——这正是「重启 Paseo」这类命令要的。
+   */
+  function ensureShellPoller(): void {
+    if (closed || shellPoll || !state.shellJobs.some((j) => j.endedAt === null)) return;
+    shellPoll = setInterval(() => { void pollShellJobs(); }, SHELL_POLL_MS);
+    shellPoll.unref();
+  }
+
+  function stopShellPoller(): void {
+    if (shellPoll) clearInterval(shellPoll);
+    shellPoll = null;
+  }
+
+  async function pollShellJobs(): Promise<void> {
+    if (closed || shellPolling) return;
+    shellPolling = true;
+    try {
+      let changed = false;
+      for (const job of [...state.shellJobs]) {
+        if (job.endedAt !== null) continue;
+        const next = await deps.shell.poll(job).catch((err: unknown) => {
+          logErr("shell poll", err);
+          return job;
+        });
+        if (next.endedAt === job.endedAt && next.exitCode === job.exitCode) continue;
+        const index = state.shellJobs.findIndex((j) => j.id === job.id);
+        if (index < 0) continue;
+        state.shellJobs[index] = next;
+        changed = true;
+        if (next.endedAt !== null) await reportShellJob(next);
+      }
+      if (changed) await enqueueSave().catch((err) => logErr("save shell jobs", err));
+      if (!state.shellJobs.some((j) => j.endedAt === null)) stopShellPoller();
+    } finally {
+      shellPolling = false;
+    }
+  }
+
+  /** 结果用卡片：命令、目录、退出码、耗时和输出要一起看才有意义。 */
+  async function sendShellResult(job: ShellJob): Promise<void> {
+    const output = await deps.shell.readTail(job, SHELL_LOG_TAIL).catch(() => "");
+    try {
+      await feishu.sendCard(job.chatId, cards.shellResult({ job, output }));
+    } catch (err) {
+      logErr("shell result card", err);
+      // 卡片发不出去也不能让结果消失：退回一条文字，至少把退出码说清楚。
+      await safeSendText(job.chatId, `#${job.id} 结果卡片发送失败；退出码 ${job.exitCode ?? "未知"}，日志：${job.logPath}`).catch(() => undefined);
+    }
+  }
+
+  async function reportShellJob(job: ShellJob): Promise<void> {
+    if (job.notified || closed) return;
+    job.notified = true;
+    await sendShellResult(job);
+  }
+
+  async function startShellJob(chatId: string, command: string, cwd: string): Promise<void> {
+    const id = `${now().toString(36)}-${++shellSeq}`;
+    let job: ShellJob;
+    try {
+      job = await deps.shell.start({ id, command, cwd, chatId });
+    } catch (err) {
+      logErr("shell start", err, [command]);
+      await safeSendText(chatId, "命令未能启动。");
+      return;
+    }
+    state.shellJobs.push(job);
+    if (state.shellJobs.length > SHELL_JOB_LIMIT) {
+      // 只丢已经结束的记录。丢掉还在跑的，就等于永远收不到它的结果，
+      // 也丢掉了它的 pid，进程从此没人管。
+      const over = state.shellJobs.length - SHELL_JOB_LIMIT;
+      const doomed = new Set(
+        state.shellJobs.filter((j) => j.endedAt !== null).slice(0, over).map((j) => j.id),
+      );
+      state.shellJobs = state.shellJobs.filter((j) => !doomed.has(j.id));
+    }
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save shell job", err);
+    }
+    logInfo("shell.started", { id, cwd, pid: job.pid });
+    await safeSendText(chatId, `已启动 #${job.id}\n${command}\n工作目录：${cwd}\n结束时把结果发到这里；/shell log ${job.id} 看当前输出。`);
+    ensureShellPoller();
+    // 立刻看一次：大部分命令一秒内就结束了，没必要等一个轮询周期才回结果。
+    void pollShellJobs();
+  }
+
+  async function handleShellCommand(chatId: string, rest: string): Promise<void> {
+    if (rest === "") {
+      await listShellJobs(chatId);
+      return;
+    }
+    const [word, ...tail] = rest.split(/\s+/);
+    if ((word === "log" || word === "kill") && tail.length === 1) {
+      const job = state.shellJobs.find((j) => j.id === tail[0]);
+      if (!job) {
+        await safeSendText(chatId, `没有 #${tail[0]} 这条记录。发 /shell 看最近的任务。`);
+        return;
+      }
+      if (word === "log") {
+        await sendShellResult(job);
+        return;
+      }
+      // 先确认一次死活：pid 可能早就被系统复用，不该对着一个陌生的进程组开枪。
+      const settled = await deps.shell.poll(job).catch(() => job);
+      const index = state.shellJobs.findIndex((j) => j.id === job.id);
+      if (index >= 0) state.shellJobs[index] = settled;
+      if (settled.endedAt !== null) {
+        await enqueueSave().catch((err) => logErr("save shell kill", err));
+        await safeSendText(chatId, `#${job.id} 已经结束了。`);
+        return;
+      }
+      await deps.shell.kill(job).catch((err: unknown) => logErr("shell kill", err));
+      await safeSendText(chatId, `已向 #${job.id} 发送终止信号。`);
+      void pollShellJobs();
+      return;
+    }
+    const cwd = await resolveShellCwd();
+    const risk = describeRisk(rest);
+    if (risk) {
+      const pending: PendingShellCommand = { id: `${now().toString(36)}-p${++shellSeq}`, command: rest, cwd, chatId, risk, at: now() };
+      state.shellPending = pending;
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save shell pending", err);
+      }
+      try {
+        await feishu.sendCard(chatId, cards.shellConfirm({ pending, connected: paseo.isReady() }));
+      } catch (err) {
+        logErr("shell confirm card", err);
+        await safeSendText(chatId, "确认卡发送失败，命令未执行。");
+      }
+      return;
+    }
+    await startShellJob(chatId, rest, cwd);
+  }
+
+  async function listShellJobs(chatId: string): Promise<void> {
+    const recent = state.shellJobs.slice(-5).reverse();
+    const usage = "用法：/shell <命令>｜/shell log <id>｜/shell kill <id>";
+    if (recent.length === 0) {
+      await safeSendText(chatId, `还没有 shell 任务。\n${usage}`);
+      return;
+    }
+    const lines = recent.map((j) => {
+      const state = j.endedAt === null ? "运行中" : j.exitCode === null ? "已结束（无退出码）" : `退出码 ${j.exitCode}`;
+      return `#${j.id} ${state}｜${j.command.replace(/\s+/g, " ").slice(0, 60)}`;
+    });
+    await safeSendText(chatId, `最近 ${recent.length} 条：\n${lines.join("\n")}\n\n${usage}`);
+  }
+
+  async function handleShellConfirm(evt: IncomingCardAction, id: string, approve: boolean): Promise<CardResponse> {
+    const pending = state.shellPending;
+    if (!pending || pending.id !== id) return toast("info", "这条确认已失效");
+    if (evt.chatId !== pending.chatId) return toast("error", "无操作权限");
+    state.shellPending = null;
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save shell pending clear", err);
+    }
+    if (!approve) {
+      await safeSendText(pending.chatId, "已取消，未执行。");
+      return toast("success", "已取消");
+    }
+    runBackground(startShellJob(pending.chatId, pending.command, pending.cwd), "shell_confirm");
+    return toast("loading", "正在执行…");
+  }
+
   const BEHAVIOR_LABEL: Record<SendBehavior, string> = {
     queue: "排队（本轮结束后再发）",
     steer: "插入（插进当前轮次继续跑）",
@@ -550,6 +750,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (first === "/behavior" || first === "/queue") {
       await consume();
       await handleQueueCommands(msg.chatId, first, args);
+      return;
+    }
+    if (first === "/shell") {
+      await consume();
+      // 命令原样取用：`/shell` 之后到行尾都是命令，不按空格切词，
+      // 否则引号、管道、重定向都会被切碎。
+      await handleShellCommand(msg.chatId, cmd.slice(first.length).trim());
       return;
     }
     if (cmd === "/sessions" || cmd === "/status" || cmd === "/overview") {
@@ -885,6 +1092,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       }
       case "select_agent":
         return handleSelect(evt, action.agentId, action.pickerRevision);
+      case "shell_confirm":
+        return handleShellConfirm(evt, action.id, true);
+      case "shell_cancel":
+        return handleShellConfirm(evt, action.id, false);
       case "refresh_agents":
         return handlePickerRefresh(evt, action.pickerRevision, 0);
       case "page_agents":
@@ -931,6 +1142,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   async function close(): Promise<void> {
     closed = true;
+    stopShellPoller();
     liveReplies.close();
     generation = ++scopeGeneration;
     history = null;
@@ -958,5 +1170,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     markPermissionDecided,
     close,
   };
+  // 上次进程留下的任务：可能已经跑完（补发结果），也可能还在跑（继续跟进）。
+  ensureShellPoller();
   return controller;
 }

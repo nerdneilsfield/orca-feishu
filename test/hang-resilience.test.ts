@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createLiveReplies } from "../server/live-replies.js";
 import { createSession } from "../server/session.js";
+import { fakeShell } from "./fake-shell.js";
 import { createCardBuilders } from "../server/cards.js";
 import { emptyState } from "../server/contracts.js";
 import type { BindingScope, PaseoPort, TimelinePage } from "../server/contracts.js";
@@ -138,6 +139,8 @@ describe("a hung history page", () => {
       } as never,
       feishu: feishuPort() as never,
       cards,
+      shell: fakeShell(),
+      defaultCwd: "/tmp",
     });
     void session.handleText({ messageId: "h1", chatId: "c", text: "/history" }).catch(() => {});
     await new Promise((r) => setTimeout(r, 50));
@@ -167,6 +170,8 @@ describe("a hung picker update", () => {
       } as never,
       feishu: feishuPort({ updateCard: () => { writes++; return never<void>(); } }) as never,
       cards,
+      shell: fakeShell(),
+      defaultCwd: "/tmp",
     });
     const click = () => session.handleCardAction({
       messageId: "p1", chatId: "c", action: { action: "refresh_agents", pickerRevision: 1 },

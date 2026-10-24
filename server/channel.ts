@@ -29,7 +29,7 @@ const FAILED_RESPONSE: CardResponse = {
 
 // value 里的 cardRevision 等多余字段会被 zod 默认 strip，只留下契约字段。
 const cardActionSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("navigate"), destination: z.enum(["sessions", "status", "history", "help", "commands"]) }),
+  z.object({ action: z.literal("navigate"), destination: z.enum(["sessions", "status", "overview", "history", "help", "commands"]) }),
   z.object({ action: z.literal("history_page"), latest: z.boolean() }),
   z.object({
     action: z.literal("select_agent"),
@@ -115,7 +115,7 @@ export function createFeishuChannel(
     // 应用层二次校验：SDK 的 dmAllowlist 只是第一层。
     const reason = msg.chatType !== "p2p" ? "not_p2p"
       : msg.senderId !== ownerOpenId ? "sender_not_allowed"
-      : msg.rawContentType !== "text" ? "unsupported_content_type"
+      : !["text", "post"].includes(msg.rawContentType) ? "unsupported_content_type"
       : msg.senderIsBot === true ? "bot_sender"
       : null;
     if (reason !== null) {

@@ -238,18 +238,23 @@ describe("message 监听", () => {
   });
 
   test.each([
+    ["富文本 post", textMsg({ rawContentType: "post", content: "富文本内容" })],
     ["非授权用户", textMsg({ senderId: OTHER })],
     ["非 p2p", textMsg({ chatType: "group" })],
-    ["非 text", textMsg({ rawContentType: "image" })],
+    ["非 text/post", textMsg({ rawContentType: "image" })],
     ["机器人自身", textMsg({ senderIsBot: true })],
     ["senderId 等于 bot 自身", textMsg({ senderId: "ou_bot" })],
-  ])("%s 消息被丢弃且不调用 session", async (_label, msg) => {
+  ])("%s 消息处理行为", async (label, msg) => {
     const { feishu, fake } = setup();
     const session = makeSession();
     await feishu.start(session);
     await fake.handlers["message"]?.(msg);
     await new Promise((r) => setTimeout(r, 0));
-    expect(session.handleText).not.toHaveBeenCalled();
+    if (label === "富文本 post") {
+      expect(session.handleText).toHaveBeenCalledWith(expect.objectContaining({ text: "富文本内容" }));
+    } else {
+      expect(session.handleText).not.toHaveBeenCalled();
+    }
     await feishu.stop();
   });
 });

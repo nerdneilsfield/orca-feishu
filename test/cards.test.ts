@@ -1,50 +1,44 @@
 import { describe, expect, test } from "vitest";
-import type { AgentSummary, StatusSnapshot, WorkspaceSummary } from "../server/contracts.js";
+import type { CardBuilders, ReplyView, StatusSnapshot, TerminalSummary, WorkspaceSummary } from "../server/contracts.js";
+import { TERMINAL_KEYS } from "../server/contracts.js";
 import { excerpt } from "../server/history.js";
 import { createCardBuilders, displayTitle } from "../server/cards.js";
 
 const builders = createCardBuilders();
+const PANE = "4fccc568-ada6-4537-9463-56d62622cf89:8cec0b9f-2f97-4430-bf65-dcb3a684313c";
+/** 需要处理卡上按钮的文字 → 键名。 */
+const LABEL_TO_KEY: Record<string, string> = { "1": "1", "2": "2", "3": "3", "4": "4", "↑": "up", "↓": "down", Tab: "tab", Enter: "enter", y: "y", n: "n", Esc: "esc" };
 
-function agent(over: Partial<AgentSummary> & { id: string }): AgentSummary {
-  return {
-    title: "测试会话",
-    provider: "codex",
-    cwdLabel: "proj",
-    status: "idle",
-    archived: false,
-    lastActivityAt: 1000,
-    pendingCount: 0,
-    workspaceId: null,
-    ...over,
-  };
+function terminal(over: Partial<TerminalSummary> & { paneKey: string }): TerminalSummary {
+  return { handle: "term_1", title: "Claude", agent: "claude", state: "done", stateStartedAt: 1000, sessionId: "s", lastAssistantMessage: null, tool: null, ...over };
 }
 
-function workspace(id: string, name: string, agents: AgentSummary[], projectName = "proj"): WorkspaceSummary {
-  return { id, name, projectName, agents, directory: `/tmp/${id}` };
+function workspace(agents: TerminalSummary[] = [], over: Partial<WorkspaceSummary> = {}): WorkspaceSummary {
+  return { id: "r1::/tmp/proj", name: "master", projectName: "proj", repoId: "r1", directory: "/tmp/proj", status: "idle", terminalCount: agents.length, agents, ...over };
 }
 
 function collectButtons(card: Record<string, unknown>): Array<Record<string, unknown>> {
   const body = card["body"] as { elements: Array<Record<string, unknown>> };
   const out: Array<Record<string, unknown>> = [];
-  for (const el of body.elements) {
-    if (el["tag"] !== "column_set") continue;
-    for (const col of el["columns"] as Array<Record<string, unknown>>) {
-      for (const inner of col["elements"] as Array<Record<string, unknown>>) {
-        if (inner["tag"] === "button") out.push(inner);
-      }
+  const walk = (nodes: Array<Record<string, unknown>>): void => {
+    for (const node of nodes) {
+      if (node["tag"] === "button") out.push(node);
+      else if (node["tag"] === "column_set") for (const col of node["columns"] as Array<Record<string, unknown>>) walk(col["elements"] as Array<Record<string, unknown>>);
     }
-  }
+  };
+  walk(body.elements);
   return out;
 }
 
 /** 飞书 2.0 回调值在 behaviors 里；按钮顶层 value 不会回到 card.action.trigger。 */
-function callbackValue(button: Record<string, unknown>): unknown {
+function callbackValue(button: Record<string, unknown>): Record<string, unknown> {
   const behaviors = button["behaviors"] as Array<Record<string, unknown>>;
-  const callback = behaviors.find((b) => b["type"] === "callback");
-  return callback?.["value"];
+  return (behaviors.find((b) => b["type"] === "callback")?.["value"] ?? {}) as Record<string, unknown>;
 }
 
-/** picker 把每条会话放进 column_set 的左侧列，这里一并收集，保持按文档顺序。 */
+const labels = (card: Record<string, unknown>): string[] => collectButtons(card).map((b) => (b["text"] as { content: string }).content);
+
+/** 按文档顺序收集卡片里的全部文字，包括 column_set 里的。 */
 function collectMarkdown(card: Record<string, unknown>): string {
   const body = card["body"] as { elements: Array<Record<string, unknown>> };
   const out: string[] = [];
@@ -62,500 +56,332 @@ function collectMarkdown(card: Record<string, unknown>): string {
   return out.join("\n");
 }
 
+const blocks = (card: Record<string, unknown>): string[] =>
+  (card["body"] as { elements: Array<{ content?: string }> }).elements.filter((e) => typeof e.content === "string").map((e) => e.content!);
+const header = (card: Record<string, unknown>): { title: string; template: string } => {
+  const h = card["header"] as { title: { content: string }; template: string };
+  return { title: h.title.content, template: h.template };
+};
+
 describe("schema 2.0", () => {
-  test("全部卡片顶层 schema 为 2.0", () => {
-    const picker = builders.workspacePicker({
-      workspaces: [workspace("w1", "W", [agent({ id: "a1" })])],
-      page: 0,
-      pickerRevision: 1,
-      currentAgentId: null,
-      connected: true,
-    });
-    expect(picker["schema"]).toBe("2.0");
-    const sessions = builders.sessionPicker({
-      workspace: workspace("w1", "W", [agent({ id: "a1" })]),
-      workspaces: [], pickerRevision: 1, currentAgentId: null, connected: true,
-    });
-    expect(sessions["schema"]).toBe("2.0");
-
-    const current = builders.current({ agent: agent({ id: "a1" }) });
-    expect(current["schema"]).toBe("2.0");
-
-    const perm = builders.permission({
-      permission: {
-        requestId: "r1",
-        agentId: "a1",
-        kind: "tool",
-        title: "t",
-        summary: "s",
-        mappable: true,
-      },
-      agentTitle: "会话",
-    });
-    expect(perm["schema"]).toBe("2.0");
-
-    const resolved = builders.permissionResolved({ agentTitle: "会话", outcome: "allow" });
-    expect(resolved["schema"]).toBe("2.0");
-
-    const notice = builders.notice({ title: "提示", text: "内容" });
-    expect(notice["schema"]).toBe("2.0");
+  test("全部卡片顶层 schema 为 2.0，按钮用 behaviors callback 而不是 1.0 的 action 容器", () => {
+    const cards = [
+      builders.workspacePicker({ workspaces: [workspace()], page: 0, pickerRevision: 1, currentWorktreeId: null, connected: true, truncated: false }),
+      builders.sessionPicker({ workspace: workspace(), terminals: [terminal({ paneKey: PANE })], pickerRevision: 1, currentPaneKey: null, connected: true, truncated: false }),
+      builders.current({ terminal: terminal({ paneKey: PANE }), workspace: workspace() }),
+      builders.attention({ terminal: terminal({ paneKey: PANE, state: "waiting" }), screen: ["❯ 1. red"], expired: false, seq: 0 }),
+      builders.notice({ title: "提示", text: "内容" }),
+      builders.help({ commands: true }),
+      builders.history({ terminal: terminal({ paneKey: PANE }), workspace: null, messages: [], hasOlder: false, screen: null }),
+      builders.overview({ workspaces: [], currentPaneKey: null, boundWorktreeId: null, boundChatId: null, status: status() }),
+      builders.shellResult({ job: job(), output: "" }),
+      builders.shellConfirm({ pending: { id: "p1", command: "rm -rf build", cwd: "/tmp", chatId: "c", risk: "删除文件", at: 0 }, connected: true }),
+      builders.reply(reply()),
+    ];
+    for (const card of cards) {
+      expect(card["schema"]).toBe("2.0");
+      const body = card["body"] as { elements: Array<Record<string, unknown>> };
+      expect(body.elements.some((el) => el["tag"] === "action")).toBe(false);
+      for (const btn of collectButtons(card)) {
+        expect(btn["value"]).toBeUndefined();
+        expect(Array.isArray(btn["behaviors"])).toBe(true);
+      }
+    }
   });
 });
 
 describe("workspace picker", () => {
-  const ws = (id: string, name: string, agents: AgentSummary[], projectName = "proj"): WorkspaceSummary =>
-    workspace(id, name, agents, projectName);
+  const picker = (workspaces: WorkspaceSummary[], over: Partial<Parameters<CardBuilders["workspacePicker"]>[0]> = {}) =>
+    builders.workspacePicker({ workspaces, page: 0, pickerRevision: 7, currentWorktreeId: null, connected: true, truncated: false, ...over });
 
-  test("one row per workspace, aggregated counts, current marked", () => {
-    const card = builders.workspacePicker({
-      workspaces: [
-        ws("w1", "修复登录", [
-          agent({ id: "a1", status: "running" }),
-          agent({ id: "a2", pendingCount: 2 }),
-        ]),
-        ws("w2", "文档", [agent({ id: "a3" })]),
-      ],
-      page: 0,
-      pickerRevision: 1,
-      currentAgentId: "a1",
-      connected: true,
-    });
-    const text = collectMarkdown(card);
+  test("一行一个 workspace：项目名、状态、终端数、运行与待处理；“当前”按绑定的 workspace 判断", () => {
+    const text = collectMarkdown(picker([
+      workspace([
+        terminal({ paneKey: "a", state: "working" }),
+        terminal({ paneKey: "b", state: "waiting" }),
+        terminal({ paneKey: "c", state: "blocked" }),
+      ], { name: "修复登录", projectName: "web", status: "permission", terminalCount: 4 }),
+      workspace([], { name: "文档", id: "r2::/tmp/docs", projectName: "docs" }),
+    ], { currentWorktreeId: "r2::/tmp/docs" }));
     expect(text).toContain("**修复登录**");
-    expect(text).toContain("2 个会话");
-    expect(text).toContain("1 运行中");
-    expect(text).toContain("⚠️ 2 待处理");
-    expect(text).toContain("**当前**");
-    expect(text).toContain("**文档**");
+    expect(text).toContain("web · permission · 4 个终端 · 1 运行中 · ⚠️ 2 待处理");
+    // 绑定的是普通 shell 终端时它不在 agent 行里，所以“当前”只看绑定的 workspace。
+    expect(text).not.toContain("⚠️ 2 待处理 · **当前**");
+    expect(text).toContain("**文档**\ndocs · idle · 0 个终端 · **当前**");
   });
 
-  test("expanding a workspace carries its id and the picker revision", () => {
-    const card = builders.workspacePicker({
-      workspaces: [ws("w1", "W", [agent({ id: "a1" })])],
-      page: 0, pickerRevision: 7, currentAgentId: null, connected: true,
-    });
-    const selects = collectButtons(card).filter(
-      (b) => (callbackValue(b) as { action: string }).action === "select_workspace",
-    );
-    expect(selects).toHaveLength(1);
-    expect(callbackValue(selects[0]!)).toMatchObject({ action: "select_workspace", workspaceId: "w1", pickerRevision: 7 });
+  test("展开按钮带 workspace id 和 picker revision", () => {
+    const buttons = collectButtons(picker([workspace()])).filter((b) => callbackValue(b)["action"] === "select_workspace");
+    expect(buttons).toHaveLength(1);
+    expect(callbackValue(buttons[0]!)).toEqual({ action: "select_workspace", workspaceId: "r1::/tmp/proj", pickerRevision: 7 });
   });
 
-  test("paginates at five per page and only shows the buttons that exist", () => {
-    const workspaces = Array.from({ length: 7 }, (_, i) => ws(`w${i}`, `W${i}`, [agent({ id: `a${i}` })]));
-    const p0 = builders.workspacePicker({ workspaces, page: 0, pickerRevision: 1, currentAgentId: null, connected: true });
-    const labels0 = collectButtons(p0).map((b) => (b["text"] as { content: string }).content);
-    expect(labels0.filter((l) => l === "展开")).toHaveLength(5);
-    expect(labels0).toContain("下一页");
-    expect(labels0).not.toContain("上一页");
-
-    const p1 = builders.workspacePicker({ workspaces, page: 1, pickerRevision: 1, currentAgentId: null, connected: true });
-    const labels1 = collectButtons(p1).map((b) => (b["text"] as { content: string }).content);
-    expect(labels1.filter((l) => l === "展开")).toHaveLength(2);
-    expect(labels1).toContain("上一页");
-    expect(labels1).not.toContain("下一页");
+  test("每页五个，只显示存在的翻页按钮；列表不全时说明", () => {
+    const many = Array.from({ length: 7 }, (_, i) => workspace([], { id: `r${i}::/p`, name: `W${i}` }));
+    const p0 = labels(picker(many));
+    expect(p0.filter((l) => l === "展开")).toHaveLength(5);
+    expect(p0).toContain("下一页");
+    expect(p0).not.toContain("上一页");
+    const p1 = labels(picker(many, { page: 1 }));
+    expect(p1.filter((l) => l === "展开")).toHaveLength(2);
+    expect(p1).toContain("上一页");
+    expect(p1).not.toContain("下一页");
+    expect(collectMarkdown(picker(many))).toContain("第 1/2 页");
+    expect(collectMarkdown(picker([workspace()], { truncated: true }))).toContain("列表不全");
   });
 
-  test("offline and empty states are stated, not implied", () => {
-    const offline = builders.workspacePicker({ workspaces: [], page: 0, pickerRevision: 1, currentAgentId: null, connected: false });
+  test("离线和空列表都明说", () => {
+    const offline = picker([], { connected: false });
     expect(collectMarkdown(offline)).toContain("未连接");
-    expect((offline as { header: { template: string } }).header.template).toBe("orange");
-    const empty = builders.workspacePicker({ workspaces: [], page: 0, pickerRevision: 1, currentAgentId: null, connected: true });
-    expect(collectMarkdown(empty)).toContain("没有 workspace");
-  });
-
-  test("buttons use 2.0 behaviors callback, not a 1.0 action container", () => {
-    const card = builders.workspacePicker({
-      workspaces: [ws("w1", "W", [agent({ id: "a1" })])],
-      page: 0, pickerRevision: 1, currentAgentId: null, connected: true,
-    });
-    const body = card["body"] as { elements: Array<Record<string, unknown>> };
-    expect(body.elements.some((el) => el["tag"] === "action")).toBe(false);
-    const btn = collectButtons(card)[0]!;
-    expect(btn["tag"]).toBe("button");
-    expect(btn["value"]).toBeUndefined();
+    expect(header(offline).template).toBe("orange");
+    expect(collectMarkdown(picker([]))).toContain("没有 workspace");
+    expect(collectMarkdown(picker([]))).not.toContain("未连接");
   });
 });
 
 describe("session picker", () => {
-  const ws = (agents: AgentSummary[]): WorkspaceSummary => workspace("w1", "修复登录", agents, "paseo-feishu");
+  const picker = (terminals: TerminalSummary[], currentPaneKey: string | null = null) =>
+    builders.sessionPicker({ workspace: workspace(terminals, { projectName: "orca-feishu" }), terminals, pickerRevision: 3, currentPaneKey, connected: true, truncated: false });
 
-  test("lists only this workspace's sessions and marks the bound one without a button", () => {
-    const card = builders.sessionPicker({
-      workspace: ws([agent({ id: "a1", title: "甲" }), agent({ id: "a2", title: "乙" })]),
-      workspaces: [], pickerRevision: 1, currentAgentId: "a1", connected: true,
+  test("列出这个 workspace 的终端：种类和状态；当前的那个没有切换按钮", () => {
+    const card = picker([
+      terminal({ paneKey: "a", title: "甲", state: "working" }),
+      terminal({ paneKey: "b", title: "乙", state: "waiting" }),
+      terminal({ paneKey: "c", title: "zsh", agent: null, state: null, stateStartedAt: null, sessionId: null }),
+    ], "a");
+    const text = collectMarkdown(card);
+    expect(text).toContain("**master** · orca-feishu\n3 个终端");
+    expect(text).toContain("**甲**\nclaude · 运行中");
+    expect(text).toContain("**乙**\nclaude · ⚠️ 等待处理");
+    expect(text).toContain("**zsh**\nshell · 普通终端");
+    expect(text).toContain("当前");
+    const selects = collectButtons(card).filter((b) => callbackValue(b)["action"] === "select_terminal");
+    expect(selects.map((b) => callbackValue(b)["paneKey"])).toEqual(["b", "c"]);
+  });
+
+  test("句柄还没签发的终端显示启动中，不可选", () => {
+    const card = picker([terminal({ paneKey: PANE, handle: null })]);
+    expect(collectMarkdown(card)).toContain("claude · 启动中");
+    expect(collectMarkdown(card)).toContain("暂不可选");
+    expect(collectButtons(card).filter((b) => callbackValue(b)["action"] === "select_terminal")).toHaveLength(0);
+  });
+
+  test("切换按钮的 value 里 paneKey 落在前 128 个字符内：同一个 workspace 里的终端靠它区分", () => {
+    const card = picker([terminal({ paneKey: PANE })]);
+    const value = collectButtons(card).map(callbackValue).find((v) => v["action"] === "select_terminal")!;
+    expect(value).toEqual({ action: "select_terminal", paneKey: PANE, pickerRevision: 3, worktreeId: "r1::/tmp/proj" });
+    expect(JSON.stringify(value).slice(0, 128)).toContain(PANE);
+  });
+
+  test("可以返回 workspace 列表；空 workspace 明说", () => {
+    const back = collectButtons(picker([terminal({ paneKey: PANE })])).find((b) => callbackValue(b)["action"] === "back_workspaces");
+    expect(callbackValue(back!)).toEqual({ action: "back_workspaces", pickerRevision: 3 });
+    expect(collectMarkdown(picker([]))).toContain("还没有终端");
+  });
+});
+
+describe("需要处理卡", () => {
+  const attention = (over: Partial<Parameters<CardBuilders["attention"]>[0]> = {}) =>
+    builders.attention({ terminal: terminal({ paneKey: PANE, state: "waiting", stateStartedAt: 1795501795667 }), screen: ["  2. green", "Enter to select   "], expired: false, seq: 0, ...over });
+  const KEYS = ["1", "2", "3", "4", "↑", "↓", "Tab", "Enter", "y", "n", "Esc"];
+
+  test("显示终端画面，按键按钮都带 paneKey、stateStartedAt 和白名单里的键名", () => {
+    const card = attention();
+    expect(collectMarkdown(card)).toContain("**Claude**\nclaude · ⚠️ 等待处理");
+    expect(collectMarkdown(card)).toContain("```\n  2. green\nEnter to select\n```");
+    const values = collectButtons(card).map(callbackValue);
+    expect(values.map((v) => v["key"])).toEqual(KEYS.map((k) => LABEL_TO_KEY[k]));
+    for (const value of values) {
+      expect(value).toEqual({ action: "send_key", key: value["key"], seq: 0, paneKey: PANE, stateStartedAt: 1795501795667 });
+      expect(TERMINAL_KEYS).toContain(value["key"]);
+    }
+    expect(header(card)).toEqual({ title: "Orca · 需要处理", template: "orange" });
+  });
+
+  test("键名和 seq 落在 value 的前 128 个字符里：同一个键换过 seq 后，SDK 不会把它当成重复点击", () => {
+    const press = (card: Record<string, unknown>, label: string): string =>
+      JSON.stringify(callbackValue(collectButtons(card).find((b) => (b["text"] as { content: string }).content === label)!));
+    const first = press(attention(), "↓");
+    const next = press(attention({ seq: 1 }), "↓");
+    expect(first.slice(0, 128)).not.toBe(next.slice(0, 128));
+    expect(first.slice(0, 128)).toContain('"seq":0');
+    // stateStartedAt 在 128 个字符之后也不碍事：同一张卡上不同键靠 key 区分，不同卡靠 messageId 区分。
+    expect(first).toContain("1795501795667");
+  });
+
+  test("过期之后去掉按钮并说明；Esc 不设成危险色，Enter 是主操作", () => {
+    const expired = attention({ expired: true });
+    expect(collectButtons(expired)).toHaveLength(0);
+    expect(collectMarkdown(expired)).toContain("提示已经变化");
+    expect(collectMarkdown(expired)).not.toContain("按键会原样发到终端");
+    expect(header(expired)).toEqual({ title: "Orca · 需要处理（已过期）", template: "grey" });
+    const byLabel = Object.fromEntries(collectButtons(attention()).map((b) => [(b["text"] as { content: string }).content, b["type"]]));
+    expect(byLabel["Esc"]).toBe("default");
+    expect(byLabel["Enter"]).toBe("primary");
+    expect(Object.values(byLabel)).not.toContain("danger");
+  });
+});
+
+describe("回复卡", () => {
+  const NOW = 1_800_000_000_000;
+
+  test("进行中：标题、当前工具、画面尾部、已用时间，最后是更新时间", () => {
+    const card = createCardBuilders(() => NOW).reply({
+      title: "修复登录回调丢失", phase: "正在使用工具", updatedAt: NOW - 125_000, startedAt: NOW - 60_000, text: "", incomplete: false,
+      tool: { name: "Bash", input: "sleep 25; echo T1-LONG" }, screen: ["  125 egg", "  ⎿  running", "   "],
+    });
+    expect(blocks(card)).toEqual([
+      "**修复登录回调丢失**",
+      "工具：Bash · sleep 25; echo T1-LONG",
+      "```\n  125 egg\n  ⎿  running\n```",
+      "已用时间：1 分钟",
+      "最近更新：2 分钟前",
+    ]);
+    expect(header(card)).toEqual({ title: "Orca · 正在使用工具", template: "blue" });
+  });
+
+  test("还没读到画面时说等待画面；有原因时跟在标题后面", () => {
+    const card = createCardBuilders(() => NOW).reply({ title: "T", phase: "等待处理", updatedAt: NOW, startedAt: null, text: "", incomplete: false, tool: null, screen: null });
+    expect(blocks(card)).toEqual(["**T**", "等待画面…", "最近更新：刚刚"]);
+    expect(header(card).template).toBe("orange");
+    const gone = createCardBuilders(() => NOW).reply({ title: "T", phase: "已结束", reason: "agent 已退出", updatedAt: NOW, startedAt: null, text: "", incomplete: false, tool: null, screen: null });
+    // agent 已经退出：没有正文可显示，也不拿“暂无助手内容”充数。
+    expect(blocks(gone)).toEqual(["**T**", "原因：agent 已退出", "最近更新：刚刚"]);
+    expect(header(gone).template).toBe("grey");
+  });
+
+  test("结束之后显示最终正文；不完整时说明；标题配色只标出要人动手的状态", () => {
+    const final = createCardBuilders(() => NOW).reply({ title: "T", phase: "已完成", updatedAt: NOW, startedAt: NOW - 1000, text: "最终答案", incomplete: false, tool: null, screen: null });
+    expect(blocks(final)).toEqual(["**T**", "最终答案", "最近更新：刚刚"]);
+    expect(header(final).template).toBe("green");
+    const partial = createCardBuilders(() => NOW).reply({ title: "T", phase: "已完成", updatedAt: NOW, startedAt: null, text: "  ⎿  Interrupted", incomplete: true, tool: null, screen: null });
+    expect(blocks(partial)).toEqual(["**T**", "  ⎿  Interrupted", "回答不完整（只有终端画面的尾部），请到 Orca 查看完整内容。", "最近更新：刚刚"]);
+    expect(blocks(createCardBuilders(() => NOW).reply({ title: "T", phase: "已完成", updatedAt: NOW, startedAt: null, text: "", incomplete: false, tool: null, screen: null }))[1]).toBe("暂无助手内容");
+    expect(header(createCardBuilders(() => NOW).reply({ ...reply(), phase: "没见过的阶段" })).template).toBe("grey");
+  });
+});
+
+function reply(): ReplyView {
+  return { title: "T", phase: "处理中", updatedAt: 0, startedAt: null, text: "", incomplete: false, tool: null, screen: null };
+}
+
+function job() {
+  return { id: "j1", command: "ls", cwd: "/tmp", chatId: "c", startedAt: 0, endedAt: null, exitCode: null, pid: 1, logPath: "/tmp/j1.log", notified: false };
+}
+
+function status(over: Partial<StatusSnapshot> = {}): StatusSnapshot {
+  return {
+    orca: { appVersion: "1.4.268", runtimeState: "ready" }, orcaError: null, pollOk: true, lastPollAt: 1_800_059_400_000, truncated: false,
+    host: { hostname: "voyager", platform: "linux 6.8", cpuCount: 12, loadAvg: [0.5, 0.4, 0.3], totalMemBytes: 16 * 1024 ** 3, freeMemBytes: 8 * 1024 ** 3, uptimeSec: 3 * 86_400 },
+    processRssBytes: 200 * 1024 ** 2,
+    ...over,
+  };
+}
+
+describe("历史、帮助、当前终端", () => {
+  test("历史分角色展示，带上工具名；十段摘录都在卡片预算内", () => {
+    const card = builders.history({
+      terminal: terminal({ paneKey: PANE }), workspace: workspace(), hasOlder: true,
+      messages: [
+        { role: "user", text: "跑一下测试", tools: [] },
+        { role: "assistant", text: "", tools: ["AskUserQuestion", "Bash"] },
+        ...Array.from({ length: 8 }, (_, i) => ({ role: i % 2 ? "assistant" as const : "user" as const, text: excerpt("长".repeat(1400), 1000), tools: [] })),
+      ],
+      screen: null,
     });
     const text = collectMarkdown(card);
-    expect(text).toContain("修复登录");
-    expect(text).toContain("甲");
-    expect(text).toContain("乙");
-    expect(text).toContain("当前");
-    const selects = collectButtons(card).filter(
-      (b) => (callbackValue(b) as { action: string }).action === "select_agent",
-    );
-    // 只有未绑定的那条有「选择」按钮
-    expect(selects).toHaveLength(1);
-    expect(callbackValue(selects[0]!)).toMatchObject({ agentId: "a2" });
+    expect(text).toContain("**用户**\n跑一下测试");
+    expect(text).toContain("**助手** · 工具：AskUserQuestion、Bash\n");
+    expect(text.length).toBeLessThanOrEqual(12_000);
+    expect(text.match(/摘录已截断，请到 Orca 查看完整内容/g)).toHaveLength(8);
+    expect(collectButtons(card).map(callbackValue)).toEqual(expect.arrayContaining([{ latest: false, action: "history_page" }, { latest: true, action: "history_page" }]));
+    expect(header(card).title).toBe("Orca · 终端历史（摘录）");
   });
 
-  test("offers a way back to the workspace list", () => {
-    const card = builders.sessionPicker({
-      workspace: ws([agent({ id: "a1" })]),
-      workspaces: [], pickerRevision: 3, currentAgentId: null, connected: true,
-    });
-    const back = collectButtons(card).find(
-      (b) => (callbackValue(b) as { action: string }).action === "back_workspaces",
-    );
-    expect(callbackValue(back!)).toMatchObject({ action: "back_workspaces", pickerRevision: 3 });
+  test("读不到对话记录时显示画面尾部，没有可翻的按钮", () => {
+    const card = builders.history({ terminal: terminal({ paneKey: PANE }), workspace: null, messages: [], hasOlder: false, screen: ["❯ done"] });
+    const text = collectMarkdown(card);
+    expect(text).toContain("读不到对话记录");
+    expect(text).toContain("```\n❯ done\n```");
+    expect(collectButtons(card).map(callbackValue).filter((v) => v["action"] === "history_page")).toEqual([]);
+    const quiet = collectMarkdown(builders.history({ terminal: terminal({ paneKey: PANE }), workspace: null, messages: [], hasOlder: false, screen: null }));
+    expect(quiet).toContain("没有用户或助手消息");
+    // 有对话记录（只是这 100 条里没有消息）时，“回到最新”还在。
+    expect(collectButtons(builders.history({ terminal: terminal({ paneKey: PANE }), workspace: null, messages: [], hasOlder: false, screen: null })).map(callbackValue))
+      .toContainEqual({ latest: true, action: "history_page" });
   });
 
-  test("an empty workspace says so instead of showing an empty card", () => {
-    const card = builders.sessionPicker({
-      workspace: ws([]), workspaces: [], pickerRevision: 1, currentAgentId: null, connected: true,
-    });
-    expect(collectMarkdown(card)).toContain("还没有会话");
-  });
-});
-
-describe("审批卡", () => {
-  const permInput = {
-    permission: {
-      requestId: "req-abc-123-xyz-000",
-      agentId: "agent-1",
-      kind: "tool" as const,
-      title: "运行命令",
-      summary: "仅展示这段摘要",
-      mappable: true,
-    },
-    agentTitle: "我的会话",
-  };
-
-  test("requestId 落在 value 序列化后前 128 字符内", () => {
-    const card = builders.permission(permInput);
-    const approve = collectButtons(card).find(
-      (b) => (callbackValue(b) as { action: string }).action === "approve_permission",
-    );
-    const deny = collectButtons(card).find(
-      (b) => (callbackValue(b) as { action: string }).action === "deny_permission",
-    );
-    expect(approve).toBeDefined();
-    expect(deny).toBeDefined();
-    for (const btn of [approve, deny]) {
-      const serialized = JSON.stringify(callbackValue(btn!));
-      expect(serialized.slice(0, 128)).toContain(permInput.permission.requestId);
-    }
-  });
-
-  test("不同请求生成不同 value（不撞 SDK 去重键）", () => {
-    const c1 = builders.permission(permInput);
-    const c2 = builders.permission(permInput);
-    const v1 = JSON.stringify(
-      callbackValue(
-        collectButtons(c1).find(
-          (b) => (callbackValue(b) as { action: string }).action === "approve_permission",
-        )!,
-      ),
-    );
-    const v2 = JSON.stringify(
-      callbackValue(
-        collectButtons(c2).find(
-          (b) => (callbackValue(b) as { action: string }).action === "approve_permission",
-        )!,
-      ),
-    );
-    expect(v1).not.toBe(v2);
-  });
-
-  test("展示权限摘要", () => {
-    const card = builders.permission({
-      permission: { ...permInput.permission, summary: "仅展示这段摘要" },
-      agentTitle: "我的会话",
-    });
-    expect(collectMarkdown(card)).toContain("仅展示这段摘要");
-  });
-
-  test("已处理卡区分 allow/deny/resolved_elsewhere", () => {
-    const a = builders.permissionResolved({ agentTitle: "T", outcome: "allow" });
-    const d = builders.permissionResolved({ agentTitle: "T", outcome: "deny" });
-    const e = builders.permissionResolved({ agentTitle: "T", outcome: "resolved_elsewhere" });
-    expect(collectMarkdown(a)).toContain("已允许");
-    expect(collectMarkdown(d)).toContain("已拒绝");
-    expect(collectMarkdown(e)).toContain("Paseo");
-  });
-});
-
-
-describe("local navigation cards", () => {
-  test("help lists the local navigation buttons and commands explain forwarding", () => {
-    const help = builders.help({ commands: false });
-    expect(collectButtons(help).map(callbackValue)).toEqual([
+  test("帮助卡的命令说明和本地导航", () => {
+    expect(collectButtons(builders.help({ commands: false })).map(callbackValue)).toEqual([
       { action: "navigate", destination: "sessions" },
       { action: "navigate", destination: "overview" },
       { action: "navigate", destination: "status" },
       { action: "navigate", destination: "history" },
       { action: "navigate", destination: "commands" },
     ]);
-    const commands = collectMarkdown(builders.help({ commands: true }));
-    for (const command of ["/help", "/sessions", "/overview", "/status", "/history", "/history more"]) expect(commands).toContain(command);
-    expect(commands).toContain("普通文字");
+    const commands = blocks(builders.help({ commands: true })).find((c) => c.includes("/history more"))!;
+    for (const command of ["/help", "/sessions", "/overview", "/status", "/behavior", "/queue", "/shell", "/history", "/history more"]) expect(commands).toContain(`\`${command}\``);
+    expect(commands.split("\n")).toHaveLength(9);
+    expect(collectMarkdown(builders.help({ commands: false }))).toContain("普通文字会发送到当前终端");
+    expect(blocks(builders.help({ commands: false })).some((c) => c.includes("/sessions"))).toBe(false);
   });
 
-  test("current binding and picker use neutral hierarchy and real state", () => {
-    const current = builders.current({ agent: agent({ id: "a1", title: "Relay", cwdLabel: "work/relay", status: "running" }) });
-    expect(collectMarkdown(current)).toContain("Relay");
-    expect(collectMarkdown(current)).toContain("work/relay");
-    expect(collectMarkdown(current)).toContain("运行中");
-    expect(collectMarkdown(current)).toContain("后续消息将发送到此会话");
-    expect(JSON.stringify(current)).not.toContain("bindingRevision");
-    expect(current.header).toMatchObject({ template: "grey" });
-    const picker = builders.sessionPicker({ workspace: workspace("w1", "W", [agent({ id: "a1" })]), workspaces: [], pickerRevision: 1, currentAgentId: "a1", connected: true });
-    expect(collectButtons(picker).every((b) => b.type === "default")).toBe(true);
-  });
-
-  test("history retains all ten excerpts within the card text budget with explicit truncation", () => {
-    const card = builders.history({ agent: agent({ id: "a1" }), hasOlder: true, messages: Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? "assistant" as const : "user" as const, timestamp: "2026-10-19T10:00:00Z", text: excerpt("长".repeat(1400), 1000) })) });
-    const md = collectMarkdown(card);
-    expect(md.length).toBeLessThanOrEqual(12000);
-    expect(md.match(/摘录已截断/g)).toHaveLength(10);
-    expect(md.match(/10-19 \d{2}:\d{2}/g)).toHaveLength(10);
-    expect(md).toContain("Paseo 查看完整内容");
-    expect(collectButtons(card).map(callbackValue)).toEqual(expect.arrayContaining([
-      { action: "history_page", latest: false },
-      { action: "history_page", latest: true },
-    ]));
+  test("当前终端卡：标题、种类状态、workspace 与目录", () => {
+    const card = builders.current({ terminal: terminal({ paneKey: PANE, title: "Relay", state: "working" }), workspace: workspace() });
+    const text = collectMarkdown(card);
+    expect(text).toContain("**Relay**\nclaude · 运行中\nworkspace：master · `/tmp/proj`");
+    expect(text).toContain("后续消息将发送到此终端");
+    expect(JSON.stringify(card)).not.toContain("bindingRevision");
+    expect(header(card).template).toBe("grey");
   });
 });
 
-describe("reading hierarchy", () => {
-  const NOW = Date.parse("2026-10-24T00:53:00Z");
+describe("状态总览", () => {
+  const NOW = 1_800_060_000_000;
   const at = createCardBuilders(() => NOW);
-  const ago = (ms: number) => NOW - ms;
+  const overview = (workspaces: WorkspaceSummary[], over: Partial<Parameters<CardBuilders["overview"]>[0]> = {}) =>
+    at.overview({ workspaces, currentPaneKey: null, boundWorktreeId: null, boundChatId: null, status: status(), ...over });
 
-  test("reply puts identity and body before the timestamp", () => {
-    const card = at.reply({
-      title: "修复登录回调丢失",
-      phase: "正在使用工具",
-      updatedAt: ago(125_000),
-      text: "已定位到登录回调。",
-      incomplete: false,
-    });
-    const blocks = (card["body"] as { elements: Array<{ content: string }> }).elements.map((e) => e.content);
-    expect(blocks[0]).toBe("**修复登录回调丢失**");
-    expect(blocks[1]).toBe("已定位到登录回调。");
-    expect(blocks.at(-1)).toBe("最近事件：2 分钟前");
-  });
-
-  test("reply header colour only flags states that need the user", () => {
-    const template = (phase: string): unknown =>
-      (at.reply({ title: "T", phase, updatedAt: NOW, text: "x", incomplete: false }) as {
-        header: { template: string };
-      }).header.template;
-    expect(template("处理中")).toBe("blue");
-    expect(template("等待授权")).toBe("orange");
-    expect(template("等待回答（请回 Paseo）")).toBe("orange");
-    expect(template("已完成")).toBe("green");
-    expect(template("失败")).toBe("red");
-    expect(template("没见过的阶段")).toBe("grey");
-  });
-
-  test("reply distinguishes waiting for first output from a genuinely empty result", () => {
-    const blocks = (phase: string, text: string): string =>
-      JSON.stringify(
-        at.reply({ title: "T", phase, updatedAt: NOW, text, incomplete: false }),
-      );
-    expect(blocks("处理中", "")).toContain("等待公开进展");
-    expect(blocks("已完成", "")).toContain("暂无公开助手内容");
-  });
-
-  test("picker shows one compact line per agent and only the current one lacks a switch button", () => {
-    const card = at.sessionPicker({
-      workspace: workspace("w1", "W", [
-        agent({ id: "a1", title: "甲", status: "running", cwdLabel: "a/b", lastActivityAt: ago(125_000) }),
-        agent({ id: "a2", title: "乙", cwdLabel: "c/d", lastActivityAt: ago(60_000) }),
+  test("Orca、宿主机、全部 workspace 与 agent 的状态在一屏里", () => {
+    const text = collectMarkdown(overview([
+      workspace([
+        terminal({ paneKey: "run", title: "修登录", state: "working" }),
+        terminal({ paneKey: "wait", title: "等我回答", state: "waiting" }),
       ]),
-      workspaces: [],
-      pickerRevision: 1,
-      currentAgentId: "a1",
-      connected: true,
-    });
+      workspace([], { id: "r2::/tmp/docs", name: "文档", projectName: "docs", status: "done" }),
+    ], { currentPaneKey: "run", boundWorktreeId: "r2::/tmp/docs", boundChatId: "c" }));
+    expect(text).toContain("**Orca**\n1.4.268 · 运行时 ready\n状态轮询：正常（10 分钟前）");
+    expect(text).toContain("**宿主机**");
+    expect(text).toContain("voyager · linux 6.8 · 12 核");
+    expect(text).toContain("内存：8.0 GB / 16 GB（50%）");
+    expect(text).toContain("2 个 agent · **1 个待你处理** · 1 个运行中");
+    // 需要你动手的排最前，并带所属 workspace；其余按 workspace 分组，当前 workspace 标出来。
+    expect(text.indexOf("等我回答 · claude · ⚠️ 等待处理 · master")).toBeLessThan(text.indexOf("**master** · proj · idle"));
+    expect(text).toContain("**修登录** · claude · 运行中 · **当前**");
+    expect(text).toContain("**文档** · docs · done · **当前**");
+    expect(header(overview([])).template).toBe("grey");
+  });
+
+  test("读不到 Orca、轮询失败、列表不全都如实说明，并把标题标成橙色", () => {
+    const card = overview([], { status: status({ orca: null, orcaError: "connection refused", pollOk: false, truncated: true }) });
     const text = collectMarkdown(card);
-    expect(text).toContain("codex · 运行中 · a/b · 2 分钟前");
-    expect(text).toContain("codex · 空闲 · c/d · 1 分钟前");
-    const selects = collectButtons(card).filter(
-      (b) => (callbackValue(b) as { action: string }).action === "select_agent",
-    );
-    expect(selects).toHaveLength(1);
-    expect(callbackValue(selects[0]!)).toMatchObject({ agentId: "a2" });
-    expect((selects[0]!["text"] as { content: string }).content).toBe("切换");
-  });
-
-  test("person rows keep their button in the same column as the description", () => {
-    const card = at.sessionPicker({
-      workspace: workspace("w1", "W", [agent({ id: "a1" }), agent({ id: "a2", lastActivityAt: 5 })]),
-      workspaces: [],
-      pickerRevision: 1,
-      currentAgentId: null,
-      connected: true,
-    });
-    const body = card["body"] as { elements: Array<Record<string, unknown>> };
-    // 会话行是「左列 markdown + 右列一个元素」，无论那个元素是按钮还是「当前」标记。
-    const rows = body.elements.filter((el) => {
-      if (el["tag"] !== "column_set") return false;
-      const cols = el["columns"] as Array<{ elements: Array<Record<string, unknown>> }>;
-      return cols.length === 2 && cols[0]?.elements[0]?.["tag"] === "markdown";
-    });
-    // 两个会话各一行，每行是「描述 + 按钮」，不是「描述」「按钮」两行。
-    expect(rows).toHaveLength(2);
-  });
-
-  test("deny is not styled as a destructive action", () => {
-    const card = at.permission({
-      permission: { requestId: "r1", agentId: "a1", kind: "tool", title: "t", summary: "s", mappable: true },
-      agentTitle: "会话",
-    });
-    const deny = collectButtons(card).find(
-      (b) => (callbackValue(b) as { action: string }).action === "deny_permission",
-    );
-    expect(deny!["type"]).not.toBe("danger");
-    const approve = collectButtons(card).find(
-      (b) => (callbackValue(b) as { action: string }).action === "approve_permission",
-    );
-    expect((approve!["text"] as { content: string }).content).toBe("允许本次");
-  });
-
-  test("command reference stays one block so list lines do not gain paragraph spacing", () => {
-    const card = at.help({ commands: true });
-    const blocks = (card["body"] as { elements: Array<{ content: string }> }).elements.filter(
-      (e) => typeof e.content === "string" && e.content.includes("/history more"),
-    );
-    expect(blocks).toHaveLength(1);
-    expect(blocks[0]!.content.split("\n")).toHaveLength(9);
+    expect(text).toContain("读不到状态：connection refused");
+    expect(text).toContain("状态轮询：⚠️ 失败");
+    expect(text).toContain("列表不全");
+    expect(text).toContain("目前没有 workspace");
+    expect(header(card).template).toBe("orange");
+    expect(header(overview([workspace([terminal({ paneKey: "w", state: "blocked" })])])).template).toBe("orange");
+    expect(collectMarkdown(overview([workspace()]))).toContain("目前没有打开的 agent");
+    expect(collectMarkdown(overview([]))).toContain("尚未绑定终端");
   });
 });
 
-describe("synthetic titles", () => {
-  const FORKED = "<chat-history-summary> Chat history from a previous Paseo agent. Source agent: 你来接着搞";
-
-  test("a forked agent's chat-history title is not shown as the session name", () => {
-    const card = buildWithForkedTitle();
-    const text = collectMarkdown(card);
-    expect(text).not.toContain("chat-history-summary");
-    expect(text).toContain("a1b2c3d4");
-  });
-
-  test("normal titles survive and long ones are shortened", () => {
+describe("标题", () => {
+  test("空标题用回退值，长标题截短，多行压成一行", () => {
     expect(displayTitle("修复登录回调丢失", "fb")).toBe("修复登录回调丢失");
     expect(displayTitle("", "fb")).toBe("fb");
     expect(displayTitle(null, "fb")).toBe("fb");
     expect(displayTitle("长".repeat(200), "fb")).toHaveLength(61);
-  });
-
-  function buildWithForkedTitle(): Record<string, unknown> {
-    return createCardBuilders(() => 0).current({
-      agent: {
-        id: "a1b2c3d4-0000",
-        title: FORKED,
-        provider: "pi",
-        cwdLabel: "oto/cpp",
-        status: "idle",
-        archived: false,
-        lastActivityAt: 0,
-        pendingCount: 0,
-        workspaceId: null,
-      },
-    });
-  }
-});
-
-describe("status overview", () => {
-  const NOW = Date.parse("2026-10-24T12:00:00Z");
-  const at = createCardBuilders(() => NOW);
-  const status = (over: Partial<StatusSnapshot> = {}): StatusSnapshot => ({
-    daemon: {
-      version: "0.13.0", serverId: "srv_1", pid: 42, startedAt: "2026-10-20T12:00:00Z",
-      listen: "127.0.0.1:6767", relay: { enabled: true, endpoint: "relay.paseo.sh:443" },
-      providers: [{ provider: "codex", available: true, error: null }],
-    },
-    daemonError: null,
-    host: {
-      hostname: "voyager", platform: "linux 6.8", cpuCount: 12, loadAvg: [0.5, 0.4, 0.3],
-      totalMemBytes: 16 * 1024 ** 3, freeMemBytes: 8 * 1024 ** 3, uptimeSec: 3 * 86_400,
-    },
-    paseoConnected: true,
-    pluginRssBytes: 200 * 1024 ** 2,
-    ...over,
-  });
-
-  test("shows daemon, host and sessions in one card", () => {
-    const card = at.overview({
-      agents: [agent({ id: "a1", title: "修复登录", status: "running" })],
-      currentAgentId: "a1", boundChatId: "c", status: status(),
-    });
-    const text = collectMarkdown(card);
-    expect(text).toContain("Paseo daemon");
-    expect(text).toContain("0.13.0");
-    expect(text).toContain("pid 42");
-    expect(text).toContain("已运行 4 天");
-    expect(text).toContain("127.0.0.1:6767");
-    expect(text).toContain("宿主机");
-    expect(text).toContain("voyager");
-    expect(text).toContain("12 核");
-    expect(text).toContain("0.50 / 0.40 / 0.30");
-    expect(text).toContain("内存：8.0 GB / 16 GB（50%）");
-    expect(text).toContain("会话");
-    expect(text).toContain("修复登录");
-  });
-
-  test("an unreachable daemon is reported, not hidden, and turns the header orange", () => {
-    const card = at.overview({
-      agents: [], currentAgentId: null, boundChatId: null,
-      status: status({ daemon: null, daemonError: "connection refused", paseoConnected: false }),
-    });
-    const text = collectMarkdown(card);
-    expect(text).toContain("读不到状态");
-    expect(text).toContain("connection refused");
-    expect(text).toContain("插件连接：⚠️ 未连接");
-    expect((card as { header: { template: string } }).header.template).toBe("orange");
-  });
-
-  test("unavailable providers are named with their error, healthy ones are not listed", () => {
-    const card = at.overview({
-      agents: [], currentAgentId: null, boundChatId: null,
-      status: status({
-        daemon: {
-          ...status().daemon!,
-          providers: [
-            { provider: "codex", available: true, error: null },
-            { provider: "kimi", available: false, error: "binary not found" },
-          ],
-        },
-      }),
-    });
-    const text = collectMarkdown(card);
-    expect(text).toContain("kimi 不可用");
-    expect(text).toContain("binary not found");
-    // 可用的 provider 不该逐个列出：正常状态是噪音
-    expect(text).not.toContain("codex：");
-  });
-
-  test("sessions waiting for the user come first and are always listed", () => {
-    const agents = [
-      ...Array.from({ length: 10 }, (_, i) => agent({ id: `idle${i}`, title: `空闲${i}`, lastActivityAt: NOW - i * 1000 })),
-      agent({ id: "wait", title: "等我审批", pendingCount: 2, lastActivityAt: NOW - 99_000 }),
-    ];
-    const card = at.overview({ agents, currentAgentId: null, boundChatId: null, status: status() });
-    const text = collectMarkdown(card);
-    expect(text).toContain("1 个待你处理");
-    expect(text).toContain("等我审批");
-    expect(text).toContain("⚠️ 待处理 2");
-    // 空闲会话有上限，但待处理的永远不会被截掉
-    expect(text.indexOf("等我审批")).toBeGreaterThan(text.indexOf("会话"));
-    const idleShown = agents.filter((a) => a.pendingCount === 0 && text.includes(a.title)).length;
-    expect(idleShown).toBeLessThanOrEqual(8);
-  });
-
-  test("no binding is stated instead of implied", () => {
-    const text = collectMarkdown(at.overview({ agents: [], currentAgentId: null, boundChatId: null, status: status() }));
-    expect(text).toContain("尚未绑定会话");
+    expect(displayTitle("a\nb   c", "fb")).toBe("a b c");
   });
 });

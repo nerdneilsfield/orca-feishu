@@ -1,27 +1,28 @@
-import { RECORD_LIMIT } from "./contracts.js";
+import { QUEUE_LIMIT_PER_TERMINAL, RECORD_LIMIT, SHELL_JOB_LIMIT } from "./contracts.js";
 import type {
-  AgentSummary,
   BindingScope,
   CardAction,
   CardResponse,
+  DeliveryState,
   FeishuCard,
   FeishuPort,
   IncomingCardAction,
   IncomingText,
-  PaseoPort,
+  OrcaPort,
   PersistedState,
   SendResult,
   SessionController,
   SessionDeps,
   StatusSnapshot,
-  WorkspaceSummary,
+  TerminalRef,
+  TerminalSummary,
   ToastType,
+  WorkspaceSummary,
 } from "./contracts.js";
-import { QUEUE_LIMIT_PER_AGENT, SHELL_JOB_LIMIT } from "./contracts.js";
-import type { ActiveTurnBehavior, PendingShellCommand, QueuedMessage, SendBehavior, ShellJob } from "./contracts.js";
+import type { PendingShellCommand, QueuedMessage, SendBehavior, ShellJob } from "./contracts.js";
 import { describeRisk } from "./shell.js";
-import { createLiveReplies } from "./live-replies.js";
-import { HistoryReadError, readHistory, type HistoryPosition } from "./history.js";
+import { createLiveReplies, isPromptState } from "./live-replies.js";
+import { readHistory, type HistoryPosition } from "./history.js";
 import { logError, logInfo } from "./log.js";
 
 // channel 负责外部输入校验；这里负责绑定、去重、转发和卡片动作。
@@ -31,6 +32,10 @@ let scopeGeneration = 0;
 
 /** 写卡串行链的单次上限：超时后放行下一张卡，不让一次挂起的 API 阻断所有翻页。 */
 const CARD_WRITE_TIMEOUT_MS = 10_000;
+/** 告诉用户丢了哪些排队消息时，每条取前面多少字。 */
+const DROPPED_HEAD = 30;
+/** 发完 Esc 之后，最多等几个轮询周期看当前轮次有没有被打断。 */
+const INTERRUPT_WAIT_POLLS = 3;
 
 function short(id: string): string {
   return `…${id.slice(-6)}`;
@@ -40,51 +45,81 @@ function logErr(scope: string, err: unknown, sensitive: readonly string[] = []):
   logError("session.failed", err, { scope }, sensitive);
 }
 
+function refOf(scope: BindingScope): TerminalRef {
+  return { worktreeId: scope.worktreeId, paneKey: scope.paneKey, handle: scope.handle };
+}
+
+function head(text: string): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > DROPPED_HEAD ? `${line.slice(0, DROPPED_HEAD)}…` : line;
+}
+
+function droppedText(dropped: readonly QueuedMessage[]): string {
+  if (dropped.length === 0) return "";
+  return `丢掉 ${dropped.length} 条排队消息：${dropped.map((q) => head(q.text)).join("｜")}`;
+}
+
+/** 一次发送给用户看的结论。 */
+type Outcome = "accepted" | "unknown" | Exclude<SendResult, { ok: true }>["reason"];
+
+const OUTCOME_TEXT: Record<Outcome, string> = {
+  accepted: "Orca 已受理（非任务完成），进展将在回复卡显示。",
+  unknown: "发送结果不确定，请到 Orca 核对，未自动重发",
+  not_found: "当前终端不可用（不存在或已关闭），消息未发送，请重新选择终端。",
+  not_connected: "Orca 未连接，消息未发送",
+  prompt_blocked: "终端正在等待操作，消息未发送。请先在“需要处理”卡上按键。",
+  rejected: "Orca 拒绝了这条消息，消息未发送。",
+};
+
 export async function createSession(deps: SessionDeps): Promise<SessionController> {
-  const { ownerOpenId, store: storeDep, paseo, feishu, cards } = deps;
+  const { ownerOpenId, store: storeDep, orca, feishu, cards } = deps;
   const now = deps.now ?? Date.now;
 
   let state: PersistedState = await storeDep.load();
   let switching = false;
-  // 审批在途集合：同一 requestId 的第二次点击（含相反按钮）在首个结果落定前一律拒绝。
-  const inFlightPermissions = new Set<string>();
   let closed = false;
   let generation = ++scopeGeneration;
+  /** startup() 的进度：Orca 还没有成功的快照时留在 pending，每次轮询再试。 */
+  let startupState: "pending" | "running" | "done" = "pending";
   const navigationCards = new Map<string, { generation: number; chatId: string }>();
-  let history: { position: HistoryPosition; messageId: string; chatId: string } | null = null;
+  let history: { position: HistoryPosition | null; messageId: string; chatId: string } | null = null;
   let historyChain: Promise<void> = Promise.resolve();
-  // 最近一次列出的 workspace：点「展开」时直接从缓存渲染，避免在 3 秒回调里再跑一次 RPC。
-  let workspaceCache: WorkspaceSummary[] | null = null;
-  let workspaceCacheAt = 0;
-
-  function setWorkspaceCache(next: WorkspaceSummary[]): void {
-    workspaceCache = next;
-    workspaceCacheAt = now();
-  }
-
-  /** 缓存只用于即时展开；超过这个时间就重新拉，避免展示过期分组。 */
-  const WORKSPACE_CACHE_MS = 60_000;
+  /** 第二层选择卡上每个终端的引用：点“切换”时不必再跑一次 terminal list。 */
+  let terminalRefs: ReadonlyMap<string, TerminalRef> = new Map();
+  /** 按键串行：同一张卡上连着按，键要按顺序到终端。 */
+  let keyWrite: Promise<unknown> = Promise.resolve();
+  /** 正在出队的终端：轮次结束和启动可能同时触发，不能把队首发两次。 */
+  const flushing = new Set<string>();
 
   function currentScope(): BindingScope | null {
     const binding = state.binding;
-    return !closed && !switching && binding?.agentId
-      ? { generation, agentId: binding.agentId, chatId: binding.chatId }
+    const target = binding?.target;
+    return !closed && !switching && binding && target
+      ? { generation, worktreeId: target.worktreeId, paneKey: target.paneKey, handle: target.handle, chatId: binding.chatId }
       : null;
   }
 
   function isCurrentScope(scope: BindingScope): boolean {
-    return !closed && !switching && generation === scope.generation && state.binding?.agentId === scope.agentId && state.binding.chatId === scope.chatId;
+    const binding = state.binding;
+    return !closed && !switching && generation === scope.generation && binding?.target?.paneKey === scope.paneKey && binding.chatId === scope.chatId;
   }
 
-  const liveReplies = createLiveReplies({ paseo, feishu, cards, isCurrent: isCurrentScope, invalidateHistory: () => { history = null; }, now });
-
-  liveReplies.bind(currentScope());
+  const liveReplies = createLiveReplies({
+    orca,
+    feishu,
+    cards,
+    now,
+    // 轮次收尾的 finally 里会走到这里：卡片或提醒出错也不会把队列卡住。
+    onTurnSettled: (scope) => flushQueue(scope.paneKey),
+    onAgentLeft: (scope) => { void dropQueue(scope.paneKey, "终端的 agent 已退出"); },
+  });
+  // 上次绑定的终端要等飞书连上、startup() 核对过之后才开始跟进：
+  // 太早绑定的话，回复卡会发到一个还没连上的飞书。
 
   function rememberNavigation(messageId: string, chatId: string): void {
     navigationCards.set(messageId, { generation, chatId });
     if (navigationCards.size > 32) navigationCards.delete(navigationCards.keys().next().value!);
   }
-
 
   // 写盘串行化：所有 save 经同一条 promise 链，避免并发交错。
   let saveChain: Promise<void> = Promise.resolve();
@@ -149,27 +184,21 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   // 发出新的选择卡：revision +1，记录新 pickerMessageId。本条触发文本不转发。
   async function sendPicker(chatId: string, page = 0): Promise<void> {
     if (switching) {
-      await safeSendText(chatId, "切换中，请稍后选择会话。");
+      await safeSendText(chatId, "切换中，请稍后选择终端。");
       return;
     }
     const expectedGeneration = generation;
     const cardEpoch = nextCardEpoch();
     const nextRev = (state.binding?.pickerRevision ?? 0) + 1;
-    const connected = paseo.isReady();
-    let workspaces: WorkspaceSummary[] = [];
-    let ok = connected;
-    if (connected) {
-      try {
-        workspaces = await paseo.listWorkspaces();
-      } catch (err) {
-        logErr("listWorkspaces", err);
-        ok = false;
-        workspaces = [];
-      }
-    }
-    if (closed || expectedGeneration !== generation || cardEpoch !== sessionCardEpoch) return;
-    const currentAgentId = state.binding?.agentId ?? null;
-    const card = cards.workspacePicker({ workspaces, page, pickerRevision: nextRev, currentAgentId, connected: ok });
+    const connected = orca.isReady();
+    const card = cards.workspacePicker({
+      workspaces: connected ? orca.listWorkspaces() : [],
+      page,
+      pickerRevision: nextRev,
+      currentWorktreeId: state.binding?.target?.worktreeId ?? null,
+      connected,
+      truncated: orca.truncated(),
+    });
     let messageId: string;
     try {
       messageId = await feishu.sendCard(chatId, card);
@@ -182,13 +211,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     state.binding = {
       chatId: state.binding?.chatId ?? chatId,
       openId: ownerOpenId,
-      agentId: currentAgentId,
+      target: state.binding?.target ?? null,
       bindingRevision: state.binding?.bindingRevision ?? 0,
       pickerMessageId: messageId,
       pickerRevision: nextRev,
       pickerWorkspaceId: null,
     };
-    setWorkspaceCache(workspaces);
     try {
       await enqueueSave();
     } catch (err) {
@@ -197,18 +225,25 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   /**
-   * 第二层：展开某个 workspace 下的会话。缓存最近一次列举，
-   * 点「展开」时不必再问 daemon（回调只有 3 秒）。
+   * 第二层：展开某个 workspace 下的终端。要点一次 CLI（terminal list），
+   * 所以在后台跑，不在 3 秒的卡片回调里等它。
    */
   async function sendSessionPicker(chatId: string, workspaceId: string, messageId: string, rev: number): Promise<void> {
-    const workspaces = workspaceCache ?? (paseo.isReady() ? await paseo.listWorkspaces().catch(() => []) : []);
-    setWorkspaceCache(workspaces);
-    if (closed || rev !== state.binding?.pickerRevision) return;
-    const workspace = workspaces.find((w) => w.id === workspaceId);
+    let terminals: TerminalSummary[];
+    const workspace = orca.isReady() ? orca.listWorkspaces().find((w) => w.id === workspaceId) ?? null : null;
     if (!workspace) {
-      await safeSendText(chatId, "这个 workspace 已不可用，请重新打开选择卡。");
+      await safeSendText(chatId, orca.isReady() ? "这个 workspace 已不可用，请重新打开选择卡。" : "Orca 未连接，读不了终端列表，请稍后刷新。");
       return;
     }
+    try {
+      terminals = await orca.listTerminals(workspaceId);
+    } catch (err) {
+      logErr("listTerminals", err);
+      await safeSendText(chatId, "终端列表读取失败，请稍后刷新。");
+      return;
+    }
+    if (closed || rev !== state.binding?.pickerRevision) return;
+    terminalRefs = new Map(terminals.flatMap((t) => (t.handle ? [[t.paneKey, { worktreeId: workspaceId, paneKey: t.paneKey, handle: t.handle }] as const] : [])));
     // 先画卡再记层级：层级落盘即代表这次绘制已经结束（成功或失败），
     // 否则「刷新留在原层」可能和用户眼前那张卡不一致。
     await paintSessionCard(
@@ -216,10 +251,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       messageId,
       cards.sessionPicker({
         workspace,
-        workspaces,
+        terminals,
         pickerRevision: rev,
-        currentAgentId: state.binding?.agentId ?? null,
-        connected: paseo.isReady(),
+        currentPaneKey: state.binding?.target?.paneKey ?? null,
+        connected: true,
+        truncated: orca.truncated(),
       }),
       generation,
     );
@@ -242,25 +278,33 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   async function sendStatus(chatId: string): Promise<void> {
     const scope = currentScope();
     if (!scope) {
-      await safeSendText(chatId, switching ? "切换中，请稍后查询状态。" : "当前未绑定会话，请先选择会话。");
+      await safeSendText(chatId, switching ? "切换中，请稍后查询状态。" : "当前未绑定终端，请先选择终端。");
       return;
     }
-    if (!paseo.isReady()) {
-      await safeSendText(chatId, "Paseo 未连接，无法读取当前会话状态。");
+    if (!orca.isReady()) {
+      await safeSendText(chatId, "Orca 未连接，无法读取当前终端状态。");
       return;
     }
     try {
-      const agent = await paseo.refreshAgent(scope.agentId);
+      const terminal = await orca.getTerminalFresh(refOf(scope));
       if (!isCurrentScope(scope)) return;
-      if (!agent || agent.archived) {
-        await safeSendText(chatId, "当前会话不可用（不存在或已归档），请重新选择会话。");
+      if (!orca.isReady()) {
+        await safeSendText(chatId, "Orca 未连接，无法读取当前终端状态。");
         return;
       }
-      await sendNavigationCard(chatId, cards.current({ agent }), scope.generation);
+      if (!terminal) {
+        await safeSendText(chatId, "当前终端不可用（不存在或已关闭），请重新选择终端。");
+        return;
+      }
+      await sendNavigationCard(chatId, cards.current({ terminal, workspace: workspaceOf(scope) }), scope.generation);
     } catch (err) {
       logErr("read status", err);
       if (isCurrentScope(scope)) await safeSendText(chatId, "状态读取失败，请稍后重试。");
     }
+  }
+
+  function workspaceOf(scope: BindingScope): WorkspaceSummary | null {
+    return orca.listWorkspaces().find((w) => w.id === scope.worktreeId) ?? null;
   }
 
   function sendHistory(chatId: string, more: boolean, expected?: Extract<CardAction, { action: "history_page" }> & { messageId: string }): Promise<void> {
@@ -269,7 +313,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       if (closed || requestedGeneration !== generation) return;
       const scope = currentScope();
       if (!scope) {
-        await safeSendText(chatId, switching ? "切换中，请稍后重新查询历史。" : "当前未绑定会话，请先选择会话。");
+        await safeSendText(chatId, switching ? "切换中，请稍后重新查询历史。" : "当前未绑定终端，请先选择终端。");
         return;
       }
       if (expected && (!history || history.messageId !== expected.messageId || history.chatId !== chatId)) {
@@ -280,32 +324,36 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         await safeSendText(chatId, "尚无历史位置，请先发送 /history。");
         return;
       }
-      if (!paseo.isReady()) {
-        await safeSendText(chatId, "Paseo 未连接，历史未读取。");
+      if (more && !history!.position) {
+        await safeSendText(chatId, "这次 /history 显示的是终端画面，没有更早的内容。");
+        return;
+      }
+      if (!orca.isReady()) {
+        await safeSendText(chatId, "Orca 未连接，历史未读取。");
         return;
       }
       try {
-        const agent = await paseo.refreshAgent(scope.agentId);
+        const terminal = await orca.getTerminalFresh(refOf(scope));
         if (!isCurrentScope(scope)) return;
-        if (!agent || agent.archived) {
-          await safeSendText(chatId, "当前会话不可用（不存在或已归档），无法读取历史。");
+        if (!terminal) {
+          await safeSendText(chatId, "当前终端不可用（不存在或已关闭），无法读取历史。");
           return;
         }
-        const candidate = await readHistory(paseo, scope, more ? history!.position : null, () => isCurrentScope(scope));
-        if (!candidate) return;
+        // 读不到对话记录时 readHistory 自己退回终端画面，不算失败。
+        const page = await readHistory(orca, terminal, more ? history!.position : null);
+        if (!isCurrentScope(scope)) return;
         const messageId = await feishu.sendCard(chatId, cards.history({
-          agent, messages: candidate.messages,
-          hasOlder: candidate.position.hasOlder || candidate.position.buffer.length > 0,
+          terminal, workspace: workspaceOf(scope), messages: page.messages, hasOlder: page.hasOlder, screen: page.screen,
         }));
         if (!isCurrentScope(scope)) return;
         if (history) navigationCards.delete(history.messageId);
-        history = { position: candidate.position, messageId, chatId };
+        history = { position: page.position, messageId, chatId };
         rememberNavigation(messageId, chatId);
       } catch (err) {
         if (!isCurrentScope(scope)) return;
-        if (err instanceof HistoryReadError && err.invalidCursor) history = null;
-        // SDK/network errors may contain transcript text; never log their raw message.
-        await safeSendText(chatId, err instanceof HistoryReadError ? err.message : "历史读取或发送失败，位置未推进，请稍后重试。");
+        // SDK/CLI 的错误对象可能带着对话正文：只记类型，不记原始消息。
+        logInfo("session.history.failed", { errorType: err instanceof Error ? err.name : typeof err });
+        await safeSendText(chatId, "历史读取或发送失败，位置未推进，请稍后重试。");
       }
     });
     historyChain = work.catch(() => undefined);
@@ -321,26 +369,18 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   let shellSeq = 0;
 
   /**
-   * 后台任务的默认工作目录：当前绑定会话的 workspace 目录。
+   * 后台任务的默认工作目录：当前绑定终端所在 workspace 的目录。
    * 拿不到就退回进程目录，而不是猜一个可能不存在的路径。
    */
-  async function resolveShellCwd(): Promise<string> {
-    const agentId = state.binding?.agentId;
-    if (!agentId || !paseo.isReady()) return deps.defaultCwd;
-    try {
-      const workspaces = await paseo.listWorkspaces();
-      setWorkspaceCache(workspaces);
-      const holder = workspaces.find((w) => w.agents.some((a) => a.id === agentId));
-      return holder?.directory ?? deps.defaultCwd;
-    } catch (err) {
-      logErr("shell cwd", err);
-      return deps.defaultCwd;
-    }
+  function resolveShellCwd(): string {
+    const target = state.binding?.target;
+    if (!target || !orca.isReady()) return deps.defaultCwd;
+    return orca.listWorkspaces().find((w) => w.id === target.worktreeId)?.directory ?? deps.defaultCwd;
   }
 
   /**
    * 只在有未结束的任务时轮询。命令跑在独立进程里，退出码写在文件里，
-   * 所以插件重启后照样能判定结果——这正是「重启 Paseo」这类命令要的。
+   * 所以本进程重启后照样能判定结果——这正是「重启 Orca」这类命令要的。
    */
   function ensureShellPoller(): void {
     if (closed || shellPoll || !state.shellJobs.some((j) => j.endedAt === null)) return;
@@ -458,7 +498,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       void pollShellJobs();
       return;
     }
-    const cwd = await resolveShellCwd();
+    const cwd = resolveShellCwd();
     const risk = describeRisk(rest);
     if (risk) {
       const pending: PendingShellCommand = { id: `${now().toString(36)}-p${++shellSeq}`, command: rest, cwd, chatId, risk, at: now() };
@@ -469,7 +509,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         logErr("save shell pending", err);
       }
       try {
-        await feishu.sendCard(chatId, cards.shellConfirm({ pending, connected: paseo.isReady() }));
+        await feishu.sendCard(chatId, cards.shellConfirm({ pending, connected: orca.isReady() }));
       } catch (err) {
         logErr("shell confirm card", err);
         await safeSendText(chatId, "确认卡发送失败，命令未执行。");
@@ -487,8 +527,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       return;
     }
     const lines = recent.map((j) => {
-      const state = j.endedAt === null ? "运行中" : j.exitCode === null ? "已结束（无退出码）" : `退出码 ${j.exitCode}`;
-      return `#${j.id} ${state}｜${j.command.replace(/\s+/g, " ").slice(0, 60)}`;
+      const status = j.endedAt === null ? "运行中" : j.exitCode === null ? "已结束（无退出码）" : `退出码 ${j.exitCode}`;
+      return `#${j.id} ${status}｜${j.command.replace(/\s+/g, " ").slice(0, 60)}`;
     });
     await safeSendText(chatId, `最近 ${recent.length} 条：\n${lines.join("\n")}\n\n${usage}`);
   }
@@ -513,16 +553,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   const BEHAVIOR_LABEL: Record<SendBehavior, string> = {
     queue: "排队（本轮结束后再发）",
-    steer: "插入（插进当前轮次继续跑）",
-    interrupt: "打断（中断当前轮次再发）",
+    steer: "插入（直接发到正在跑的终端）",
+    interrupt: "打断（先发 Esc，轮次停下后再发；没停下就排队）",
   };
 
   /** /behavior 切换忙时处置方式；/queue 查看或清空队列。都是本地命令，不产生 agent turn。 */
-  async function handleQueueCommands(
-    chatId: string,
-    command: "/behavior" | "/queue",
-    args: string[],
-  ): Promise<void> {
+  async function handleQueueCommands(chatId: string, command: "/behavior" | "/queue", args: string[]): Promise<void> {
     if (command === "/behavior") {
       if (args.length === 0) {
         const lines = (Object.keys(BEHAVIOR_LABEL) as SendBehavior[])
@@ -546,14 +582,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       return;
     }
 
-    const agentId = state.binding?.agentId;
-    if (!agentId) {
-      await safeSendText(chatId, "当前未绑定会话，没有队列。");
+    const paneKey = state.binding?.target?.paneKey;
+    if (!paneKey) {
+      await safeSendText(chatId, "当前未绑定终端，没有队列。");
       return;
     }
     if (args[0] === "clear") {
-      const removed = queuedCount(agentId);
-      delete state.queue[agentId];
+      const removed = state.queue[paneKey]?.length ?? 0;
+      delete state.queue[paneKey];
       try {
         await enqueueSave();
       } catch (err) {
@@ -566,7 +602,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       await safeSendText(chatId, "用法：/queue 或 /queue clear");
       return;
     }
-    const queue = queueFor(agentId);
+    const queue = state.queue[paneKey] ?? [];
     if (queue.length === 0) {
       await safeSendText(chatId, `队列为空。当前方式：${BEHAVIOR_LABEL[state.sendBehavior]}`);
       return;
@@ -577,72 +613,131 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     await safeSendText(chatId, `排队中 ${queue.length} 条（本轮结束后逐条发送）：\n${lines}\n\n用 /queue clear 清空。`);
   }
 
-  /** 当前绑定对应的队列（按 agentId），没有就是空数组。 */
-  function queueFor(agentId: string): QueuedMessage[] {
-    return state.queue[agentId] ?? [];
-  }
-
-  function queuedCount(agentId: string): number {
-    return queueFor(agentId).length;
-  }
-
-  async function enqueueMessage(agentId: string, text: string, behavior: ActiveTurnBehavior): Promise<{ ok: true; depth: number } | { ok: false; reason: "full" }> {
-    const list = queueFor(agentId);
-    if (list.length >= QUEUE_LIMIT_PER_AGENT) return { ok: false, reason: "full" };
-    const queue = state.queue[agentId] ?? (state.queue[agentId] = []);
-    queue.push({ id: `q-${now()}-${queue.length}`, text, behavior, at: now() });
+  async function enqueueMessage(paneKey: string, text: string): Promise<{ ok: true; depth: number } | { ok: false; reason: "full" }> {
+    const list = state.queue[paneKey] ?? (state.queue[paneKey] = []);
+    if (list.length >= QUEUE_LIMIT_PER_TERMINAL) return { ok: false, reason: "full" };
+    list.push({ id: `q-${now()}-${list.length}`, text, at: now() });
     try {
       await enqueueSave();
     } catch (err) {
       logErr("save queue", err, [text]);
     }
-    return { ok: true, depth: queue.length };
+    return { ok: true, depth: list.length };
+  }
+
+  /** 终端的排队消息不会再发了：清掉，并告诉用户丢了哪些。 */
+  async function dropQueue(paneKey: string, reason: string): Promise<void> {
+    const dropped = state.queue[paneKey];
+    if (!dropped || dropped.length === 0) return;
+    delete state.queue[paneKey];
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save queue drop", err);
+    }
+    const chatId = state.binding?.chatId;
+    if (chatId) await safeSendText(chatId, `${reason}，${droppedText(dropped)}。`);
+  }
+
+  /** 绑定的终端保不住了：清掉绑定和它的队列，回选择卡并说明原因。 */
+  async function loseBinding(cause: string): Promise<void> {
+    const binding = state.binding;
+    if (!binding) return;
+    const dropped = binding.target ? (state.queue[binding.target.paneKey] ?? []) : [];
+    liveReplies.bind(null);
+    generation = ++scopeGeneration;
+    history = null;
+    if (binding.target) delete state.queue[binding.target.paneKey];
+    state.binding = { ...binding, target: null, bindingRevision: binding.bindingRevision + 1 };
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save lost binding", err);
+    }
+    const lost = droppedText(dropped);
+    await safeSendText(binding.chatId, `${cause}，已解除绑定${lost ? `，${lost}` : ""}。请重新选择终端。`);
+    await sendPicker(binding.chatId);
+  }
+
+  function flushQueue(paneKey: string): void {
+    if (closed || flushing.has(paneKey) || !orca.isReady()) return;
+    flushing.add(paneKey);
+    runBackground(flushQueueOnce(paneKey).finally(() => flushing.delete(paneKey)), "queue_flush");
   }
 
   /**
-   * 本轮结束后把队列里的第一条发出去，一次只发一条：
-   * 让每条排队的消息都能被单独的轮次承接，也避免一次塞爆 agent。
+   * 把队列里的第一条发出去，一次只发一条：让每条排队的消息都被单独的轮次承接。
+   * 发不出去的按结果处置：确定没送达且值得等的留在队首，其余移出队列并告诉用户。
    */
-  async function flushQueueOnce(agentId: string): Promise<void> {
-    const queue = state.queue[agentId];
-    if (!queue || queue.length === 0) return;
+  async function flushQueueOnce(paneKey: string): Promise<void> {
+    const queue = state.queue[paneKey];
+    const target = state.binding?.target;
+    if (!queue || queue.length === 0 || !target || target.paneKey !== paneKey) return;
+    const chatId = state.binding?.chatId ?? "";
     const next = queue[0]!;
-    const result = await paseo.send(agentId, next.text, next.behavior).catch((err: unknown) => {
-      logErr("queue flush send", err, [next.text]);
-      return { ok: false, reason: "unknown" } as SendResult;
-    });
-    if (!result.ok) {
-      // 发不出去就留在队首，下轮再试；不悄悄丢掉用户的输入。
-      logInfo("session.queue.flush.failed", { agentId: short(agentId), reason: result.reason });
-      await safeSendText(state.binding?.chatId ?? "", `排队消息发送失败（${result.reason}），仍保留在队列中。`).catch(() => undefined);
+    let present: boolean | null;
+    try {
+      present = (await orca.getTerminalFresh(target)) !== null;
+    } catch (err) {
+      logErr("verify before flush", err);
+      present = null;
+    }
+    const scope = currentScope();
+    // 等核对的时候绑定可能换了，或者终端又开始了新一轮。
+    if (!scope || scope.paneKey !== paneKey || liveReplies.isBusy(scope)) return;
+    let result: SendResult;
+    if (present === null || !orca.isReady()) {
+      // 核对不出结果，或者 Orca 联系不上：消息还没发出去，留在队首。
+      result = { ok: false, reason: "not_connected" };
+    } else if (!present) {
+      // 绑定保不住：loseBinding 会连队列一起清掉，并告诉用户。
+      await loseBinding("绑定的终端已不存在");
+      return;
+    } else {
+      // 只有 send 自己失败才是“结果不确定”：核对失败时消息根本没发。
+      try {
+        result = await orca.send(target, next.text);
+      } catch (err) {
+        logErr("queue flush send", err, [next.text]);
+        result = { ok: false, reason: "unknown" };
+      }
+      if (result.ok && isCurrentScope(scope)) liveReplies.markSent(scope);
+    }
+    if (!result.ok && (result.reason === "prompt_blocked" || result.reason === "not_connected")) {
+      // 留在队首：下一次轮次结束再试。不悄悄丢掉用户的输入。
+      logInfo("session.queue.flush.retry", { paneKey: short(paneKey), reason: result.reason });
+      await safeSendText(chatId, result.reason === "prompt_blocked"
+        ? "排队的消息还没发出：终端在等待操作。处理之后、这一轮结束时再发。"
+        : "排队的消息还没发出：Orca 暂时不可用。仍保留在队列中。");
       return;
     }
-    queue.shift();
-    if (queue.length === 0) delete state.queue[agentId];
+    const rest = state.queue[paneKey];
+    if (rest?.[0] === next) {
+      rest.shift();
+      if (rest.length === 0) delete state.queue[paneKey];
+    }
     try {
       await enqueueSave();
     } catch (err) {
       logErr("save queue after flush", err);
     }
-    logInfo("session.queue.flushed", { agentId: short(agentId), remaining: queue.length });
+    if (result.ok) {
+      logInfo("session.queue.flushed", { paneKey: short(paneKey), remaining: rest?.length ?? 0 });
+      return;
+    }
+    // rejected、not_found、unknown 都移出队列。unknown 不能证明没送达，绝不能留在队首重发。
+    logInfo("session.queue.flush.dropped", { paneKey: short(paneKey), reason: result.reason });
+    await safeSendText(chatId, result.reason === "unknown"
+      ? `排队消息「${head(next.text)}」不确定是否送达，请看终端。`
+      : `排队消息「${head(next.text)}」没有发出（${result.reason === "not_found" ? "终端已不存在" : "Orca 拒绝了它"}）。`);
   }
 
-  /** 状态页：只读，不改绑定。daemon + 宿主机 + 会话三层一起看。 */
+  /** 状态页：只读，不改绑定。Orca、宿主机、终端三层一起看。 */
   async function sendOverview(chatId: string): Promise<void> {
     const expectedGeneration = generation;
-    // listAgents 与 readStatus 互相独立，串行只是白白多等一轮。
     let status: StatusSnapshot;
-    let agents: AgentSummary[];
     try {
-      [status, agents] = await Promise.all([
-        paseo.readStatus(),
-        paseo.isReady()
-          ? paseo.listAgents().catch((err: unknown) => {
-              logErr("listAgents", err);
-              return [] as AgentSummary[];
-            })
-          : Promise.resolve([] as AgentSummary[]),
-      ]);
+      status = await orca.readStatus();
     } catch (err) {
       logErr("overview", err);
       await safeSendText(chatId, "状态读取失败，请稍后重试。");
@@ -652,8 +747,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     await sendNavigationCard(
       chatId,
       cards.overview({
-        agents,
-        currentAgentId: state.binding?.agentId ?? null,
+        workspaces: orca.listWorkspaces(),
+        currentPaneKey: state.binding?.target?.paneKey ?? null,
+        boundWorktreeId: state.binding?.target?.worktreeId ?? null,
         boundChatId: state.binding?.chatId ?? null,
         status,
       }),
@@ -678,29 +774,43 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (deliveries.length > RECORD_LIMIT) {
       for (const key of deliveries.slice(0, deliveries.length - RECORD_LIMIT)) delete state.deliveries[key];
     }
-    const decided = Object.keys(state.decidedPermissions);
-    if (decided.length > RECORD_LIMIT) {
-      for (const key of decided.slice(0, decided.length - RECORD_LIMIT)) delete state.decidedPermissions[key];
-    }
     if (state.notified.length > RECORD_LIMIT) state.notified.splice(0, state.notified.length - RECORD_LIMIT);
   }
 
-  function recordDelivery(
-    messageId: string,
-    result: SendResult,
-  ): "accepted" | Exclude<SendResult, { ok: true }>["reason"] {
-    if (result.ok) {
-      state.deliveries[messageId] = { state: "accepted", at: now() };
-      trimInMemory();
-      return "accepted";
-    }
-    const mapped = result.reason === "not_connected" ? "rejected" : result.reason;
-    state.deliveries[messageId] = {
-      state: result.reason === "unknown" ? "unknown" : "rejected",
-      at: now(),
-    };
+  /** 记下投递结果，返回给用户看的结论。 */
+  function recordDelivery(messageId: string, result: SendResult): Outcome {
+    const delivery: DeliveryState = result.ok ? "accepted" : result.reason === "unknown" ? "unknown" : "rejected";
+    state.deliveries[messageId] = { state: delivery, at: now() };
     trimInMemory();
-    return mapped;
+    return result.ok ? "accepted" : result.reason;
+  }
+
+  /** 等到下一个轮询周期。 */
+  function nextPoll(): Promise<void> {
+    return new Promise((resolve) => {
+      const off = orca.onPoll(() => {
+        off();
+        resolve();
+      });
+    });
+  }
+
+  /**
+   * Esc 能不能打断当前轮次取决于 CLI。发完 Esc 之后每个轮询周期核对一次，最多等 3 个周期：
+   * 状态离开 working 才算生效。核对不出结果也算没生效。
+   */
+  async function waitInterrupt(target: TerminalRef): Promise<boolean> {
+    for (let i = 0; i < INTERRUPT_WAIT_POLLS; i++) {
+      let left = false;
+      try {
+        left = (await orca.getTerminalFresh(target))?.state !== "working";
+      } catch (err) {
+        logErr("verify interrupt", err);
+      }
+      if (left) return true;
+      if (i < INTERRUPT_WAIT_POLLS - 1) await nextPoll();
+    }
+    return false;
   }
 
   async function handleText(msg: IncomingText): Promise<void> {
@@ -719,7 +829,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       return;
     }
     // 去重放在入口：未绑定/切换中/命令这些不转发的消息也要记一笔，
-    // 否则重投后已绑定，它们会被当成普通提示词转给 Agent（A01/A10）。
+    // 否则重投后已绑定，它们会被当成普通提示词转给终端（A01/A10）。
     if (state.deliveries[msg.messageId]) {
       logInfo("session.message.ignored", { messageId: msg.messageId, reason: "duplicate", deliveryState: state.deliveries[msg.messageId]?.state });
       return;
@@ -772,8 +882,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       await safeSendText(msg.chatId, "切换中：此消息未发送，请切换后重发。");
       return;
     }
-    const agentId = state.binding?.agentId;
-    if (!agentId) {
+    const target = state.binding?.target;
+    if (!target) {
       logInfo("session.routed", { messageId: msg.messageId, action: "picker", reason: "unbound" });
       await consume();
       await sendPicker(msg.chatId);
@@ -781,97 +891,140 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
     // 同一原子快照的目标：此后不再重新读取绑定。
     const targetScope = currentScope();
-    const targetAgentId = agentId;
-    logInfo("session.routed", { messageId: msg.messageId, action: "forward", agentId: short(agentId), paseoConnected: paseo.isReady() });
+    if (!targetScope) return;
     const targetChatId = msg.chatId;
     const body = msg.text;
+    logInfo("session.routed", { messageId: msg.messageId, action: "forward", paneKey: short(target.paneKey), orcaReady: orca.isReady() });
     state.deliveries[msg.messageId] = { state: "claimed", at: now() };
     try {
       await enqueueSave();
     } catch (err) {
       logErr("save claim", err);
     }
-    if (!paseo.isReady()) {
+    const reject = async (): Promise<void> => {
       state.deliveries[msg.messageId] = { state: "rejected", at: now() };
-      try {
-        await enqueueSave();
-      } catch (err) {
-        logErr("save rejected", err);
-      }
-      await safeSendText(targetChatId, "Paseo 未连接，消息未发送");
+      await enqueueSave().catch((err) => logErr("save rejected", err));
+    };
+    if (!orca.isReady()) {
+      await reject();
+      await safeSendText(targetChatId, OUTCOME_TEXT.not_connected);
       return;
     }
-    if (!targetScope || !(await liveReplies.ensureReady(targetScope)) || !isCurrentScope(targetScope)) {
-      state.deliveries[msg.messageId] = { state: "rejected", at: now() };
-      await enqueueSave().catch((err) => logErr("save observation rejection", err));
-      if (targetScope && isCurrentScope(targetScope)) await safeSendText(targetChatId, "动态回复观察尚未就绪，消息未发送，请稍后重试。");
+    // 发送前核对终端还在不在：orcad 重启后句柄会失效，agent 退出后终端只剩 shell。
+    let present: boolean | null;
+    try {
+      present = (await orca.getTerminalFresh(target)) !== null;
+    } catch (err) {
+      logErr("verify terminal", err);
+      present = null;
+    }
+    if (!isCurrentScope(targetScope)) {
+      await reject();
+      if (!closed) await safeSendText(targetChatId, "切换中：此消息未发送，请切换后重发。");
       return;
     }
-    // agent 忙的时候，按用户选的行为处理：排队，或带 steer/interrupt 立即发。
-    // 忙闲以本地观察到的 turn 为准：那也是“本轮结束”事件能对上的依据。
-    const agentBusy = liveReplies.isTurnActive(targetScope);
+    if (!orca.isReady()) {
+      await reject();
+      await safeSendText(targetChatId, OUTCOME_TEXT.not_connected);
+      return;
+    }
+    if (present === null) {
+      await reject();
+      await safeSendText(targetChatId, "核对终端状态失败，消息未发送，请稍后重试。");
+      return;
+    }
+    if (!present) {
+      await reject();
+      await loseBinding("绑定的终端已不存在");
+      return;
+    }
+    // 终端忙的时候，按用户选的行为处理：排队；直接发（steer）；或先发 Esc 再发（interrupt）。
+    // 忙闲以本进程看到的快照和发送为准：那也是“轮次结束”能对上的依据。
+    const busy = liveReplies.isBusy(targetScope);
     const behavior = state.sendBehavior;
-    // queue 真正发出时用 steer：那时本轮已结束，steer 等于“在当前上下文继续”。
-    const steerBehavior: ActiveTurnBehavior = "steer";
-    if (behavior === "queue" && agentBusy) {
-      const queued = await enqueueMessage(targetAgentId, body, steerBehavior);
+    const interrupting = busy && behavior === "interrupt";
+    let result: SendResult | null = null;
+    let queueInstead = busy && behavior === "queue";
+    if (interrupting) {
+      // 不用 CLI 的 --interrupt：它先写文本、回车，最后才写 Ctrl-C，会把新消息一起打断，
+      // 还绕过 agent_prompt_blocked 检查。Esc 没送到也无妨：下面的核对通不过就不会发。
+      let esc: SendResult;
+      try {
+        esc = await orca.sendKey(target, "esc");
+      } catch (err) {
+        logErr(`interrupt ${short(target.paneKey)}`, err);
+        esc = { ok: false, reason: "unknown" };
+      }
+      if (!esc.ok) logInfo("session.interrupt.esc.failed", { paneKey: short(target.paneKey), reason: esc.reason });
+      const interrupted = await waitInterrupt(target);
+      if (!isCurrentScope(targetScope)) {
+        await reject();
+        if (!closed) await safeSendText(targetChatId, "切换中：此消息未发送，请切换后重发。");
+        return;
+      }
+      if (interrupted) {
+        try {
+          result = await orca.send(target, body);
+        } catch (err) {
+          logErr(`send to ${short(target.paneKey)}`, err, [body]);
+          result = { ok: false, reason: "unknown" };
+        }
+      } else {
+        // 打断没生效：这时候把消息发进去只会被当成对当前轮次的追加，改成本轮结束后再发。
+        queueInstead = true;
+      }
+    }
+    if (queueInstead) {
+      const queued = await enqueueMessage(target.paneKey, body);
       if (!queued.ok) {
-        state.deliveries[msg.messageId] = { state: "rejected", at: now() };
-        await enqueueSave().catch((err) => logErr("save queue rejection", err));
-        await safeSendText(targetChatId, `队列已满（上限 ${QUEUE_LIMIT_PER_AGENT} 条），本条未加入。先发 /queue 查看或清空。`);
+        await reject();
+        await safeSendText(targetChatId, `队列已满（上限 ${QUEUE_LIMIT_PER_TERMINAL} 条），本条未加入。先发 /queue 查看或清空。`);
         return;
       }
       state.deliveries[msg.messageId] = { state: "accepted", at: now() };
       await enqueueSave().catch((err) => logErr("save queued delivery", err));
-      logInfo("session.forward.queued", { messageId: msg.messageId, agentId: short(targetAgentId), depth: queued.depth });
+      logInfo("session.forward.queued", { messageId: msg.messageId, paneKey: short(target.paneKey), depth: queued.depth });
       if (isCurrentScope(targetScope)) {
-        await safeSendText(targetChatId, `已排队（第 ${queued.depth} 条），本轮结束后发送。发 /queue 可查看。`);
+        await safeSendText(targetChatId, interrupting
+          ? "打断没有生效，已排队，本轮结束后发送。"
+          : `已排队（第 ${queued.depth} 条），本轮结束后发送。发 /queue 可查看。`);
       }
       return;
     }
-    let result: SendResult;
-    try {
-      // agent 空闲时没有“忙时行为”可言：不传参数，交给 daemon 的默认处置。
-      const explicit = agentBusy && behavior !== "queue" ? behavior : undefined;
-      result = explicit ? await paseo.send(targetAgentId, body, explicit) : await paseo.send(targetAgentId, body);
-    } catch (err) {
-      logErr(`send to ${short(targetAgentId)}`, err, [body]);
-      result = { ok: false, reason: "unknown" };
+    if (result === null) {
+      try {
+        result = await orca.send(target, body);
+      } catch (err) {
+        logErr(`send to ${short(target.paneKey)}`, err, [body]);
+        result = { ok: false, reason: "unknown" };
+      }
     }
+    if (result.ok && isCurrentScope(targetScope)) liveReplies.markSent(targetScope);
     const outcome = recordDelivery(msg.messageId, result);
-    logInfo("session.forward.result", { messageId: msg.messageId, agentId: short(targetAgentId), outcome });
+    logInfo("session.forward.result", { messageId: msg.messageId, paneKey: short(target.paneKey), outcome });
     try {
       await enqueueSave();
     } catch (err) {
       logErr("save delivery", err);
     }
     if (!isCurrentScope(targetScope)) return;
-    if (outcome === "accepted") {
-      await safeSendText(targetChatId, "Paseo 已受理（非任务完成），进展将在回复卡显示。");
-    } else if (outcome === "unknown") {
-      await safeSendText(targetChatId, "发送结果不确定，请到 Paseo 核对，未自动重发");
-    } else if (outcome === "not_found" || outcome === "archived") {
-      await safeSendText(targetChatId, "当前会话不可用（不存在或已归档），消息未发送，请重新选择会话。");
-    } else if (result.ok === false && result.reason === "not_connected") {
-      await safeSendText(targetChatId, "Paseo 未连接，消息未发送");
-    } else {
-      await safeSendText(targetChatId, "Paseo 拒绝了这条消息，消息未发送。");
-    }
+    await safeSendText(targetChatId, OUTCOME_TEXT[outcome]);
   }
 
-  async function handleSelect(evt: IncomingCardAction, agentId: string, rev: number): Promise<CardResponse> {
+  async function handleSelect(evt: IncomingCardAction, action: Extract<CardAction, { action: "select_terminal" }>): Promise<CardResponse> {
     const binding = state.binding;
-    if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== rev) {
+    if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== action.pickerRevision) {
       return toast("warning", "卡片已过期，请重新打开");
     }
-    // 幂等：重复点击同一 Agent 无任何副作用。
-    if (binding.agentId === agentId) {
-      return toast("info", "已是当前会话，无需切换");
+    // 幂等：重复点击当前终端没有任何副作用。
+    if (binding.target?.paneKey === action.paneKey && binding.target.worktreeId === action.worktreeId) {
+      return toast("info", "已是当前终端，无需切换");
     }
     if (switching) return toast("loading", "正在切换，请稍候");
-    if (!paseo.isReady()) return toast("error", "Paseo 未连接，消息未发送");
+    if (closed) return toast("error", "服务已关闭");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，无法核对终端");
+    // 核对期间 live-replies 继续跟着原来的终端：切换失败时不用重新绑定，也就不会重开一张回复卡。
     switching = true;
-    liveReplies.bind(null);
     generation = ++scopeGeneration;
     history = null;
     const expectedGeneration = generation;
@@ -879,36 +1032,35 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const prevChatId = binding.chatId;
     runBackground(
       (async () => {
-        let summary: AgentSummary | null;
+        let summary: TerminalSummary | null = null;
         try {
-          summary = await paseo.refreshAgent(agentId);
+          // 第二层卡上见过的终端不必再列一次；句柄可能已经变了，所以一律用 getTerminalFresh 核对。
+          const cached = terminalRefs.get(action.paneKey);
+          let ref = cached && cached.worktreeId === action.worktreeId ? cached : null;
+          if (!ref) {
+            const listed = (await orca.listTerminals(action.worktreeId)).find((t) => t.paneKey === action.paneKey);
+            if (listed?.handle) ref = { worktreeId: action.worktreeId, paneKey: listed.paneKey, handle: listed.handle };
+          }
+          if (ref) summary = await orca.getTerminalFresh(ref);
         } catch (err) {
-          logErr(`refresh ${short(agentId)}`, err);
-          if (closed || generation !== expectedGeneration) return;
-          switching = false;
-          liveReplies.bind(currentScope());
-          await safeSendText(prevChatId, "未切换：验证会话时发生错误，保留原绑定。");
-          return;
+          logErr(`verify ${short(action.paneKey)}`, err);
         }
         if (closed || generation !== expectedGeneration) return;
-        if (!summary || summary.archived) {
+        const connected = orca.isReady();
+        if (!summary?.handle) {
           switching = false;
-          liveReplies.bind(currentScope());
-          await safeSendText(
-            prevChatId,
-            `未切换：目标会话${summary ? "已归档" : "不存在"}，保留原绑定。`,
-          );
+          await safeSendText(prevChatId, !connected
+            ? "未切换：Orca 未连接，保留原绑定。"
+            : summary ? "未切换：目标终端还在启动，请稍后再试，保留原绑定。" : "未切换：目标终端不存在，保留原绑定。");
           return;
         }
-        const nextRev = (state.binding?.pickerRevision ?? 0) + 1;
-        const nextBindingRev = (state.binding?.bindingRevision ?? 0) + 1;
         state.binding = {
           chatId: prevChatId,
           openId: ownerOpenId,
-          agentId,
-          bindingRevision: nextBindingRev,
+          target: { worktreeId: action.worktreeId, paneKey: summary.paneKey, handle: summary.handle },
+          bindingRevision: (state.binding?.bindingRevision ?? 0) + 1,
           pickerMessageId: evt.messageId,
-          pickerRevision: nextRev,
+          pickerRevision: (state.binding?.pickerRevision ?? 0) + 1,
           pickerWorkspaceId: state.binding?.pickerWorkspaceId ?? null,
         };
         // 可观测翻转必须是原子的：绑定与 switching 在同一同步块内一起变，
@@ -922,18 +1074,18 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }
         if (closed || generation !== expectedGeneration) return;
         rememberNavigation(evt.messageId, prevChatId);
-        const card = cards.current({ agent: summary });
+        const bound = currentScope();
         try {
-          await paintSessionCard(cardEpoch, evt.messageId, card, expectedGeneration);
+          await paintSessionCard(cardEpoch, evt.messageId, cards.current({ terminal: summary, workspace: bound ? workspaceOf(bound) : null }), expectedGeneration);
         } catch (err) {
           // 已成功保存的绑定不得回滚，只发文字确认。
           logErr(`updateCard ${short(evt.messageId)}`, err);
-          await safeSendText(prevChatId, "已切换到新会话，但卡片更新失败，下次打开选择卡即可看到最新状态。");
+          await safeSendText(prevChatId, "已切换到新终端，但卡片更新失败，下次打开选择卡即可看到最新状态。");
         }
       })(),
-      "select_agent",
+      "select_terminal",
     );
-    return toast("loading", "正在切换会话…");
+    return toast("loading", "正在切换终端…");
   }
 
   async function handlePickerRefresh(evt: IncomingCardAction, rev: number, page: number): Promise<CardResponse> {
@@ -946,43 +1098,43 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     // 所以这里只做同步校验，耗时工作放后台。
     const chatId = binding.chatId;
     const pickerRevision = binding.pickerRevision;
-    const currentAgentId = binding.agentId;
+    const currentPaneKey = binding.target?.paneKey ?? null;
     const expectedGeneration = generation;
     const cardEpoch = nextCardEpoch();
     runBackground(
       (async () => {
-        const connected = paseo.isReady();
-        let workspaces: WorkspaceSummary[] = [];
-        let ok = connected;
-        if (connected) {
-          try {
-            workspaces = await paseo.listWorkspaces();
-          } catch (err) {
-            logErr("listWorkspaces", err);
-            ok = false;
-            workspaces = [];
+        const connected = orca.isReady();
+        // 刷新留在用户当前那一层：在终端列表里点刷新不该被弹回 workspace 列表。
+        const openWorkspaceId = state.binding?.pickerWorkspaceId ?? null;
+        let open: { workspace: WorkspaceSummary; terminals: TerminalSummary[] } | null = null;
+        if (connected && openWorkspaceId) {
+          const workspace = orca.listWorkspaces().find((w) => w.id === openWorkspaceId);
+          if (workspace) {
+            try {
+              open = { workspace, terminals: await orca.listTerminals(openWorkspaceId) };
+            } catch (err) {
+              logErr("listTerminals", err);
+            }
           }
         }
         if (closed || generation !== expectedGeneration) return;
-        setWorkspaceCache(workspaces);
-        // 刷新留在用户当前那一层：在会话列表里点刷新不该被弹回 workspace 列表。
-        const openWorkspaceId = state.binding?.pickerWorkspaceId ?? null;
-        const openWorkspace = openWorkspaceId ? workspaces.find((w) => w.id === openWorkspaceId) : undefined;
         try {
-          await paintSessionCard(
-            cardEpoch,
-            evt.messageId,
-            openWorkspace
-              ? cards.sessionPicker({ workspace: openWorkspace, workspaces, pickerRevision, currentAgentId, connected: ok })
-              : cards.workspacePicker({
-                  workspaces,
-                  page,
-                  pickerRevision,
-                  currentAgentId,
-                  connected: ok,
-                }),
-            expectedGeneration,
-          );
+          if (open) {
+            const openWorktreeId = open.workspace.id;
+            terminalRefs = new Map(open.terminals.flatMap((t) => (t.handle ? [[t.paneKey, { worktreeId: openWorktreeId, paneKey: t.paneKey, handle: t.handle }] as const] : [])));
+            await paintSessionCard(cardEpoch, evt.messageId, cards.sessionPicker({
+              workspace: open.workspace, terminals: open.terminals, pickerRevision, currentPaneKey, connected, truncated: orca.truncated(),
+            }), expectedGeneration);
+          } else {
+            await paintSessionCard(cardEpoch, evt.messageId, cards.workspacePicker({
+              workspaces: connected ? orca.listWorkspaces() : [],
+              page,
+              pickerRevision,
+              currentWorktreeId: state.binding?.target?.worktreeId ?? null,
+              connected,
+              truncated: orca.truncated(),
+            }), expectedGeneration);
+          }
         } catch (err) {
           logErr(`updateCard ${short(evt.messageId)}`, err);
           await safeSendText(chatId, "刷新失败：卡片更新失败");
@@ -993,72 +1145,43 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return toast("loading", "正在刷新…");
   }
 
-  async function handlePermission(
-    evt: IncomingCardAction,
-    agentId: string,
-    requestId: string,
-    approve: boolean,
-  ): Promise<CardResponse> {
-    const decision = approve ? "allow" : "deny";
+  /** 需要处理卡上的按键。发键之前重新核对终端，旧卡上的按键不能落到新的提示或 shell 里。 */
+  async function sendKey(evt: IncomingCardAction, action: Extract<CardAction, { action: "send_key" }>): Promise<CardResponse> {
     const binding = state.binding;
-    if (!binding?.agentId || agentId !== binding.agentId || evt.chatId !== binding.chatId) {
-      return toast("info", "该请求已处理");
+    if (!binding?.target || binding.target.paneKey !== action.paneKey || evt.chatId !== binding.chatId) {
+      return toast("info", "这个终端已不是当前绑定，未发送");
     }
-    if (state.decidedPermissions[requestId] || inFlightPermissions.has(requestId)) {
-      return toast("info", "该请求已处理或正在处理");
-    }
-    if (!paseo.isReady()) return toast("error", "Paseo 未连接，消息未发送");
-    // 第一个 await 之前同步占位：「允许」「拒绝」两个按钮的 value 不同，SDK 去重挡不住，
-    // 快速连点会向 daemon 并发提交两个冲突的决定。后台任务结束（成功或失败）才释放。
-    inFlightPermissions.add(requestId);
-    const release = (): void => {
-      inFlightPermissions.delete(requestId);
-    };
-    const targetAgent = binding.agentId;
-    const targetChat = binding.chatId;
-    runBackground(
-      (async () => {
-        try {
-          let res: { ok: true } | { ok: false; reason: string };
-          try {
-            res = await paseo.respondToPermission(targetAgent, requestId, decision);
-          } catch (err) {
-            logErr("respondToPermission", err);
-            await safeSendText(targetChat, "审批提交时发生错误，未重复提交，请到 Paseo 核对。");
-            return;
-          }
-          if (!res.ok) {
-            if (res.reason === "not_pending") {
-              await markPermissionDecided(requestId, "resolved_elsewhere", "local");
-              await safeSendText(targetChat, "该请求已处理。");
-              return;
-            }
-            await safeSendText(targetChat, `审批未成功（${res.reason}），未重复提交，请到 Paseo 核对。`);
-            return;
-          }
-          state.decidedPermissions[requestId] = { decision, at: now() };
-          trimInMemory();
-          try {
-            await enqueueSave();
-          } catch (err) {
-            logErr("save permission decision", err);
-          }
-          try {
-            await feishu.updateCard(
-              evt.messageId,
-              cards.permissionResolved({ agentTitle: "当前会话", outcome: decision }),
-            );
-          } catch (err) {
-            logErr(`updateCard ${short(evt.messageId)}`, err);
-            await safeSendText(targetChat, `审批已提交（${decision}），但卡片更新失败。`);
-          }
-        } finally {
-          release();
-        }
-      })(),
-      "permission_decision",
-    );
-    return toast("loading", "正在处理审批…");
+    if (closed || switching) return toast("warning", "正在切换终端，请稍后再按");
+    if (!orca.isReady()) return toast("error", OUTCOME_TEXT.not_connected);
+    const target = binding.target;
+    // 串行：连着按两次，第二个键要等第一个键发出去再核对，顺序也不能乱。
+    const response = keyWrite.then(async (): Promise<CardResponse> => {
+      let fresh: TerminalSummary | null;
+      try {
+        fresh = await orca.getTerminalFresh(target);
+      } catch (err) {
+        logErr("verify before key", err);
+        return toast("error", "终端状态核对失败，按键未发送，请再按一次");
+      }
+      if (!orca.isReady()) return toast("error", "Orca 未连接，按键未发送");
+      if (!fresh || !isPromptState(fresh.state) || fresh.stateStartedAt !== action.stateStartedAt) {
+        return toast("warning", "提示已变化，请看最新的卡");
+      }
+      let result: SendResult;
+      try {
+        result = await orca.sendKey(target, action.key);
+      } catch (err) {
+        logErr("sendKey", err);
+        result = { ok: false, reason: "unknown" };
+      }
+      if (result.ok) return toast("success", "已发送");
+      if (result.reason === "unknown") return toast("warning", "按键结果不确定，请看终端");
+      if (result.reason === "not_found") return toast("error", "终端已不存在，按键未发送");
+      if (result.reason === "not_connected") return toast("error", "Orca 未连接，按键未发送");
+      return toast("warning", "Orca 拒绝了这次按键");
+    });
+    keyWrite = response.then(() => undefined, () => undefined);
+    return response;
   }
 
   async function handleCardAction(evt: IncomingCardAction): Promise<CardResponse> {
@@ -1090,8 +1213,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         runBackground(sendPicker(evt.chatId), "back_workspaces");
         return toast("loading", "正在返回…");
       }
-      case "select_agent":
-        return handleSelect(evt, action.agentId, action.pickerRevision);
+      case "select_terminal":
+        return handleSelect(evt, action);
+      case "send_key": {
+        // 一收到点击就给这张卡的按钮换 value：SDK 按 value 去重，不换的话同一个键只能按一次。
+        const scope = currentScope();
+        if (scope && scope.paneKey === action.paneKey) liveReplies.rotateKeys(scope);
+        return sendKey(evt, action);
+      }
       case "shell_confirm":
         return handleShellConfirm(evt, action.id, true);
       case "shell_cancel":
@@ -1100,10 +1229,6 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return handlePickerRefresh(evt, action.pickerRevision, 0);
       case "page_agents":
         return handlePickerRefresh(evt, action.pickerRevision, action.page);
-      case "approve_permission":
-        return handlePermission(evt, action.agentId, action.requestId, true);
-      case "deny_permission":
-        return handlePermission(evt, action.agentId, action.requestId, false);
     }
   }
 
@@ -1120,24 +1245,37 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return true;
   }
 
-  async function markPermissionDecided(
-    requestId: string,
-    decision: "allow" | "deny" | "resolved_elsewhere",
-    origin: "local" | "external" = "external",
-  ): Promise<boolean> {
-    if (closed) return false;
-    if (state.decidedPermissions[requestId]) return false;
-    // 外部 resolved 事件到达时，若这次提交正由本地下发，就不是“已在别处处理”。
-    // 本地自己的 not_pending 记录要放行，所以由调用方声明来源。
-    if (origin === "external" && inFlightPermissions.has(requestId)) return false;
-    state.decidedPermissions[requestId] = { decision, at: now() };
-    trimInMemory();
+  async function startup(): Promise<void> {
+    if (startupState !== "pending" || closed || !orca.isReady()) return;
+    startupState = "running";
+    const binding = state.binding;
     try {
-      await enqueueSave();
+      if (binding?.target) {
+        let present = true;
+        try {
+          present = (await orca.getTerminalFresh(binding.target)) !== null;
+        } catch (err) {
+          logErr("verify binding", err);
+        }
+        if (closed) return;
+        if (!orca.isReady()) {
+          // 这一次轮询没成，核对结果不算数：下一次轮询再试。
+          startupState = "pending";
+          return;
+        }
+        if (!present) {
+          await loseBinding("上次绑定的终端已不在（Orca 可能重启过）");
+        }
+      }
     } catch (err) {
-      logErr("save permission decided", err);
+      logErr("startup", err);
+      startupState = "pending";
+      return;
     }
-    return true;
+    startupState = "done";
+    liveReplies.bind(currentScope());
+    // 上次进程留下的队列：绑定终端现在不忙的就推进一次。
+    for (const paneKey of Object.keys(state.queue)) flushQueue(paneKey);
   }
 
   async function close(): Promise<void> {
@@ -1154,20 +1292,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   const controller: SessionController = {
     liveReplies,
-    /** 由 notifications 在轮次结束时调用：把队列里的下一条发出去。 */
-    flushQueue(agentId: string) {
-      if (!closed && paseo.isReady()) runBackground(flushQueueOnce(agentId), "queue_flush");
-    },
-    resumeObservation() {
-      const scope = currentScope();
-      if (scope && paseo.isReady()) void liveReplies.ensureReady(scope, false);
-    },
+    startup,
     handleText,
     handleCardAction,
     currentScope,
     isCurrentScope,
+    boundPaneKey: () => state.binding?.target?.paneKey ?? null,
+    boundChatId: () => state.binding?.chatId ?? null,
     markNotified,
-    markPermissionDecided,
+    /** 由 live-replies 在轮次收尾后调用：把队列里的下一条发出去。 */
+    flushQueue,
     close,
   };
   // 上次进程留下的任务：可能已经跑完（补发结果），也可能还在跑（继续跟进）。

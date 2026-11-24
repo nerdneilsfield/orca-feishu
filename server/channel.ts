@@ -5,13 +5,14 @@ import type {
 } from "@larksuite/channel";
 import { z } from "zod";
 import { idHint, logError, logInfo, withMessageLog } from "./log.js";
+import { TERMINAL_KEYS } from "./contracts.js";
 import type {
+  BridgeConfig,
   CardResponse,
   FeishuChannel,
   FeishuPort,
   IncomingCardAction,
   IncomingText,
-  PluginConfig,
   SessionController,
 } from "./contracts.js";
 
@@ -27,7 +28,7 @@ const FAILED_RESPONSE: CardResponse = {
   toast: { type: "error", content: "处理失败，请稍后重试" },
 };
 
-// value 里的 cardRevision 等多余字段会被 zod 默认 strip，只留下契约字段。
+// value 里的 seq 等多余字段会被 zod 默认 strip，只留下契约字段。
 const cardActionSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("navigate"), destination: z.enum(["sessions", "status", "overview", "history", "help", "commands"]) }),
   z.object({ action: z.literal("history_page"), latest: z.boolean() }),
@@ -41,8 +42,9 @@ const cardActionSchema = z.discriminatedUnion("action", [
     pickerRevision: z.number().int(),
   }),
   z.object({
-    action: z.literal("select_agent"),
-    agentId: z.string().min(1),
+    action: z.literal("select_terminal"),
+    worktreeId: z.string().min(1),
+    paneKey: z.string().min(1),
     pickerRevision: z.number().int(),
   }),
   z.object({ action: z.literal("refresh_agents"), pickerRevision: z.number().int() }),
@@ -53,20 +55,17 @@ const cardActionSchema = z.discriminatedUnion("action", [
   }),
   z.object({ action: z.literal("shell_confirm"), id: z.string().min(1) }),
   z.object({ action: z.literal("shell_cancel"), id: z.string().min(1) }),
+  // 键名是信任边界：卡片 value 里只能带白名单里的键，别的字节一律按无效动作拒绝。
   z.object({
-    action: z.literal("approve_permission"),
-    agentId: z.string().min(1),
-    requestId: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal("deny_permission"),
-    agentId: z.string().min(1),
-    requestId: z.string().min(1),
+    action: z.literal("send_key"),
+    paneKey: z.string().min(1),
+    stateStartedAt: z.number().int(),
+    key: z.enum(TERMINAL_KEYS),
   }),
 ]);
 
 export function createFeishuChannel(
-  config: Pick<PluginConfig, "feishuAppId" | "feishuAppSecret" | "feishuDomain" | "ownerOpenId">,
+  config: Pick<BridgeConfig, "feishuAppId" | "feishuAppSecret" | "feishuDomain" | "ownerOpenId">,
 ): FeishuChannel {
   const { ownerOpenId } = config;
   const channel = createLarkChannel({

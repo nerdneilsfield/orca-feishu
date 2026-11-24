@@ -4,14 +4,20 @@ import { z } from "zod";
 import { emptyState, RECORD_LIMIT, SHELL_JOB_LIMIT, StoreCorruptError } from "./contracts.js";
 import type { PersistedState, Store } from "./contracts.js";
 
+const terminalRefSchema = z.object({
+  worktreeId: z.string(),
+  paneKey: z.string(),
+  handle: z.string(),
+});
+
 const bindingSchema = z.object({
   chatId: z.string(),
   openId: z.string(),
-  agentId: z.string().nullable(),
+  target: terminalRefSchema.nullable(),
   bindingRevision: z.number().int().nonnegative(),
   pickerMessageId: z.string().nullable(),
   pickerRevision: z.number().int().nonnegative(),
-  pickerWorkspaceId: z.string().nullable().optional(),
+  pickerWorkspaceId: z.string().nullable(),
 });
 
 const deliverySchema = z.object({
@@ -22,7 +28,6 @@ const deliverySchema = z.object({
 const queuedSchema = z.object({
   id: z.string(),
   text: z.string(),
-  behavior: z.enum(["steer", "interrupt"]),
   at: z.number(),
 });
 
@@ -48,22 +53,16 @@ const pendingShellSchema = z.object({
   at: z.number(),
 });
 
+// 版本 1 属于 Paseo 版：绑定对象和状态文件路径都变了，不做迁移。
 const stateSchema = z.object({
-  version: z.literal(1),
+  version: z.literal(2),
   binding: bindingSchema.nullable(),
-  queue: z.record(z.string(), z.array(queuedSchema)).optional(),
-  sendBehavior: z.enum(["steer", "interrupt", "queue"]).optional(),
-  shellJobs: z.array(shellJobSchema).optional(),
-  shellPending: pendingShellSchema.nullable().optional(),
+  queue: z.record(z.string(), z.array(queuedSchema)),
+  sendBehavior: z.enum(["steer", "interrupt", "queue"]),
+  shellJobs: z.array(shellJobSchema),
+  shellPending: pendingShellSchema.nullable(),
   deliveries: z.record(z.string(), deliverySchema),
   notified: z.array(z.object({ key: z.string(), at: z.number() })),
-  decidedPermissions: z.record(
-    z.string(),
-    z.object({
-      decision: z.enum(["allow", "deny", "resolved_elsewhere"]),
-      at: z.number(),
-    }),
-  ),
 });
 
 function takeNewestRecord<T>(
@@ -74,15 +73,14 @@ function takeNewestRecord<T>(
 
 function trimState(state: PersistedState): PersistedState {
   return {
-    version: 1,
-    binding: state.binding ? { ...state.binding, pickerWorkspaceId: state.binding.pickerWorkspaceId ?? null } : null,
+    version: 2,
+    binding: state.binding,
     queue: state.queue,
     sendBehavior: state.sendBehavior,
     shellJobs: state.shellJobs.slice(-SHELL_JOB_LIMIT),
     shellPending: state.shellPending,
     deliveries: takeNewestRecord(state.deliveries),
     notified: state.notified.slice(-RECORD_LIMIT),
-    decidedPermissions: takeNewestRecord(state.decidedPermissions),
   };
 }
 
@@ -106,17 +104,7 @@ export function createFileStore(filePath: string): Store {
       }
       const checked = stateSchema.safeParse(parsed);
       if (!checked.success) throw new StoreCorruptError(filePath, checked.error);
-      // 旧状态文件没有 queue 字段：补成空队列，不要让升级后第一次启动失败。
-      return {
-        ...checked.data,
-        queue: checked.data.queue ?? {},
-        sendBehavior: checked.data.sendBehavior ?? "queue",
-        shellJobs: checked.data.shellJobs ?? [],
-        shellPending: checked.data.shellPending ?? null,
-        binding: checked.data.binding
-          ? { ...checked.data.binding, pickerWorkspaceId: checked.data.binding.pickerWorkspaceId ?? null }
-          : null,
-      };
+      return checked.data;
     },
 
     async save(state: PersistedState): Promise<void> {
@@ -133,7 +121,7 @@ export function createFileStore(filePath: string): Store {
         }
         await fs.rename(tmp, filePath);
       } catch (err) {
-        await fs.unlink(tmp).catch(() => {});
+        await fs.unlink(tmp).catch(() => undefined);
         throw err;
       }
     },

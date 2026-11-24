@@ -8,10 +8,11 @@ import type { ShellJob, ShellPort } from "../server/contracts.js";
 describe("describeRisk", () => {
   it("flags the irreversible operations the user named", () => {
     expect(describeRisk("rm -rf build")).toBeTruthy();
-    expect(describeRisk("sudo systemctl restart paseo")).toBeTruthy();
+    expect(describeRisk("sudo systemctl restart orcad")).toBeTruthy();
     expect(describeRisk("reboot")).toBeTruthy();
     expect(describeRisk("apt upgrade -y")).toBeTruthy();
-    expect(describeRisk("paseo plugin update paseo-feishu")).toBeTruthy();
+    expect(describeRisk("~/.orca/cli/bin/orca-ide serve --port 9000")).toBeTruthy();
+    expect(describeRisk("orca stop")).toBeTruthy();
     expect(describeRisk("git push --force origin main")).toBeTruthy();
   });
 
@@ -20,13 +21,16 @@ describe("describeRisk", () => {
     expect(describeRisk("git status")).toBeNull();
     expect(describeRisk("npm test")).toBeNull();
     expect(describeRisk("cat README.md")).toBeNull();
-    expect(describeRisk("systemctl status paseo")).toBeNull();
+    expect(describeRisk("systemctl status orcad")).toBeNull();
+    // 只读的 orca-ide 子命令不碰 Orca 自己。
+    expect(describeRisk("orca-ide status --json")).toBeNull();
+    expect(describeRisk("orca-ide worktree ps")).toBeNull();
     expect(describeRisk("df -h")).toBeNull();
   });
 });
 
 describe("defaultShell", () => {
-  it("uses the daemon's inherited shell and falls back to /bin/sh", () => {
+  it("uses the inherited shell and falls back to /bin/sh", () => {
     expect(defaultShell({ SHELL: "/usr/bin/zsh" })).toBe("/usr/bin/zsh");
     expect(defaultShell({ SHELL: "zsh" })).toBe("/bin/sh");
     expect(defaultShell({})).toBe("/bin/sh");
@@ -35,7 +39,7 @@ describe("defaultShell", () => {
 
 const dirs: string[] = [];
 async function jobsDir(): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-shell-"));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "orca-shell-"));
   dirs.push(dir);
   return dir;
 }
@@ -93,8 +97,8 @@ describe("createShellPort", () => {
     expect(await port.readTail(done, 3000)).toContain("got:");
   });
 
-  it("reports a job as finished when the exit file exists, even if the plugin never saw the process", async () => {
-    // 模拟插件重启：只有文件，没有内存里的 child。
+  it("reports a job as finished when the exit file exists, even if the process never saw the child", async () => {
+    // 模拟本进程重启：只有文件，没有内存里的 child。
     const dir = await jobsDir();
     const port = createShellPort({ shell: "/bin/sh", jobsDir: dir });
     const job = await port.start({ id: "j5", command: "true", cwd: "/tmp", chatId: "c" });

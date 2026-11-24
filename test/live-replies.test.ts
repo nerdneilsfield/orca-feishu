@@ -1,514 +1,362 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createSession } from "../server/session.js";
-import { emptyState } from "../server/contracts.js";
 import { createLiveReplies } from "../server/live-replies.js";
-import { fakeShell } from "./fake-shell.js";
 import { createCardBuilders } from "../server/cards.js";
-import type { BindingScope, FeishuCard, PaseoPort, ReplyView, TimelineEvent, TimelinePage } from "../server/contracts.js";
+import type { Mock } from "vitest";
+import type { BindingScope, FeishuCard, TerminalSummary } from "../server/contracts.js";
+import { PANE, WORKTREE, FakeOrca, terminal, workspace } from "./fake-orca.js";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<T>((r, j) => { resolve = r; reject = j; });
-  return { promise, resolve, reject };
+const scope: BindingScope = { generation: 1, worktreeId: WORKTREE, paneKey: PANE, handle: "term_1", chatId: "c" };
+const TITLE = "title-tab-1:leaf-1";
+/** 假时钟的“现在”：10 秒。比它早的 stateStartedAt 是已经开始的事情，比它晚的是之后发生的。 */
+const NOW = 10_000;
+/** 当前这一轮在两秒前开始。 */
+const START = NOW - 2_000;
+
+async function flush() { for (let i = 0; i < 20; i++) await Promise.resolve(); }
+
+interface MockFeishu {
+  sendText: Mock<(_chatId: string, _text: string) => Promise<void>>;
+  sendCard: Mock<(_chatId: string, _card: FeishuCard) => Promise<string>>;
+  updateCard: Mock<(_messageId: string, _card: FeishuCard) => Promise<void>>;
 }
-function page(text = "公开进展", over: Partial<TimelinePage> = {}): TimelinePage {
-  return {
-    requestId: "read", agentId: "a", agent: { title: "会话", status: "running", activeTurn: { turnId: "t" } } as TimelinePage["agent"],
-    direction: "tail", projection: "projected", epoch: "e", reset: false, staleCursor: false, gap: false,
-    window: { minSeq: 1, maxSeq: 1, nextSeq: 2 }, startCursor: { epoch: "e", seq: 1 }, endCursor: { epoch: "e", seq: 1 }, hasOlder: false, hasNewer: false, error: null,
-    entries: [{ provider: "codex", turnId: "t", timestamp: "now", seqStart: 1, seqEnd: 1, sourceSeqRanges: [], collapsed: [], item: { type: "assistant_message", text } }], ...over,
+
+function setup(row: TerminalSummary | null, feishuOver: Partial<MockFeishu> = {}) {
+  const orca = new FakeOrca();
+  orca.workspaces = [workspace(row ? [row] : [])];
+  const feishu: MockFeishu = {
+    sendText: vi.fn(async () => {}),
+    sendCard: vi.fn(async (_chatId: string, _card: FeishuCard) => "card-1"),
+    updateCard: vi.fn(async (_messageId: string, _card: FeishuCard) => {}),
+    ...feishuOver,
   };
-}
-const final: ReplyView = { title: "会话", phase: "已完成", updatedAt: 10, text: "最终答案", incomplete: false };
-async function flush() { for (let i = 0; i < 12; i++) await Promise.resolve(); }
-function setup(initial = page()) {
-  let current: BindingScope = { generation: 1, agentId: "a", chatId: "c" };
-  let connected = true;
-  let listener!: (e: TimelineEvent) => void;
-  const established = deferred<void>();
-  const unsubscribe = Object.assign(vi.fn(), { ready: established.promise, subscriptionId: "sub", release: async () => {} });
-  const read = vi.fn(async (): Promise<TimelinePage> => initial);
-  const paseo = { isReady: () => connected, readTimeline: read, subscribeTimeline: vi.fn((_id: string, cb: typeof listener) => { listener = cb; return unsubscribe; }) };
-  const feishu = { sendCard: vi.fn(async () => "card"), updateCard: vi.fn(async (_messageId: string, _card: FeishuCard) => {}), sendText: vi.fn(async () => {}) };
-  const invalidateHistory = vi.fn();
-  const live = createLiveReplies({ paseo: paseo as unknown as PaseoPort, feishu, cards: createCardBuilders(), isCurrent: s => s.generation === current.generation, invalidateHistory });
-  const scope = current;
+  const settled = vi.fn();
+  const left = vi.fn();
+  const live = createLiveReplies({ orca, feishu, cards: createCardBuilders(), onTurnSettled: settled, onAgentLeft: left });
   live.bind(scope);
-  return { live, scope, paseo, feishu, read, established, unsubscribe, invalidateHistory,
-    event(event: TimelineEvent["event"]) { listener({ agentId: "a", event } as TimelineEvent); },
-    switch() { current = { ...current, generation: current.generation + 1 }; live.bind(current); },
-    bindAgent(agentId: string) { current = { ...current, agentId, generation: current.generation + 1 }; live.bind(current); return current; },
-    offline() { connected = false; },
-    closeScope() { current = { ...current, generation: current.generation + 1 }; live.close(); },
-  };
+  // 真实装配里由通知模块把变化和轮询交给 live-replies。
+  orca.onChange((change) => live.apply(change));
+  orca.onPoll(() => { void live.poll(); });
+  const lastCard = (): string => JSON.stringify(feishu.updateCard.mock.calls.at(-1)?.[1]);
+  return { live, orca, feishu, settled, left, lastCard };
 }
-beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(10000); });
+
+const working = (text: string | null = null) => terminal({ paneKey: PANE, state: "working", stateStartedAt: START, lastAssistantMessage: text });
+const done = (text: string | null, stateStartedAt = NOW + 100) => terminal({ paneKey: PANE, state: "done", stateStartedAt, lastAssistantMessage: text });
+const prompt = (state: "waiting" | "blocked") => terminal({ paneKey: PANE, state, stateStartedAt: NOW + 50 });
+
+/** 走完一个轮询周期；带这一周期的变化时照适配层的顺序：先轮询，后变化。 */
+async function cycle(t: ReturnType<typeof setup>, next?: TerminalSummary | null): Promise<void> {
+  if (next === undefined) t.orca.emit();
+  else t.orca.setRow(next);
+  await flush();
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+});
 afterEach(() => { vi.useRealTimers(); });
 
-describe("live replies lifecycle", () => {
-  it("waits for ready and initial snapshot; renders public text before turn end", async () => {
-    const t = setup();
-    const gate = deferred<TimelinePage>();
-    t.read.mockReturnValueOnce(gate.promise);
-    let ready: boolean | undefined;
-    void t.live.ensureReady(t.scope).then(value => { ready = value; });
+describe("live replies: 回复卡与完成提醒 (A4)", () => {
+  it("A4: working 期间画面变化 → updateCard，间隔不小于 1 秒；画面没变不更新", async () => {
+    const t = setup(working());
     await flush();
-    expect(t.read).not.toHaveBeenCalled();
-    t.established.resolve(); await flush();
-    expect(ready).toBeUndefined();
-    gate.resolve(page()); await flush();
-    expect(ready).toBe(true);
-    expect(JSON.stringify(t.feishu.sendCard.mock.calls)).toContain("公开进展");
-    t.live.close();
-    expect(t.unsubscribe).toHaveBeenCalledTimes(1);
-  });
+    // 绑定到一个轮次进行中的终端：回复卡立刻开出来。
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(t.feishu.sendCard.mock.calls[0]![1])).toContain("处理中");
 
-  it("restored blocks readiness until a fresh snapshot, coalescing events without polling", async () => {
-    const t = setup(); t.established.resolve(); await flush();
-    const gate = deferred<TimelinePage>(); t.read.mockReturnValueOnce(gate.promise);
-    t.event({ type: "subscription_restored" });
-    let ready: boolean | undefined;
-    void t.live.ensureReady(t.scope).then(v => { ready = v; });
-    for (let i = 0; i < 10; i++) t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "delta must not append" } });
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(ready).toBeUndefined();
-    gate.resolve(page("新快照")); await flush();
-    expect(ready).toBe(true);
-    expect(t.read).toHaveBeenCalledTimes(2);
-    expect(JSON.stringify(t.feishu.updateCard.mock.calls)).toContain("新快照");
-    await vi.advanceTimersByTimeAsync(10000);
-    expect(t.read).toHaveBeenCalledTimes(2);
-  });
-
-  it("seals during card creation, then finalizes the same card before one short reminder", async () => {
-    const t = setup(); const gate = deferred<string>(); t.feishu.sendCard.mockReturnValueOnce(gate.promise);
-    t.established.resolve(); await flush();
-    const finish = t.live.seal(t.scope, "t")!;
-    const done = finish.finish(final, "会话 · 已完成"); await flush();
-    expect(t.feishu.sendText).not.toHaveBeenCalled();
-    t.event({ type: "turn_started", provider: "codex", turnId: "t" });
-    gate.resolve("card"); await done;
-    expect(t.feishu.updateCard).toHaveBeenCalledWith("card", expect.objectContaining({ header: expect.anything() }));
-    expect(JSON.stringify(t.feishu.updateCard.mock.calls)).toContain("最终答案");
-    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "会话 · 已完成");
-    expect(t.live.seal(t.scope, "t")).toBeNull();
-    await vi.advanceTimersByTimeAsync(10000);
-    expect(t.read).toHaveBeenCalledTimes(1);
-  });
-
-  it("final write waits for an in-flight update and cannot be overwritten by a pending snapshot", async () => {
-    const t = setup(); t.established.resolve(); await flush();
-    const update = deferred<void>(); t.feishu.updateCard.mockReturnValueOnce(update.promise);
-    t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "ignored delta" } });
-    await vi.advanceTimersByTimeAsync(1000);
-    const read = deferred<TimelinePage>(); t.read.mockReturnValueOnce(read.promise);
-    t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "ignored" } });
-    await vi.advanceTimersByTimeAsync(1000);
-    const done = t.live.seal(t.scope, "t")!.finish(final, "完成"); await flush();
+    t.orca.screen = ["frame-a"];
+    await t.live.poll();
+    expect(t.feishu.updateCard).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(t.feishu.updateCard).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
     expect(t.feishu.updateCard).toHaveBeenCalledTimes(1);
-    read.resolve(page("迟到旧进度")); await flush();
-    update.resolve(); await done;
+    expect(t.lastCard()).toContain("frame-a");
+    expect(t.lastCard()).toContain("已用时间：3 秒");
+
+    t.orca.screen = ["frame-b"];
+    await t.live.poll();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(t.feishu.updateCard).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
     expect(t.feishu.updateCard).toHaveBeenCalledTimes(2);
-    expect(JSON.stringify(t.feishu.updateCard.mock.calls.at(-1))).toContain("最终答案");
-    expect(JSON.stringify(t.feishu.updateCard.mock.calls)).not.toContain("迟到旧进度");
-  });
+    expect(t.lastCard()).toContain("frame-b");
 
-  it("replacement drops pending old text and invalidates history before reconciling", async () => {
-    const t = setup(); const gate = deferred<TimelinePage>(); t.read.mockReturnValueOnce(gate.promise);
-    t.established.resolve(); await flush();
-    t.event({ type: "replacement", epoch: "new" });
-    let ready: boolean | undefined; void t.live.ensureReady(t.scope).then(v => { ready = v; });
-    t.read.mockResolvedValue(page("新 epoch", { epoch: "new" }));
-    gate.resolve(page("旧 epoch")); await flush();
-    expect(t.feishu.sendCard).not.toHaveBeenCalled();
-    expect(t.invalidateHistory).toHaveBeenCalledOnce();
-    expect(ready).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(ready).toBe(true);
-    expect(JSON.stringify(t.feishu.sendCard.mock.calls)).toContain("新 epoch");
-    expect(JSON.stringify(t.feishu.sendCard.mock.calls)).not.toContain("旧 epoch");
-  });
-
-  it("switch and close discard old requests and release the subscription and timer", async () => {
-    const t = setup(); const gate = deferred<TimelinePage>(); t.read.mockReturnValueOnce(gate.promise);
-    t.established.resolve(); await flush();
-    t.switch();
-    gate.resolve(page("旧绑定")); await flush();
-    expect(JSON.stringify(t.feishu.sendCard.mock.calls)).not.toContain("旧绑定");
-    t.event({ type: "timeline", provider: "codex", item: { type: "reasoning", text: "secret" } });
-    t.live.close(); await vi.advanceTimersByTimeAsync(10000);
-    expect(t.unsubscribe).toHaveBeenCalledTimes(2);
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("card creation failure falls back once to final body; reminder failure never resends it", async () => {
-    const t = setup(); t.feishu.sendCard.mockRejectedValueOnce(new Error("API"));
-    t.established.resolve(); await flush();
-    await t.live.seal(t.scope, "t")!.finish(final, "完成");
-    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "完成\n最终答案");
-    const other = setup(); other.established.resolve(); await flush();
-    other.feishu.sendText.mockRejectedValueOnce(new Error("API"));
-    await other.live.seal(other.scope, "t")!.finish(final, "完成");
-    expect(other.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "完成");
-  });
-
-  it("final update failure falls back, including a current binding with no active card", async () => {
-    const t = setup(); t.established.resolve(); await flush();
-    t.feishu.updateCard.mockRejectedValueOnce(new Error("API"));
-    await t.live.seal(t.scope, "t")!.finish(final, "完成");
-    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "完成\n最终答案");
-    const idle = setup(page("旧答案", { agent: null })); idle.established.resolve(); await flush();
-    expect(idle.feishu.sendCard).not.toHaveBeenCalled();
-    idle.event({ type: "turn_started", provider: "codex", turnId: "new-turn" });
-    await idle.live.seal(idle.scope, "new-turn")!.finish(final, "完成");
-    expect(JSON.stringify(idle.feishu.sendCard.mock.calls)).toContain("最终答案");
-    expect(JSON.stringify(idle.feishu.sendCard.mock.calls)).not.toContain("旧答案");
-  });
-
-  it("missing turn ownership and gaps are incomplete and never expose old or reasoning text", async () => {
-    const p = page("旧答案"); p.entries[0]!.turnId = undefined;
-    p.entries.push({ ...p.entries[0]!, item: { type: "reasoning", text: "secret reasoning" } });
-    const t = setup({ ...p, gap: true }); t.established.resolve(); await flush();
-    const card = JSON.stringify(t.feishu.sendCard.mock.calls);
-    expect(card).toContain("不完整"); expect(card).not.toContain("旧答案"); expect(card).not.toContain("secret reasoning");
-  });
-
-  it("a new turn invalidates an old snapshot; an unidentified start cannot reopen the sealed turn", async () => {
-    const t = setup(); const gate = deferred<TimelinePage>(); t.read.mockReturnValueOnce(gate.promise);
-    t.established.resolve(); await flush();
-    t.event({ type: "turn_started", provider: "codex", turnId: "new" });
-    const p = page("新一轮"); p.agent!.activeTurn = { turnId: "new", startedAt: null }; p.entries[0]!.turnId = "new";
-    t.read.mockResolvedValue(p);
-    gate.resolve(page("旧一轮")); await flush();
-    expect(t.feishu.sendCard).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(JSON.stringify(t.feishu.sendCard.mock.calls)).toContain("新一轮");
-    await t.live.seal(t.scope, "new")!.finish(final, "完成");
-    t.event({ type: "turn_started", provider: "codex" });
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(t.feishu.updateCard.mock.calls.at(-1))).toContain("最终答案");
-  });
-
-  it("subscription errors block readiness without creating reconnect loops; known offline blocks", async () => {
-    const t = setup(); t.established.resolve(); await flush();
-    t.event({ type: "error", error: "subscription lost" });
-    await vi.advanceTimersByTimeAsync(10000);
-    expect(t.paseo.subscribeTimeline).toHaveBeenCalledTimes(1);
-    expect(t.read).toHaveBeenCalledTimes(1);
-    t.offline(); expect(await t.live.ensureReady(t.scope)).toBe(false);
-  });
-});
-
-
-describe("session observation gate", () => {
-  it("startup offline establishes observation on first submission; ready and restored gate send", async () => {
-    let connected = false;
-    let listener!: (e: TimelineEvent) => void;
-    const ready = deferred<void>();
-    const subscription = Object.assign(vi.fn(), { ready: ready.promise, subscriptionId: "sub", release: async () => {} });
-    const read = vi.fn(async () => page("", { agent: null }));
-    const send = vi.fn(async (_agentId: string, _body: string) => ({ ok: true as const }));
-    const paseo = { isReady: () => connected, readTimeline: read, send,
-      subscribeTimeline: vi.fn((_id: string, cb: typeof listener) => { listener = cb; return subscription; }) };
-    const state = emptyState();
-    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerMessageId: null, pickerWorkspaceId: null, pickerRevision: 0 };
-    const feishu = { sendCard: vi.fn(async () => "card"), updateCard: vi.fn(async (_messageId: string, _card: FeishuCard) => {}), sendText: vi.fn(async () => {}) };
-    const session = await createSession({ ownerOpenId: "owner", store: { load: async () => state, save: async () => {} }, paseo: paseo as unknown as PaseoPort, cards: createCardBuilders(), feishu, shell: fakeShell(), defaultCwd: "/tmp" });
-    expect(paseo.subscribeTimeline).not.toHaveBeenCalled();
-    connected = true;
-    const message = { messageId: "m1", chatId: "c", text: "hello" };
-    const first = session.handleText(message); await flush();
-    expect(paseo.subscribeTimeline).toHaveBeenCalledOnce();
-    expect(send).not.toHaveBeenCalled();
-    ready.resolve(); await first;
-    expect(send).toHaveBeenCalledTimes(1);
-    const gates = Array.from({ length: 4 }, () => deferred<TimelinePage>());
-    for (const gate of gates) read.mockReturnValueOnce(gate.promise);
-    listener({ agentId: "a", subscriptionId: "sub", event: { type: "subscription_restored" } });
-    const second = session.handleText({ ...message, messageId: "m2" }); await flush();
-    expect(send).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(send).toHaveBeenCalledTimes(1);
-    for (let i = 0; i < gates.length; i++) {
-      listener({ agentId: "a", event: { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "continuous live" } } } as TimelineEvent);
-      gates[i]!.resolve(page("", { agent: null })); await flush();
-      if (i === 0) await second;
-      expect(send).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(1000);
-    }
-    listener({ agentId: "a", event: { type: "error", error: "lost" } });
-    // This explicit submission retries observation once; its ready rejection blocks sending.
-    const rejectedReady = Promise.reject(new Error("subscribe failed"));
-    paseo.subscribeTimeline.mockReturnValueOnce(Object.assign(vi.fn(), { ready: rejectedReady, subscriptionId: "retry", release: async () => {} }));
-    await session.handleText({ ...message, messageId: "m3" });
-    expect(send).toHaveBeenCalledTimes(2);
-    expect(feishu.sendText).toHaveBeenLastCalledWith("c", expect.stringContaining("消息未发送"));
-    const retry = session.handleText({ ...message, messageId: "m4", text: "new retry" });
-    await flush(); await vi.advanceTimersByTimeAsync(1000); await retry;
-    expect(send).toHaveBeenCalledTimes(3);
-    expect(send).toHaveBeenLastCalledWith("a", "new retry");
-    await session.close();
-    expect(subscription).toHaveBeenCalledTimes(2);
-  });
-});
-
-describe("T2 review regressions", () => {
-  it("first valid reconciliation releases input while live events dirty four successive reads", async () => {
-    const t = setup();
-    const gates = Array.from({ length: 4 }, () => deferred<TimelinePage>());
-    for (const gate of gates) t.read.mockReturnValueOnce(gate.promise);
-    const send = vi.fn();
-    void t.live.ensureReady(t.scope).then(ok => { if (ok) send(); });
-    t.established.resolve(); await flush();
-    for (let i = 0; i < gates.length; i++) {
-      t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "live" } });
-      gates[i]!.resolve(page(`snapshot-${i}`)); await flush();
-      expect(send).toHaveBeenCalledOnce();
-      expect(await t.live.ensureReady(t.scope)).toBe(true);
-      await vi.advanceTimersByTimeAsync(1000);
-    }
-    t.live.close();
-  });
-
-  it("a rejected ready fails that submission; only the next explicit input retries once", async () => {
-    const t = setup();
-    const first = t.live.ensureReady(t.scope);
-    t.established.reject(new Error("ready rejected"));
-    expect(await first).toBe(false);
-    await vi.advanceTimersByTimeAsync(10000);
-    expect(t.paseo.subscribeTimeline).toHaveBeenCalledTimes(1);
-    const retry = deferred<void>();
-    const release = Object.assign(vi.fn(), { ready: retry.promise, subscriptionId: "retry", release: async () => {} });
-    t.paseo.subscribeTimeline.mockReturnValueOnce(release);
-    let result: boolean | undefined;
-    void t.live.ensureReady(t.scope).then(ok => { result = ok; });
-    await flush(); expect(result).toBeUndefined();
-    retry.resolve(); await flush();
-    expect(result).toBe(true);
-    expect(t.paseo.subscribeTimeline).toHaveBeenCalledTimes(2);
-    t.live.close();
-  });
-
-  it("an error fails a waiting restored submission and a later input rebuilds the released subscription", async () => {
-    const t = setup(); t.established.resolve(); await flush();
-    t.event({ type: "subscription_restored" });
-    const first = t.live.ensureReady(t.scope);
-    t.event({ type: "error", error: "released" });
-    expect(await first).toBe(false);
+    const reads = t.orca.screenCalls;
+    await t.live.poll();
     await vi.advanceTimersByTimeAsync(5000);
-    expect(t.paseo.subscribeTimeline).toHaveBeenCalledTimes(1);
-    const result = t.live.ensureReady(t.scope); await flush();
-    expect(await result).toBe(true);
-    expect(t.paseo.subscribeTimeline).toHaveBeenCalledTimes(2);
-    // Preserve the current turn/card rather than resetting it on retry.
+    expect(t.feishu.updateCard).toHaveBeenCalledTimes(2);
+    expect(t.orca.screenCalls).toBe(reads + 1);
+    t.live.close();
+  });
+
+  it("A4: done 时 lastAssistantMessage 还没回填，晚一个周期出现 → 提醒正文是它", async () => {
+    const t = setup(working());
+    await flush();
+    await cycle(t, done(null));
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
+    await cycle(t);
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
+    await cycle(t, done("LATE"));
+    expect(t.lastCard()).toContain("LATE");
+    expect(t.lastCard()).toContain("已完成");
+    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", `${TITLE} · 已完成`);
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    t.live.close();
+  });
+
+  it("A4: done 之后连续 3 个周期都没有正文 → 用画面尾部，提醒标为不完整", async () => {
+    const t = setup(working());
+    await flush();
+    t.orca.screen = ["  ⎿  Interrupted · What should Claude do instead?"];
+    await cycle(t, done(null));
+    await cycle(t);
+    await cycle(t);
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
+    await cycle(t);
+    expect(t.lastCard()).toContain("Interrupted");
+    expect(t.lastCard()).toContain("不完整");
+    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", `${TITLE} · 已完成`);
+    // 收尾之后不会再因为多出来的周期重复提醒。
+    await cycle(t);
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    t.live.close();
+  });
+
+  it("A4: 只看到 done→done（新的 stateStartedAt）且是本进程发的 → 仍有提醒；不是本进程发的 → 不提醒", async () => {
+    const t = setup(done("OLD", 5_000));
+    expect(t.feishu.sendCard).not.toHaveBeenCalled();
+    t.live.markSent(scope);
+    await cycle(t, done("SHORT"));
+    expect(JSON.stringify(t.feishu.sendCard.mock.calls.at(-1)![1])).toContain("SHORT");
+    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", `${TITLE} · 已完成`);
+    expect(t.settled).toHaveBeenCalledTimes(1);
+
+    // 桌面端刷新了 done 的时间（例如 Codex 的 /clear）：没有未观察到的发送，不算轮次结束。
+    await cycle(t, done(null, 30_000));
+    for (let i = 0; i < 3; i++) await cycle(t);
+    expect(t.feishu.sendText).toHaveBeenCalledTimes(1);
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    t.live.close();
+  });
+
+  it("当前工具来自快照：工具跑完回到“处理中”", async () => {
+    const t = setup(working());
+    await flush();
+    // 只换了工具：适配层不发事件（它只比较 state、stateStartedAt、lastAssistantMessage），所以 setRow 不投递。
+    t.orca.setRow(terminal({ paneKey: PANE, state: "working", stateStartedAt: START, tool: { name: "Bash", input: "sleep 25; echo T1-LONG" } }));
+    await cycle(t);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(t.lastCard()).toContain("正在使用工具");
+    expect(t.lastCard()).toContain("Bash · sleep 25; echo T1-LONG");
+    t.orca.setRow(working());
+    await cycle(t);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(t.lastCard()).toContain("处理中");
+    expect(t.lastCard()).not.toContain("正在使用工具");
     expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
     t.live.close();
   });
 
-  it.each(["creation", "update"])("slow %s keeps one replaceable latest frame, then seals without draining stale frames", async stage => {
-    const t = setup();
-    const create = deferred<string>(); const update = deferred<void>();
-    if (stage === "creation") t.feishu.sendCard.mockReturnValueOnce(create.promise);
-    t.established.resolve(); await flush();
-    if (stage === "update") t.feishu.updateCard.mockReturnValueOnce(update.promise);
-    for (const text of ["second", "middle", "latest"]) {
-      t.read.mockResolvedValue(page(text));
-      t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text } });
-      await vi.advanceTimersByTimeAsync(1000);
-    }
-    if (stage === "creation") create.resolve("card");
-    else update.resolve();
+  it("进行中见过的正文不算最终正文：done 时不一样的那条才是", async () => {
+    const t = setup(working("Waiting for the background command to finish."));
     await flush();
-    const writes = JSON.stringify(t.feishu.updateCard.mock.calls);
-    expect(writes).toContain("latest");
-    expect(writes).not.toContain("middle");
-    if (stage === "creation") expect(writes).not.toContain("second");
-    const finalUpdate = deferred<void>(); t.feishu.updateCard.mockReturnValueOnce(finalUpdate.promise);
-    t.read.mockResolvedValue(page("in-flight"));
-    t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "in-flight" } });
-    await vi.advanceTimersByTimeAsync(1000);
-    t.read.mockResolvedValue(page("discard on seal"));
-    t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "discard on seal" } });
-    await vi.advanceTimersByTimeAsync(1000);
-    const done = t.live.seal(t.scope, "t")!.finish(final, "完成");
-    finalUpdate.resolve(); await done;
-    expect(JSON.stringify(t.feishu.updateCard.mock.calls.at(-1))).toContain("最终答案");
-    expect(JSON.stringify(t.feishu.updateCard.mock.calls)).not.toContain("discard on seal");
+    await cycle(t, done("Here is the result."));
+    expect(t.lastCard()).toContain("Here is the result.");
+    expect(t.lastCard()).not.toContain("Waiting for the background");
     t.live.close();
   });
 
-  it("observation failures after visible progress never claim the accepted message was not sent", async () => {
-    const t = setup(); t.established.resolve(); await flush();
-    t.event({ type: "error", error: "released" });
+  it("回复卡建不出来（飞书拒绝）时，完成的正文并进提醒", async () => {
+    const t = setup(working(), { sendCard: vi.fn(async (_c: string, _card: FeishuCard) => { throw new Error("card API down"); }) });
+    await flush();
+    await cycle(t, done("FINAL"));
+    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", `${TITLE} · 已完成\nFINAL`);
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    t.live.close();
+  });
+
+  it("一次挂住的写卡不会拖死收尾：提醒照发，队列照常推进", async () => {
+    const t = setup(working());
+    await flush();
+    t.feishu.updateCard.mockImplementation(() => new Promise(() => {}));
+    t.orca.screen = ["hanging frame"];
+    await t.live.poll();
     await vi.advanceTimersByTimeAsync(1000);
-    let card = JSON.stringify(t.feishu.updateCard.mock.calls.at(-1));
-    expect(card).toContain("观察中断"); expect(card).not.toContain("消息未发送");
-    const other = setup(); other.established.resolve(); await flush();
-    other.read.mockRejectedValueOnce(new Error("snapshot failed"));
-    other.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "event" } });
-    await vi.advanceTimersByTimeAsync(1000);
-    card = JSON.stringify(other.feishu.updateCard.mock.calls.at(-1));
-    expect(card).toContain("状态待核对"); expect(card).toContain("不会自动重发"); expect(card).not.toContain("消息未发送");
-    t.live.close(); other.live.close();
+    expect(t.feishu.updateCard).toHaveBeenCalledTimes(1);
+    await cycle(t, done("FINAL"));
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    expect(t.feishu.sendText).toHaveBeenCalledTimes(1);
+    expect(t.feishu.sendText.mock.calls[0]![1]).toBe(`${TITLE} · 已完成\nFINAL`);
+    t.live.close();
+  });
+
+  it("切换绑定之后，旧轮次还在等回填的收尾不再写卡，但队列照样推进", async () => {
+    const t = setup(working());
+    await flush();
+    await cycle(t, done(null));
+    t.live.bind({ ...scope, generation: 2, paneKey: "tab-2:leaf-2" });
+    for (let i = 0; i < 3; i++) await cycle(t);
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
+    expect(t.feishu.updateCard).not.toHaveBeenCalled();
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    t.live.close();
   });
 });
 
-it("rearms the remaining read deadline after a staggered pending write, without another event", async () => {
-  const t = setup();
-  const first = deferred<TimelinePage>();
-  t.read.mockReturnValueOnce(first.promise);
-  t.established.resolve(); await flush(); // 10.000: first read starts
-  await vi.advanceTimersByTimeAsync(500);
-  first.resolve(page("first")); await flush(); // 10.500: creation starts
-  t.read.mockResolvedValue(page("second"));
-  t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "second" } });
-  await vi.advanceTimersByTimeAsync(500); // 11.000: second read; write waits until 11.500
-  expect(t.read).toHaveBeenCalledTimes(2);
-  expect(t.feishu.updateCard).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(200);
-  t.read.mockResolvedValue(page("latest"));
-  t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "last live" } }); // 11.200
-  await vi.advanceTimersByTimeAsync(300); // 11.500: write consumes the shared timer
-  expect(t.feishu.updateCard).toHaveBeenCalledTimes(1);
-  expect(t.read).toHaveBeenCalledTimes(2);
-  expect(vi.getTimerCount()).toBe(1); // remaining read deadline must stay armed
-  await vi.advanceTimersByTimeAsync(500); // 12.000: third read, without another live event
-  expect(t.read).toHaveBeenCalledTimes(3);
-  await vi.advanceTimersByTimeAsync(500); // 12.500: latest write respects one-second spacing
-  expect(JSON.stringify(t.feishu.updateCard.mock.calls.at(-1))).toContain("latest");
-  expect(t.feishu.updateCard).toHaveBeenCalledTimes(2);
-  await vi.advanceTimersByTimeAsync(20000);
-  expect(t.read).toHaveBeenCalledTimes(3);
-  expect(t.feishu.updateCard).toHaveBeenCalledTimes(2);
-  expect(vi.getTimerCount()).toBe(0);
-  t.live.close();
-});
+describe("live replies: 忙闲", () => {
+  it("working 算忙；waiting、blocked 不算忙", async () => {
+    const t = setup(working());
+    expect(t.live.isBusy(scope)).toBe(true);
+    await cycle(t, prompt("waiting"));
+    expect(t.live.isBusy(scope)).toBe(false);
+    await cycle(t, prompt("blocked"));
+    expect(t.live.isBusy(scope)).toBe(false);
+    await cycle(t, terminal({ paneKey: PANE, state: "working", stateStartedAt: NOW + 60 }));
+    expect(t.live.isBusy(scope)).toBe(true);
+    t.live.close();
+  });
 
+  it("刚发出、快照还没观察到时算忙；快照看到了才不忙", async () => {
+    const t = setup(done("OLD", 5_000));
+    expect(t.live.isBusy(scope)).toBe(false);
+    t.live.markSent(scope);
+    expect(t.live.isBusy(scope)).toBe(true);
+    // 快照还是发送之前的那一轮（stateStartedAt 比发送早），只是正文补上了：这次发送还没被观察到。
+    await cycle(t, done("上一轮补上的正文", 5_000));
+    expect(t.live.isBusy(scope)).toBe(true);
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
+    await cycle(t, done("SHORT", 20_000));
+    expect(t.live.isBusy(scope)).toBe(false);
+    t.live.close();
+  });
 
-it("rejects an A turn after switching A to B and back to A", async () => {
-  const t = setup(); t.established.resolve(); await flush();
-  t.bindAgent("b"); await flush();
-  const next = page("new A progress"); next.agent!.activeTurn = { turnId: "t2", startedAt: null }; next.entries[0]!.turnId = "t2";
-  t.read.mockResolvedValue(next);
-  const scope = t.bindAgent("a"); await flush();
-  expect(await t.live.ensureReady(scope)).toBe(true);
-  const before = [t.feishu.sendCard.mock.calls.length, t.feishu.updateCard.mock.calls.length];
-  expect(t.live.seal(scope, "t")).toBeNull();
-  expect(t.feishu.sendText).not.toHaveBeenCalled();
-  expect([t.feishu.sendCard.mock.calls.length, t.feishu.updateCard.mock.calls.length]).toEqual(before);
-  await t.live.seal(scope, "t2")!.finish(final, "current complete");
-  expect(t.feishu.sendText).toHaveBeenCalledWith("c", "current complete");
-  t.live.close();
-});
+  it("普通 shell 终端永远不忙", () => {
+    const t = setup(null);
+    t.live.markSent(scope);
+    expect(t.live.isBusy(scope)).toBe(false);
+    t.live.close();
+  });
 
-it("rejects a previous epoch turn", async () => {
-  const t = setup(); t.established.resolve(); await flush();
-  t.event({ type: "replacement", epoch: "new" });
-  for (let i = 2; i <= 20; i++) t.event({ type: "turn_started", provider: "codex", turnId: `t${i}` });
-  const next = page("new epoch progress", { epoch: "new" });
-  next.agent!.activeTurn = { turnId: "t20", startedAt: null }; next.entries[0]!.turnId = "t20";
-  t.read.mockResolvedValue(next); await vi.advanceTimersByTimeAsync(1000);
-  expect(t.live.seal(t.scope, "t")).toBeNull();
-  expect(t.feishu.sendText).not.toHaveBeenCalled();
-  expect(await t.live.ensureReady(t.scope)).toBe(true);
-  await t.live.seal(t.scope, "t20")!.finish(final, "current complete");
-  expect(t.feishu.sendText).toHaveBeenCalledWith("c", "current complete");
-  t.live.close();
-});
-
-
-// 死锁回归：飞书 chatQueue 会等 handler 的 promise。ensureReady 一旦永不返回，
-// 私聊就再也不处理后续消息——表现为「发了消息完全没反应」。
-describe("ensureReady never hangs (deadlock regression)", () => {
-  it("read 一直挂起时 ensureReady 也必须超时返回 false，否则整个 chatQueue 死锁", async () => {
-    let listener!: (e: TimelineEvent) => void;
-    const ready = Promise.resolve();
-    const unsubscribe = Object.assign(vi.fn(), { ready, subscriptionId: "s", release: async () => {} });
-    // readTimeline 永不 resolve：模拟 daemon 半死
-    const hangs = new Promise<TimelinePage>(() => {});
-    const paseo = {
-      isReady: () => true,
-      readTimeline: vi.fn(() => hangs),
-      subscribeTimeline: vi.fn((_id: string, cb: (e: TimelineEvent) => void) => { listener = cb; return unsubscribe; }),
-    };
-    const feishu = { sendCard: vi.fn(async () => "c"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) };
-    const scope = { generation: 1, agentId: "a", chatId: "c" };
-    const live = createLiveReplies({
-      paseo: paseo as unknown as PaseoPort, feishu, cards: createCardBuilders(),
-      isCurrent: () => true, invalidateHistory() {},
-    });
-    live.bind(scope);
-    await vi.advanceTimersByTimeAsync(10);
-
-    let settled: boolean | undefined;
-    void live.ensureReady(scope).then(v => { settled = v; });
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(settled).toBeDefined();
-    expect(listener).toBeDefined();
-    live.close();
+  it("别的终端的变化不影响绑定终端的忙闲", async () => {
+    const t = setup(working());
+    t.orca.emit({ key: "tab-2:leaf-2", previous: null, next: done("other", 40_000), worktreeId: WORKTREE });
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
+    expect(t.live.isBusy(scope)).toBe(true);
+    t.live.close();
   });
 });
 
-describe("subscribe handshake never settles", () => {
-  it("ensureReady returns false instead of hanging forever", async () => {
-    const never = new Promise<void>(() => {});
-    const unsubscribe = Object.assign(vi.fn(), { ready: never, subscriptionId: "s", release: async () => {} });
-    const paseo = {
-      isReady: () => true,
-      readTimeline: vi.fn(async () => page()),
-      subscribeTimeline: vi.fn(() => unsubscribe),
-    };
-    const feishu = { sendCard: vi.fn(async () => "c"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) };
-    const scope = { generation: 1, agentId: "a", chatId: "c" };
-    const live = createLiveReplies({ paseo: paseo as never, feishu, cards: createCardBuilders(), isCurrent: () => true, invalidateHistory() {} });
-    live.bind(scope);
-    let settled: boolean | undefined;
-    void live.ensureReady(scope).then(v => { settled = v; });
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(settled).toBe(false);
-    live.close();
+describe("live replies: 需要处理卡", () => {
+  it("卡上的画面是发卡时读到的终端尾部", async () => {
+    const t = setup(done("OLD", 5_000));
+    t.orca.screen = ["Which colour do you prefer?", "❯ 1. red", "  2. green"];
+    await cycle(t, prompt("waiting"));
+    await vi.waitFor(() => expect(t.feishu.sendCard).toHaveBeenCalledTimes(1));
+    const card = JSON.stringify(t.feishu.sendCard.mock.calls[0]![1]);
+    expect(card).toContain("2. green");
+    // 等人期间不读画面：只有 working 才每个周期读一次。
+    for (let i = 0; i < 3; i++) await cycle(t);
+    expect(t.orca.screenCalls).toBe(1);
+    t.live.close();
   });
 
-  it("a failed observation releases every waiter in the same tick", async () => {
-    const never = new Promise<void>(() => {});
-    const unsubscribe = Object.assign(vi.fn(), { ready: never, subscriptionId: "s", release: async () => {} });
-    const paseo = { isReady: () => true, readTimeline: vi.fn(async () => page()), subscribeTimeline: vi.fn(() => unsubscribe) };
-    const feishu = { sendCard: vi.fn(async () => "c"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) };
-    const scope = { generation: 1, agentId: "a", chatId: "c" };
-    const live = createLiveReplies({ paseo: paseo as never, feishu, cards: createCardBuilders(), isCurrent: () => true, invalidateHistory() {} });
-    live.bind(scope);
-    let first: boolean | undefined, second: boolean | undefined;
-    void live.ensureReady(scope).then(v => { first = v; });
-    await vi.advanceTimersByTimeAsync(8_000);
-    void live.ensureReady(scope).then(v => { second = v; });
-    await vi.advanceTimersByTimeAsync(9_000);
-    // 观测整体失败：已排队的提交都该立刻知道，而不是各自倒计时到天明。
-    expect(first).toBe(false);
-    expect(second).toBe(false);
-    live.close();
+  it("点一次键换一组按钮 value；过期之后不再换", async () => {
+    const t = setup(done("OLD", 5_000));
+    await cycle(t, prompt("waiting"));
+    await vi.waitFor(() => expect(t.feishu.sendCard).toHaveBeenCalledTimes(1));
+    t.live.rotateKeys(scope);
+    t.live.rotateKeys(scope);
+    await vi.waitFor(() => expect(t.feishu.updateCard).toHaveBeenCalledTimes(2));
+    expect(t.lastCard()).toContain('\"seq\":2');
+    await cycle(t, terminal({ paneKey: PANE, state: "working", stateStartedAt: NOW + 60 }));
+    await vi.waitFor(() => expect(t.lastCard()).toContain("已过期"));
+    const before = t.feishu.updateCard.mock.calls.length;
+    t.live.rotateKeys(scope);
+    for (let i = 0; i < 3; i++) await cycle(t);
+    expect(t.feishu.updateCard.mock.calls.length).toBe(before);
+    t.live.close();
   });
 });
 
-describe("tool phase does not stick", () => {
-  it("returns to 处理中 once an assistant message follows the tool call", async () => {
-    // 快照尾部就是未完成的工具调用：卡片应显示“正在使用工具”
-    const t = setup(page("", { entries: [
-      { provider: "codex", turnId: "t", timestamp: "n", seqStart: 1, seqEnd: 1, sourceSeqRanges: [], collapsed: [],
-        item: { type: "tool_call", status: "running" } },
-    ] } as never));
-    t.established.resolve(); await flush();
-    await vi.advanceTimersByTimeAsync(1200);
-    expect(JSON.stringify(t.feishu.sendCard.mock.calls.at(-1))).toContain("正在使用工具");
+describe("live replies: 已发出但快照没观察到", () => {
+  it("快照始终是 done、时间不变，只有正文变了：第 5 个周期后按本轮结束收尾，之前不发", async () => {
+    const t = setup(done("OLD", 5_000));
+    t.live.markSent(scope);
+    expect(t.live.isBusy(scope)).toBe(true);
+    // 紧跟上一轮发出的短轮次：Claude 答了，orcad 的行却既没经过 working，也没换时间。
+    await cycle(t, done("ANSWER", 5_000));
+    for (let i = 0; i < 3; i++) await cycle(t);
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
+    expect(t.settled).not.toHaveBeenCalled();
+    expect(t.live.isBusy(scope)).toBe(true);
 
-    // 工具跑完后正文继续产出：阶段必须回到“处理中”，不能一直粘在工具上
-    t.read.mockResolvedValue(page("工具结果已拿到"));
-    t.event({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "工具结果已拿到" } });
-    await vi.advanceTimersByTimeAsync(2000);
-    const latest = JSON.stringify(t.feishu.updateCard.mock.calls.at(-1));
-    expect(latest).toContain("处理中");
-    expect(latest).not.toContain("正在使用工具");
+    await cycle(t);
+    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", `${TITLE} · 已完成`);
+    expect(JSON.stringify(t.feishu.sendCard.mock.calls.at(-1)![1])).toContain("ANSWER");
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    expect(t.live.isBusy(scope)).toBe(false);
+    t.live.close();
+  });
+
+  it("正文也没变（这次发送其实没被处理）：用画面尾部，标为不完整", async () => {
+    const t = setup(done("OLD", 5_000));
+    t.orca.screen = ["❯ idle prompt"];
+    t.live.markSent(scope);
+    for (let i = 0; i < 5; i++) await cycle(t);
+    const card = JSON.stringify(t.feishu.sendCard.mock.calls.at(-1)![1]);
+    expect(card).toContain("idle prompt");
+    expect(card).toContain("不完整");
+    expect(card).not.toContain("OLD");
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    t.live.close();
+  });
+
+  it("期间看到了新的时间：走原来的轮次结束，不会因为等满周期再提醒一次", async () => {
+    const t = setup(done("OLD", 5_000));
+    t.live.markSent(scope);
+    await cycle(t, done("ANSWER", 5_000));
+    await cycle(t);
+    await cycle(t, done("ANSWER", NOW + 500));
+    for (let i = 0; i < 6; i++) await cycle(t);
+    // 时间更新了：按原来的规则收尾（正文和进行中见到的一样，所以先等满回填的 3 个周期），只提醒一次。
+    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", `${TITLE} · 已完成`);
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    expect(t.feishu.sendText).toHaveBeenCalledTimes(1);
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    t.live.close();
+  });
+});
+
+describe("live replies: agent 离开", () => {
+  it("行消失：回复卡封口为 agent 已退出，需要处理卡置为过期，并通知 session 清队列", async () => {
+    const t = setup(working());
+    await flush();
+    await cycle(t, prompt("waiting"));
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(2);
+    await cycle(t, null);
+    const written = t.feishu.updateCard.mock.calls.map((c) => JSON.stringify(c[1]));
+    expect(written.some((c) => c.includes("agent 已退出"))).toBe(true);
+    expect(written.some((c) => c.includes("已过期") && !c.includes("button"))).toBe(true);
+    expect(t.left).toHaveBeenCalledTimes(1);
+    expect(t.settled).not.toHaveBeenCalled();
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
+    t.live.close();
+  });
+
+  it("回复卡还在建的时候 agent 退出了：等卡建出来再封口，不让它停在“处理中”", async () => {
+    let create!: (id: string) => void;
+    const holding = new Promise<string>((resolve) => { create = resolve; });
+    const t = setup(working(), { sendCard: vi.fn(() => holding) });
+    await flush();
+    await cycle(t, null);
+    expect(t.feishu.updateCard).not.toHaveBeenCalled();
+    expect(t.left).toHaveBeenCalledTimes(1);
+    create("card-1");
+    await flush();
+    expect(t.lastCard()).toContain("agent 已退出");
     t.live.close();
   });
 });

@@ -1,114 +1,147 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readConfig, startBridge } from "../index.server.js";
+import type { BridgeConfig, FeishuCard, FeishuPort, SessionController, Store, TerminalSummary } from "../server/contracts.js";
 import { emptyState } from "../server/contracts.js";
-import type { ConnectablePaseoPort, FeishuChannel, SessionController, Store, TimelinePage } from "../server/contracts.js";
+import { fakeShell } from "./fake-shell.js";
+import { FakeOrca, PANE, REF, T0, terminal, workspace } from "./fake-orca.js";
 
-const mocks = vi.hoisted(() => ({ paseo: vi.fn(), channel: vi.fn(), store: vi.fn() }));
-vi.mock("../server/paseo", async original => ({ ...await original<typeof import("../server/paseo")>(), createPaseoPort: mocks.paseo }));
-vi.mock("../server/channel", () => ({ createFeishuChannel: mocks.channel }));
-vi.mock("../server/store", () => ({ createFileStore: mocks.store }));
-import contribute from "../index.server.js";
+// 真实装配：真的 session、真的通知模块，只有 Orca、飞书和存储是假的。
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>(r => { resolve = r; });
-  return { promise, resolve };
+const config: BridgeConfig = {
+  feishuAppId: "test-app", feishuAppSecret: "test-secret", ownerOpenId: "owner", orcaCli: "orca-ide", stateFile: "/tmp/orca-feishu-test/state.json",
+};
+
+function fakeFeishu(events: string[] = []): { port: FeishuPort; feishu: { sendText: ReturnType<typeof vi.fn>; sendCard: ReturnType<typeof vi.fn>; updateCard: ReturnType<typeof vi.fn> } } {
+  const sendText = vi.fn(async (_chatId: string, _text: string) => { events.push("text"); });
+  const sendCard = vi.fn(async (_chatId: string, _card: FeishuCard) => { events.push("card"); return "reply-1"; });
+  const updateCard = vi.fn(async (_messageId: string, _card: FeishuCard) => {});
+  return { port: { sendText, sendCard, updateCard }, feishu: { sendText, sendCard, updateCard } };
 }
-async function flush() { for (let i = 0; i < 20; i++) await Promise.resolve(); }
-const snapshot = {
-  requestId: "read", agentId: "a", agent: { title: "Running", status: "running", activeTurn: { turnId: "t" } },
-  direction: "tail", projection: "projected", epoch: "e", reset: false, staleCursor: false, gap: false,
-  window: { minSeq: 1, maxSeq: 1, nextSeq: 2 }, startCursor: null, endCursor: null, hasOlder: false, hasNewer: false, error: null,
-  entries: [{ provider: "codex", turnId: "t", timestamp: "now", seqStart: 1, seqEnd: 1, sourceSeqRanges: [], collapsed: [], item: { type: "assistant_message", text: "running progress" } }],
-} as unknown as TimelinePage;
 
-beforeEach(() => {
-  vi.stubEnv("FEISHU_APP_ID", "test-app"); vi.stubEnv("FEISHU_APP_SECRET", "test-secret"); vi.stubEnv("FEISHU_OWNER_OPEN_ID", "owner");
+function stateWithBinding() {
+  const state = emptyState();
+  state.binding = { chatId: "c", openId: "owner", target: REF, bindingRevision: 1, pickerMessageId: null, pickerRevision: 0, pickerWorkspaceId: null };
+  return state;
+}
+
+/** 可控的启动：记录 channel.start 与首条消息的先后。 */
+function harness(agents: TerminalSummary[], events: string[] = []) {
+  const orca = new FakeOrca();
+  orca.workspaces = [workspace(agents)];
+  const { port, feishu } = fakeFeishu(events);
+  let session: SessionController | undefined;
+  const channel = {
+    port,
+    start: vi.fn(async (created: SessionController) => { events.push("channel.start"); session = created; }),
+    stop: vi.fn(async () => {}),
+  };
+  const store: Store = { load: async () => stateWithBinding(), save: vi.fn(async () => {}) };
+  return { orca, feishu, channel, store, session: () => session };
+}
+
+const shutdowns: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const shutdown of shutdowns.splice(0)) await shutdown();
+  vi.unstubAllEnvs();
 });
-afterEach(() => { vi.unstubAllEnvs(); });
 
-describe("real startup assembly with restored session", () => {
-  it.each(["connection first", "session first"])("%s starts observing a running binding without user input", async order => {
-    const connection = deferred<void>(); const load = deferred<ReturnType<typeof emptyState>>();
-    let ready = false;
-    let session: SessionController | undefined;
-    const unsubscribe = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "sub", release: async () => {} });
-    const paseo = {
-      connect: vi.fn(async () => { await connection.promise; ready = true; }), isReady: () => ready,
-      subscribeTimeline: vi.fn(() => unsubscribe), readTimeline: vi.fn(async () => snapshot), close: vi.fn(async () => {}),
-    };
-    const feishu = { sendCard: vi.fn(async () => "reply"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) };
-    const channel = { port: feishu, start: vi.fn(async (created: SessionController) => { session = created; }), stop: vi.fn(async () => {}) };
-    const store: Store = { load: () => load.promise, save: vi.fn(async () => {}) };
-    mocks.paseo.mockReturnValue(paseo as unknown as ConnectablePaseoPort);
-    mocks.channel.mockReturnValue(channel as FeishuChannel); mocks.store.mockReturnValue(store);
-    const cleanup = contribute({ on: vi.fn() } as unknown as Parameters<typeof contribute>[0]);
-    const state = emptyState();
-    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null , pickerWorkspaceId: null};
-    if (order === "connection first") {
-      connection.resolve(); await flush();
-      expect(channel.start).not.toHaveBeenCalled();
-      load.resolve(state);
-    } else {
-      load.resolve(state); await flush();
-      expect(session?.currentScope()?.agentId).toBe("a");
-      expect(paseo.subscribeTimeline).not.toHaveBeenCalled();
-      connection.resolve();
-    }
-    await flush();
-    expect(paseo.subscribeTimeline).toHaveBeenCalledOnce();
-    expect(paseo.readTimeline).toHaveBeenCalledOnce();
-    expect(JSON.stringify(feishu.sendCard.mock.calls)).toContain("running progress");
-    expect(channel.start).toHaveBeenCalledOnce();
-    cleanup(); await flush();
-    expect(unsubscribe).toHaveBeenCalledOnce();
-  });
-  it("finalizes and reminds once through real session scopes with equal values and distinct identities", async () => {
-    let session: SessionController | undefined;
-    const unsubscribe = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "sub", release: async () => {} });
-    const paseo = {
-      connect: vi.fn(async () => {}), isReady: () => true,
-      subscribeTimeline: vi.fn(() => unsubscribe), readTimeline: vi.fn(async () => snapshot), close: vi.fn(async () => {}),
-    };
-    const feishu = { sendCard: vi.fn(async () => "reply"), updateCard: vi.fn(async () => {}), sendText: vi.fn(async () => {}) };
-    const channel = { port: feishu, start: vi.fn(async (created: SessionController) => { session = created; }), stop: vi.fn(async () => {}) };
-    const state = emptyState();
-    state.binding = { agentId: "a", chatId: "c", openId: "owner", bindingRevision: 1, pickerRevision: 0, pickerMessageId: null , pickerWorkspaceId: null};
-    mocks.paseo.mockReturnValue(paseo as unknown as ConnectablePaseoPort);
-    mocks.channel.mockReturnValue(channel as FeishuChannel);
-    mocks.store.mockReturnValue({ load: async () => state, save: vi.fn(async () => {}) } satisfies Store);
-    const on = vi.fn();
-    const cleanup = contribute({ on } as unknown as Parameters<typeof contribute>[0]);
-    try {
-      await flush();
-      const first = session!.currentScope()!;
-      const second = session!.currentScope()!;
-      expect(first).not.toBe(second);
-      expect(first).toEqual(second);
-      expect(session!.isCurrentScope(first)).toBe(true);
-      expect(session!.isCurrentScope(second)).toBe(true);
-      expect(feishu.sendCard).toHaveBeenCalledOnce();
-      const ended = on.mock.calls.find(([name]) => name === "agent.turn_ended")![1];
-      // 0.13 起 hook 的 timeline 恒为空，最终答复经 context.paseo 回读。
-      const event = {
-        agent: { id: "a", title: "Running" }, turnId: "t", outcome: { kind: "completed" }, timeline: [],
-      };
-      const context = {
-        paseo: { agents: { ref: () => ({ timeline: { refetch: async () => ({
-          ...snapshot,
-          entries: [{ provider: "codex", turnId: "t", timestamp: "now", seqStart: 1, seqEnd: 1, sourceSeqRanges: [], collapsed: [], item: { type: "assistant_message", text: "final answer" } }],
-        }) } }) } },
-      };
-      await ended(event, context); await flush();
-      expect(feishu.updateCard).toHaveBeenCalledOnce();
-      expect(JSON.stringify(feishu.updateCard.mock.calls)).toContain("final answer");
-      expect(JSON.stringify(feishu.updateCard.mock.calls)).toContain("已完成");
-      expect(feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "Running · 已完成");
-      await ended(event, context); await flush();
-      expect(feishu.updateCard).toHaveBeenCalledOnce();
-      expect(feishu.sendText).toHaveBeenCalledOnce();
-    } finally {
-      cleanup(); await flush();
-    }
+describe("startup assembly with a restored binding", () => {
+  it("follows a running bound terminal without user input; a turn end finalizes and reminds exactly once", async () => {
+    const t = harness([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })]);
+    const shutdown = await startBridge(config, { ...t, shell: fakeShell() });
+    shutdowns.push(shutdown);
+    expect(t.channel.start).toHaveBeenCalledTimes(1);
+    expect(t.session()).toBeDefined();
+    // 上次绑定的终端正在跑：回复卡直接开出来。
+    await vi.waitFor(() => expect(JSON.stringify(t.feishu.sendCard.mock.calls)).toContain("处理中"));
+    expect(JSON.stringify(t.feishu.sendCard.mock.calls)).not.toContain("选择 workspace");
+
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 100, lastAssistantMessage: "final answer" }));
+    await vi.waitFor(() => expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "title-tab-1:leaf-1 · 已完成"));
+    expect(JSON.stringify(t.feishu.updateCard.mock.calls.at(-1)?.[1])).toContain("final answer");
+    expect(JSON.stringify(t.feishu.updateCard.mock.calls.at(-1)?.[1])).toContain("已完成");
+    // 多出来的轮询不会重复提醒。
+    t.orca.emit();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(t.feishu.sendText).toHaveBeenCalledTimes(1);
+
+    await shutdown();
+    await shutdown();
+    expect(t.channel.stop).toHaveBeenCalledTimes(1);
+    // 关掉之后 Orca 的变化不再产生任何卡片。
+    const cards = t.feishu.sendCard.mock.calls.length;
+    t.orca.setRow(terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 + 200 }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(t.feishu.sendCard.mock.calls.length).toBe(cards);
   });
 
+  it("checks the restored binding only after Feishu is connected, and drops a stale one with a picker", async () => {
+    const events: string[] = [];
+    const t = harness([], events);
+    const shutdown = await startBridge(config, { ...t, shell: fakeShell() });
+    shutdowns.push(shutdown);
+    expect(events[0]).toBe("channel.start");
+    expect(events).toEqual(["channel.start", "text", "card"]);
+    expect(t.feishu.sendText.mock.calls[0]![1]).toContain("上次绑定的终端已不在");
+    expect(t.session()!.currentScope()).toBeNull();
+    expect(JSON.stringify(t.feishu.sendCard.mock.calls[0]![1])).toContain("选择 workspace");
+  });
+
+  it("with no Orca snapshot yet, waits for the first successful poll before checking the binding", async () => {
+    const events: string[] = [];
+    const t = harness([], events);
+    t.orca.ready = false;
+    const shutdown = await startBridge(config, { ...t, shell: fakeShell() });
+    shutdowns.push(shutdown);
+    expect(events).toEqual(["channel.start"]);
+    t.orca.ready = true;
+    t.orca.emit();
+    await vi.waitFor(() => expect(events).toEqual(["channel.start", "text", "card"]));
+  });
+
+});
+
+describe("readConfig", () => {
+  beforeEach(() => {
+    vi.stubEnv("FEISHU_APP_ID", "test-app");
+    vi.stubEnv("FEISHU_APP_SECRET", "test-secret");
+    vi.stubEnv("FEISHU_OWNER_OPEN_ID", "owner");
+    vi.stubEnv("HOME", "/home/someone");
+    vi.stubEnv("ORCA_CLI", "");
+    vi.stubEnv("STATE_FILE", "");
+    vi.stubEnv("FEISHU_DOMAIN", "");
+  });
+
+  it("requires the three Feishu variables", () => {
+    vi.stubEnv("FEISHU_OWNER_OPEN_ID", "");
+    expect(() => readConfig(process.env)).toThrow(/missing required env: FEISHU_OWNER_OPEN_ID/);
+  });
+
+  it("defaults: orcad's own CLI location and a state file next to it", () => {
+    expect(readConfig(process.env)).toEqual({
+      feishuAppId: "test-app",
+      feishuAppSecret: "test-secret",
+      ownerOpenId: "owner",
+      orcaCli: "/home/someone/.orca/cli/bin/orca-ide",
+      stateFile: "/home/someone/.orca-feishu/state.json",
+    });
+    vi.stubEnv("ORCA_CLI", "/opt/bin/orca");
+    vi.stubEnv("STATE_FILE", "/var/lib/bridge/state.json");
+    expect(readConfig(process.env)).toMatchObject({ orcaCli: "/opt/bin/orca", stateFile: "/var/lib/bridge/state.json" });
+  });
+
+  it.each([
+    ["lark", "https://open.larksuite.com"],
+    ["https://open.example.corp", "https://open.example.corp"],
+  ])("passes FEISHU_DOMAIN=%s through to the SDK", (value, expected) => {
+    vi.stubEnv("FEISHU_DOMAIN", value);
+    expect(readConfig(process.env).feishuDomain).toBe(expected);
+  });
+
+  it("omits the domain for the default (China) Feishu", () => {
+    for (const value of ["", "feishu", " "]) {
+      vi.stubEnv("FEISHU_DOMAIN", value);
+      expect(readConfig(process.env)).not.toHaveProperty("feishuDomain");
+    }
+  });
 });

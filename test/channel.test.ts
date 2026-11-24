@@ -9,7 +9,7 @@ vi.mock("@larksuite/channel", () => ({
 }));
 
 import { createFeishuChannel } from "../server/channel.js";
-import type { SessionController } from "../server/contracts.js";
+import type { BindingScope, LiveReplies, SessionController } from "../server/contracts.js";
 
 const OWNER = "ou_owner";
 const OTHER = "ou_stranger";
@@ -66,16 +66,18 @@ function makeFakeSdk(): FakeSdk {
 }
 
 function makeSession(over: Partial<SessionController> = {}): SessionController {
+  const liveReplies: LiveReplies = { bind() {}, isBusy: () => false, markSent() {}, apply() {}, poll: async () => {}, rotateKeys() {}, close() {} };
   return {
-    liveReplies: { bind() {}, ensureReady: async () => true, seal: () => null, isTurnActive: () => false, waiting() {}, close() {} },
+    liveReplies,
     handleText: vi.fn().mockResolvedValue(undefined),
     handleCardAction: vi.fn().mockResolvedValue({ toast: { type: "success", content: "ok" } }),
-    resumeObservation() {},
+    startup: vi.fn().mockResolvedValue(undefined),
     flushQueue() {},
-    currentScope: () => null,
+    currentScope: (): BindingScope | null => null,
     isCurrentScope: () => false,
+    boundPaneKey: () => null,
+    boundChatId: () => null,
     markNotified: vi.fn().mockResolvedValue(true),
-    markPermissionDecided: vi.fn().mockResolvedValue(true),
     close: vi.fn().mockResolvedValue(undefined),
     ...over,
   };
@@ -103,7 +105,8 @@ function cardEvt(value: unknown, operatorOpenId = OWNER): Record<string, unknown
   };
 }
 
-const VALID_SELECT = { action: "select_agent", agentId: "a1", pickerRevision: 3 };
+const VALID_SELECT = { action: "select_terminal", worktreeId: "r1::/tmp/proj", paneKey: "tab:leaf", pickerRevision: 3 };
+const VALID_KEY = { action: "send_key", paneKey: "tab:leaf", stateStartedAt: 1795501795667, key: "down" };
 
 beforeEach(() => {
   mocks.createLarkChannel.mockReset();
@@ -265,12 +268,17 @@ describe("cardAction 监听", () => {
     { action: "navigate", destination: "history" },
     { action: "history_page", latest: false },
     { action: "history_page", latest: true },
+    // 键名在白名单里就放行；value 里多出来的 seq（每次点击后都会变）被丢掉，不进契约。
+    VALID_KEY,
+    { ...VALID_KEY, seq: 3 },
+    { ...VALID_KEY, key: "ctrl_c" },
   ])("parses local navigation values: %j", async (action) => {
     const { feishu, fake } = setup();
     const session = makeSession();
     await feishu.start(session);
     await fake.handlers["cardAction"]?.(cardEvt(action));
-    expect(session.handleCardAction).toHaveBeenCalledWith(expect.objectContaining({ action }));
+    const { seq: _dropped, ...contract } = action as { seq?: number };
+    expect(session.handleCardAction).toHaveBeenCalledWith(expect.objectContaining({ action: contract }));
     expect(session.handleText).not.toHaveBeenCalled();
     await feishu.stop();
   });
@@ -299,10 +307,18 @@ describe("cardAction 监听", () => {
       "not-json{{{",
       42,
       null,
-      { action: "select_agent" },
-      { action: "nope", pickerRevision: 1 },
+      { action: "select_terminal" },
+      { action: "select_agent", agentId: "a1", pickerRevision: 3 },
       { action: "approve_permission", agentId: "a", requestId: "" },
+      { action: "nope", pickerRevision: 1 },
       { action: "page_agents", page: "x", pickerRevision: 1 },
+      // 键名是信任边界：白名单外的键名、任意字节都不放行。
+      { ...VALID_KEY, key: "q" },
+      { ...VALID_KEY, key: "\x03" },
+      { ...VALID_KEY, key: " " },
+      { ...VALID_KEY, key: "DOWN" },
+      { ...VALID_KEY, stateStartedAt: "1795501795667" },
+      { ...VALID_KEY, paneKey: "" },
     ]) {
       const res = (await fake.handlers["cardAction"]?.(cardEvt(bad))) as {
         toast: { type: string; content: string };

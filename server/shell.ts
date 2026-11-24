@@ -18,7 +18,7 @@ const DANGEROUS: Array<{ pattern: RegExp; label: string }> = [
   { pattern: /\b(kill|pkill|killall)\b/, label: "杀进程" },
   { pattern: /\b(apt|apt-get|dnf|yum|pacman|brew|nix)\b[^|;]*\b(upgrade|dist-upgrade|full-upgrade|install|remove|purge|uninstall)\b/, label: "装或卸系统包" },
   { pattern: /\b(npm|pnpm|yarn|bun)\b[^|;]*\b(i|install|add|remove|uninstall|update|upgrade|link)\b\s*(-g|--global)?/, label: "装或卸依赖" },
-  { pattern: /\bpaseo\b[^|;]*\b(restart|reload|stop|update|upgrade|install)\b/, label: "动 Paseo 自己" },
+  { pattern: /\borca(?:-ide)?\b[^|;]*\b(serve|stop|quit)\b/, label: "动 Orca 自己" },
   { pattern: /\bgit\b[^|;]*\b(reset\s+--hard|clean\s+-[a-z]*f|push\s+.*--force|push\s+-f)\b/, label: "丢弃 git 历史或改动" },
   { pattern: /\b(chmod|chown)\b[^|;]*\s-R\b/, label: "递归改权限或属主" },
   { pattern: /\bsudo\b/, label: "提权执行" },
@@ -42,7 +42,7 @@ function alive(pid: number): boolean {
   }
 }
 
-/** daemon 环境里的 $SHELL；拿不到就退回 /bin/sh。 */
+/** 本进程环境里的 $SHELL；拿不到就退回 /bin/sh。 */
 export function defaultShell(env: NodeJS.ProcessEnv): string {
   const shell = env.SHELL?.trim();
   return shell && shell.startsWith("/") ? shell : "/bin/sh";
@@ -56,11 +56,11 @@ export function createShellPort(config: ShellConfig): ShellPort {
       await fs.mkdir(config.jobsDir, { recursive: true });
       const logPath = path.join(config.jobsDir, `${id}.log`);
       const exit = exitPath(id);
-      // 退出码由 shell 自己写进文件：插件可能先死，退出码不能只活在内存里。
+      // 退出码由 shell 自己写进文件：本进程可能先死，退出码不能只活在内存里。
       // 命令放在子 shell 里，否则命令自带的 exit 会在这里就把 shell 结束掉，
       // 退出码根本没机会写出来。子 shell 也让每条命令各自独立，互不污染环境。
       // 首尾的换行很重要：命令没有以换行结尾时不能和括号粘在一起。
-      const script = `(\n${command}\n)\nprintf '%s' $? > "$PASEO_FEISHU_EXIT"\n`;
+      const script = `(\n${command}\n)\nprintf '%s' $? > "$ORCA_FEISHU_EXIT"\n`;
       const handle = await fs.open(logPath, "a", 0o600);
       let child: ChildProcess;
       try {
@@ -70,10 +70,10 @@ export function createShellPort(config: ShellConfig): ShellPort {
           // stdin 给 /dev/null：需要输入的命令（sudo 要密码、编辑器）立刻拿到 EOF
           // 失败退出，而不是挂在那里等一个永远不会来的输入。
           stdio: ["ignore", handle.fd, handle.fd],
-          env: { ...process.env, PASEO_FEISHU_EXIT: exit },
+          env: { ...process.env, ORCA_FEISHU_EXIT: exit },
         });
         // spawn 失败（cwd 不存在、shell 没有执行权限）是异步的 error 事件；
-        // 不接住它就是一个未处理的 error，会把 daemon 整个带下去。
+        // 不接住它就是一个未处理的 error，会把本进程整个带下去。
         const failure = await new Promise<Error | null>((resolve) => {
           child.once("error", resolve);
           child.once("spawn", () => resolve(null));

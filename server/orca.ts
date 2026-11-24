@@ -1,96 +1,20 @@
 import { execFile } from "node:child_process";
 import * as os from "node:os";
 import { z } from "zod";
-import type { HostStatus } from "./contracts.js";
+import type {
+  AgentState,
+  HostStatus,
+  OrcaPort,
+  SendResult,
+  StatusChange,
+  StatusSnapshot,
+  TerminalKey,
+  TerminalRef,
+  TerminalSummary,
+  TranscriptEntry,
+  WorkspaceSummary,
+} from "./contracts.js";
 import { logError, logInfo } from "./log.js";
-
-export interface TerminalRef { worktreeId: string; paneKey: string; handle: string }
-
-export type AgentState = "working" | "waiting" | "blocked" | "done";
-
-export interface TerminalSummary {
-  paneKey: string;
-  /** 尚未签发时为 null，此时不可选、不可发送。 */
-  handle: string | null;
-  title: string;
-  /** agent CLI 的种类；普通 shell 终端为 null。 */
-  agent: string | null;
-  /** 没有 agent 行时为 null。 */
-  state: AgentState | null;
-  stateStartedAt: number | null;
-  /** agent read 用；尚未报到时为 null。 */
-  sessionId: string | null;
-  /** CLI 上限 8000 字符；轮次进行中通常为 null。 */
-  lastAssistantMessage: string | null;
-  tool: { name: string; input: string | null } | null;
-}
-
-export interface WorkspaceSummary {
-  /** worktreeId，形如 <repoId>::<path>。 */
-  id: string;
-  name: string;
-  projectName: string;
-  repoId: string;
-  /** /shell 的 cwd。 */
-  directory: string;
-  status: string;
-  terminalCount: number;
-  agents: TerminalSummary[];
-}
-
-export type SendResult =
-  | { ok: true }
-  /** 确定没有送达：CLI 明确拒绝或请求没有发出。可以重试。 */
-  | { ok: false; reason: "not_connected" | "not_found" | "prompt_blocked" | "rejected"; detail?: string }
-  /** 不能证明没有送达：超时、传输中断、输出无法解析、runtime_timeout。不得自动重发。 */
-  | { ok: false; reason: "unknown"; detail?: string };
-
-export type TerminalKey = "enter" | "esc" | "ctrl_c" | "up" | "down" | "tab" | "1" | "2" | "3" | "4" | "y" | "n";
-
-export interface StatusChange { key: string; previous: TerminalSummary | null; next: TerminalSummary | null; worktreeId: string }
-
-export interface TranscriptEntry { role: "user" | "assistant"; text: string; tools: string[] }
-
-export interface StatusSnapshot {
-  orca: { appVersion: string; runtimeState: string } | null;
-  orcaError: string | null;
-  pollOk: boolean;
-  lastPollAt: number | null;
-  truncated: boolean;
-  host: HostStatus;
-  processRssBytes: number;
-}
-
-export interface OrcaPort {
-  /** 跑第一次轮询（基线）并开始循环。第一次失败也照常返回，isReady() 为 false。 */
-  start(): Promise<void>;
-  isReady(): boolean;
-  /** 最新快照，不触发 CLI 调用。 */
-  listWorkspaces(): WorkspaceSummary[];
-  truncated(): boolean;
-  /** terminal list --worktree，与快照里的 agent 行按 paneKey 合并，包含普通 shell 终端。 */
-  listTerminals(worktreeId: string): Promise<TerminalSummary[]>;
-  /** 立即轮询一次后返回该终端；不存在返回 null。按键前的核对用它。 */
-  getTerminalFresh(ref: TerminalRef): Promise<TerminalSummary | null>;
-  /** terminal send --text=… --enter，不用 --interrupt。 */
-  send(ref: TerminalRef, text: string): Promise<SendResult>;
-  /** terminal send --text=<字节>，不带 --enter。 */
-  sendKey(ref: TerminalRef, key: TerminalKey): Promise<SendResult>;
-  /** terminal read --screen，返回尾部若干行。 */
-  readScreen(handle: string, maxLines: number): Promise<string[]>;
-  /** agent read --limit n，n 最多 100；读不到时抛错，调用方回退 readScreen。 */
-  readTranscript(sessionId: string, limit: number): Promise<TranscriptEntry[]>;
-  onChange(handler: (change: StatusChange) => void): () => void;
-  listInstalledAgents(): Promise<Array<{ id: string; name: string }>>;
-  createTerminal(worktreeId: string): Promise<TerminalRef>;
-  /** agent launch --agent=<id> --surface terminal --worktree=id:<id>。 */
-  launchAgent(worktreeId: string, agent: string): Promise<TerminalRef>;
-  closeTerminal(handle: string): Promise<{ ok: true } | { ok: false; reason: "not_found" | "still_running" | "failed"; detail: string }>;
-  /** worktree create --repo=id:<repoId> --name=<name> --no-parent。 */
-  createWorkspace(repoId: string, name: string): Promise<{ ok: true; worktreeId: string } | { ok: false; detail: string }>;
-  readStatus(): Promise<StatusSnapshot>;
-  close(): Promise<void>;
-}
 
 /** 一次 CLI 调用的原始结果。failure 只描述进程层面：没起来、被超时杀掉、或其他。退出码不参与判定。 */
 export interface ExecResult { stdout: string; stderr: string; failure?: "spawn" | "timeout" | "other" }
@@ -161,7 +85,7 @@ const KEY_BYTES: Record<TerminalKey, string> = {
   "1": "1", "2": "2", "3": "3", "4": "4", y: "y", n: "n",
 };
 
-const AGENT_STATES = ["working", "waiting", "blocked", "done"] as const;
+const AGENT_STATES = ["working", "waiting", "blocked", "done"] as const satisfies readonly AgentState[];
 const gateSchema = z.looseObject({ paneKey: z.string().optional(), structuredHostOwned: z.boolean().optional() });
 const nullableString = z.string().nullish();
 const agentRowSchema = z.looseObject({
@@ -264,6 +188,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
   let timer: NodeJS.Timeout | undefined;
   let chain: Promise<void> = Promise.resolve();
   const handlers = new Set<(change: StatusChange) => void>();
+  const pollHandlers = new Set<() => void>();
   /** address 缺失的行，用 terminal list 补上的句柄。 */
   const handleByPane = new Map<string, string>();
 
@@ -287,6 +212,13 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     }
   }
 
+  /** 每个轮询周期一次，失败的轮询也算；成功的周期里先于这一周期的变化事件。 */
+  function notifyPoll(): void {
+    for (const handler of pollHandlers) {
+      try { handler(); } catch (err) { logError("orca.poll.handler.failed", err); }
+    }
+  }
+
   function diff(prev: Map<string, Entry>, next: Map<string, Entry>): void {
     for (const [key, e] of next) {
       const before = prev.get(key);
@@ -306,6 +238,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     } catch (err) {
       if (pollOk) logError("orca.poll.failed", err);
       pollOk = false;
+      notifyPoll();
       return;
     }
     const next = new Map<string, Entry>();
@@ -329,6 +262,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     } catch (err) {
       if (pollOk) logError("orca.poll.failed", err);
       pollOk = false;
+      notifyPoll();
       return;
     }
     for (const key of handleByPane.keys()) if (!next.has(key)) handleByPane.delete(key);
@@ -340,6 +274,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     workspaces = list;
     const previous = entries;
     entries = next;
+    notifyPoll();
     // 只有进程里的第一份成功快照是基线；失败期间保留的旧快照，恢复后照常比较。
     if (previous) diff(previous, next);
   }
@@ -474,6 +409,11 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     onChange(handler) {
       handlers.add(handler);
       return () => { handlers.delete(handler); };
+    },
+
+    onPoll(handler) {
+      pollHandlers.add(handler);
+      return () => { pollHandlers.delete(handler); };
     },
 
     async listInstalledAgents() {

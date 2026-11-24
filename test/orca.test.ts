@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createOrcaPort } from "../server/orca.js";
-import type { Exec, ExecResult, StatusChange, TerminalRef } from "../server/orca.js";
+import type { Exec, ExecResult } from "../server/orca.js";
+import type { StatusChange, TerminalRef } from "../server/contracts.js";
 
 function fixture(name: string): any {
   return JSON.parse(readFileSync(new URL(`./fixtures/orca/${name}.json`, import.meta.url), "utf8"));
@@ -137,6 +138,27 @@ describe("事件", () => {
     expect(port.isReady()).toBe(true);
     expect(changes).toHaveLength(1);
     expect(changes[0]).toMatchObject({ previous: { state: "working" }, next: { state: "done", lastAssistantMessage: "ALPHA" } });
+    await port.close();
+  });
+
+  it("onPoll 每个轮询周期调用一次（失败的轮询也算），先于这个周期的变化事件", async () => {
+    const { port } = harness([
+      ps("ps-idle"), // 基线
+      working(), // done -> working
+      { stdout: "", stderr: "connect ECONNREFUSED", failure: "other" }, // 失败
+      ps("ps-idle", (a) => [{ ...a[0], stateStartedAt: 2000 }]), // working -> done
+    ]);
+    const log: string[] = [];
+    port.onChange(() => log.push("change"));
+    port.onPoll(() => log.push("poll"));
+    await port.start();
+    expect(log).toEqual(["poll"]);
+    await port.getTerminalFresh(REF);
+    expect(log).toEqual(["poll", "poll", "change"]);
+    await port.getTerminalFresh(REF).catch(() => undefined);
+    expect(log).toEqual(["poll", "poll", "change", "poll"]);
+    await port.getTerminalFresh(REF);
+    expect(log).toEqual(["poll", "poll", "change", "poll", "poll", "change"]);
     await port.close();
   });
 

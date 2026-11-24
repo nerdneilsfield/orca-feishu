@@ -9,7 +9,7 @@ export function withMessageLog<T>(messageId: string, run: () => T): T {
 
 // 只输出诊断字段，不序列化 SDK/Axios 对象（其中可能含请求正文、请求头和凭证）。
 function redact(text: string, sensitive: readonly string[] = []): string {
-  for (const value of [process.env.FEISHU_APP_SECRET, process.env.PASEO_PASSWORD, ...sensitive]) {
+  for (const value of [process.env.FEISHU_APP_SECRET, ...sensitive]) {
     if (value) text = text.split(value).join("[redacted]");
   }
   return text
@@ -32,7 +32,7 @@ function write(level: "info" | "error", event: string, fields: Fields, sensitive
       key, typeof value === "string" ? redact(value, sensitive) : value,
     ]),
   );
-  const line = `[paseo-feishu] ${JSON.stringify({ event, sourceMessageId: messageContext.getStore(), ...safe })}`;
+  const line = `[orca-feishu] ${JSON.stringify({ event, sourceMessageId: messageContext.getStore(), ...safe })}`;
   if (level === "error") console.error(line);
   else console.log(line);
 }

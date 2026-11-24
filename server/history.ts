@@ -1,83 +1,70 @@
-import type { BindingScope, HistoryMessage, PaseoPort, TimelinePage } from "./contracts.js";
+import type { HistoryMessage, OrcaPort, TerminalSummary, TranscriptEntry } from "./contracts.js";
+import { logError } from "./log.js";
 
-/** Only displayable excerpts are retained; a fetch adds at most 50 to a <10-item buffer. */
+/** agent read --limit 的上限。 */
+export const HISTORY_LIMIT = 100;
+/** 一页显示多少条；/history more 在读到的 HISTORY_LIMIT 条里向前翻。 */
+const PAGE_SIZE = 10;
+/** 读不到对话记录时，终端画面取多少行。 */
+const SCREEN_LINES = 40;
+
+/** /history more 的位置：entries 的 [0, end) 还没有展示过。 */
 export interface HistoryPosition {
-  epoch: string | null;
-  cursor: TimelinePage["startCursor"];
+  entries: TranscriptEntry[];
+  end: number;
+}
+
+export interface HistoryPage {
+  messages: HistoryMessage[];
   hasOlder: boolean;
-  boundary: number;
-  buffer: HistoryMessage[];
+  /** 这一页是终端画面而不是对话记录。 */
+  screen: string[] | null;
+  /** 供 /history more 继续向前翻；只有画面时为 null。 */
+  position: HistoryPosition | null;
 }
-
-export class HistoryReadError extends Error {
-  constructor(message: string, readonly invalidCursor = false) {
-    super(message);
-  }
-}
-
-/** 单页读取上限。串行链上的等待必须有尽头，否则一次挂起的读取会担住后续每一次 /history。 */
-const PAGE_TIMEOUT_MS = 10_000;
 
 export function excerpt(text: string, limit: number): string {
-  const marker = "\n[摘录已截断，请回 Paseo 查看完整内容]";
+  const marker = "\n[摘录已截断，请到 Orca 查看完整内容]";
   return text.length > limit ? text.slice(0, limit - marker.length) + marker : text;
+}
+
+function display(entry: TranscriptEntry): HistoryMessage {
+  return { role: entry.role, tools: entry.tools, text: excerpt(entry.text, 1000) };
 }
 
 /** Builds a candidate; the caller commits it only after the card has been sent. */
 export async function readHistory(
-  paseo: PaseoPort,
-  scope: BindingScope,
+  orca: OrcaPort,
+  terminal: TerminalSummary,
   previous: HistoryPosition | null,
-  isCurrent: () => boolean,
-): Promise<{ position: HistoryPosition; messages: HistoryMessage[] } | null> {
-  const position: HistoryPosition = previous
-    ? { ...previous, buffer: [...previous.buffer] }
-    : { epoch: null, cursor: null, hasOlder: true, boundary: Infinity, buffer: [] };
-  for (let count = 0; position.buffer.length < 10 && position.hasOlder && count < 5; count++) {
-    // 调用方在串行链上等这个 promise：一页读不回来就不能让后续 /history 永远排队。
-    const pending = paseo.readTimeline(scope.agentId, {
-      direction: position.epoch === null ? "tail" : "before",
-      ...(position.cursor ? { cursor: position.cursor } : {}),
-      projection: "projected",
-      limit: 50,
-    });
-    const TIMEOUT = Symbol("timeout");
-    const page = await new Promise<TimelinePage | typeof TIMEOUT>((resolve, reject) => {
-      const timer = setTimeout(() => resolve(TIMEOUT), PAGE_TIMEOUT_MS);
-      pending.then(
-        (value) => { clearTimeout(timer); resolve(value); },
-        (error: unknown) => { clearTimeout(timer); reject(error); },
-      );
-    });
-    if (page === TIMEOUT) throw new HistoryReadError("历史读取超时，请稍后重试。");
-    if (!isCurrent()) return null;
-    if (page.error) throw new HistoryReadError("历史读取失败，请稍后重试。");
-    if (page.staleCursor || page.reset || (position.epoch !== null && position.epoch !== page.epoch)) {
-      throw new HistoryReadError("历史游标已过期，请重新发送 /history。", true);
-    }
-    if (page.gap) throw new HistoryReadError("历史存在缺口，请回 Paseo 查看，并重新发送 /history。", true);
-    const entries = [...page.entries].sort((a, b) => b.seqStart - a.seqStart || b.seqEnd - a.seqEnd);
-    let boundary = position.boundary;
-    for (const entry of entries) {
-      // before may include its cursor. Sequence ranges, never text or message IDs, set the boundary.
-      if (entry.seqEnd >= boundary) continue;
-      boundary = entry.seqStart;
-      const item = entry.item;
-      if (item.type !== "user_message" && item.type !== "assistant_message") continue;
-      position.buffer.push({
-        role: item.type === "user_message" ? "user" : "assistant",
-        timestamp: entry.timestamp,
-        text: excerpt(item.text, 1000),
-      });
-    }
-    if (page.hasOlder && (!page.startCursor || (position.cursor?.epoch === page.startCursor.epoch && position.cursor.seq === page.startCursor.seq))) {
-      throw new HistoryReadError("历史分页未前进，请重新发送 /history。", true);
-    }
-    position.boundary = boundary;
-    position.epoch = page.epoch;
-    position.cursor = page.startCursor;
-    position.hasOlder = page.hasOlder;
+): Promise<HistoryPage> {
+  if (previous) {
+    const end = Math.max(0, previous.end - PAGE_SIZE);
+    return {
+      messages: previous.entries.slice(end, previous.end).map(display),
+      hasOlder: end > 0,
+      screen: null,
+      position: { entries: previous.entries, end },
+    };
   }
-  const messages = position.buffer.splice(0, 10).reverse();
-  return { position, messages };
+  if (terminal.sessionId) {
+    try {
+      const entries = await orca.readTranscript(terminal.sessionId, HISTORY_LIMIT);
+      const end = Math.max(0, entries.length - PAGE_SIZE);
+      return {
+        messages: entries.slice(end).map(display),
+        hasOlder: end > 0,
+        screen: null,
+        position: { entries, end },
+      };
+    } catch (err) {
+      // 读不到对话记录不算失败：这个终端还有画面可以看。
+      logError("history.transcript.failed", err);
+    }
+  }
+  const screen = terminal.handle === null ? [] : await orca.readScreen(terminal.handle, SCREEN_LINES).catch((err: unknown) => {
+    logError("history.screen.failed", err);
+    return [] as string[];
+  });
+  return { messages: [], hasOlder: false, screen, position: null };
 }

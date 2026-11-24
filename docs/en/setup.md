@@ -2,20 +2,18 @@
 
 # Setup
 
-This guide walks you through creating and configuring a Feishu/Lark app, installing the plugin into your Paseo daemon, and sending your first message. For every setting, command, and limit, see the [reference](./reference.md).
+This guide walks you through creating and configuring a Feishu/Lark app, starting orca-feishu on the machine that runs `orcad`, and sending your first message. For every setting, command, and limit, see the [reference](./reference.md).
 
-Feishu and Lark are the same product under two names: Feishu in China, Lark internationally. The steps are the same for both. Only the developer console address and one plugin setting differ, and the guide calls those out.
+Feishu and Lark are the same product under two names: Feishu in China, Lark internationally. The steps are the same for both. Only the developer console address and one configuration variable differ, and the guide calls those out.
 
 ## Before you begin
 
 You need:
 
-- A machine that runs a Paseo daemon 0.8.0 or later.
-- Node.js 22 or later and npm on that machine. The daemon runs `npm install --omit=dev` when it installs the plugin, so the machine must be able to reach the npm registry.
+- Orca with `orcad` running on the machine where orca-feishu will run. `orcad` registers its CLI at `~/.orca/cli/bin/orca-ide`. orca-feishu does not need the Orca desktop app to be open.
+- Node.js 22 or later, and npm, on that machine.
 - A Feishu/Lark account that can create a custom (enterprise self-built) app. If your organization restricts app publishing, an administrator must approve the app version.
-- The ability to change the environment in which the daemon starts.
-
-> **Caution:** Paseo plugins are not sandboxed. The plugin's server code and the `npm install` that runs at install time execute with the daemon user's permissions, and later updates of the plugin's dependencies are part of the code you trust. This plugin does not pin dependency versions, so each install picks up the latest releases.
+- A way to set environment variables for the process: a shell, or a service unit.
 
 ## 1. Create the Feishu/Lark app
 
@@ -36,13 +34,13 @@ On **Development Configuration > Permission Management > API Permissions**, enab
 | `im:message.p2p_msg:readonly` | Read private-chat messages that users send to the bot |
 | `im:message:send_as_bot` | Send messages as the app |
 
-The plugin also updates cards it has already sent, for example to turn a selection card into a "current session" card. The update API accepts any one of `im:message`, `im:message:send_as_bot`, or `im:message:update`, so `im:message:send_as_bot` already covers it. Feishu limits card updates to messages sent within the last 14 days and to 5 updates per second for a single message.
+The bridge also updates cards it has already sent, for example to turn a terminal picker into a "当前终端" card. The update API accepts any one of `im:message`, `im:message:send_as_bot`, or `im:message:update`, so `im:message:send_as_bot` already covers it. Feishu limits card updates to messages sent within the last 14 days and to 5 updates per second for a single message.
 
-The plugin handles private chats only. You do not need any group-chat permission.
+The bridge handles private chats only. You do not need any group-chat permission.
 
 ## 3. Get your open_id
 
-The plugin responds to one user, identified by an open_id. An open_id starts with `ou_` and is specific to your app: the same person has a different open_id in a different app. An ID that starts with `cli_` is the App ID, not an open_id.
+The bridge responds to one user, identified by an open_id. An open_id starts with `ou_` and is specific to your app: the same person has a different open_id in a different app. An ID that starts with `cli_` is the App ID, not an open_id.
 
 1. Open the [API Explorer](https://open.feishu.cn/api-explorer).
 2. Search for the **Send message** API. On the **Query Parameters** tab, set `user_id_type` to `open_id`, then select **Copy open_id**.
@@ -51,9 +49,17 @@ The plugin responds to one user, identified by an open_id. An open_id starts wit
 
 Alternatively, call the **Obtain user ID via email or mobile number** API. It needs the extra permission `contact:user.id:readonly`.
 
-## 4. Set environment variables and install the plugin
+## 4. Get the code and set the environment
 
-The plugin process inherits its environment from the daemon, so the variables must exist in the **daemon's** environment. Set them where you start the daemon:
+Clone the repository on the machine where `orcad` runs, and install the dependencies:
+
+```bash
+git clone <repository URL> orca-feishu
+cd orca-feishu
+npm install
+```
+
+Set the required variables in the shell that will start the bridge:
 
 ```bash
 export FEISHU_APP_ID=<your App ID>
@@ -61,48 +67,25 @@ export FEISHU_APP_SECRET=<your App Secret>
 export FEISHU_OWNER_OPEN_ID=<your open_id>
 ```
 
-Replace each `<…>` placeholder with the value from the previous steps. If a service manager or the desktop app starts the daemon, put the variables in that service's configuration. An `export` in your current terminal does not reach it. Restart the daemon after you set them.
+Replace each `<…>` placeholder with the value from the previous steps. Set more variables only if they apply:
 
-**When environment changes take effect:** the daemon inherits its startup environment, and the plugin inherits that environment and reads its configuration when it starts. Running `export` in another terminal or editing a shell configuration file after the daemon starts does not update the running daemon's environment. `paseo plugin reload paseo-feishu` restarts only the plugin; `paseo reload` reloads daemon configuration. Neither imports new environment variables from your terminal. After changing a variable, start the daemon again from the updated environment. A daemon restart interrupts running tasks, so wait for those tasks to finish.
+- Lark (international): `FEISHU_DOMAIN=lark`. Without it, the bridge connects to Feishu in China.
+- `orcad` installed its CLI somewhere other than `~/.orca/cli/bin/orca-ide`: `ORCA_CLI=<path to orca-ide>`.
+- A state file somewhere other than `~/.orca-feishu/state.json`: `STATE_FILE=<path>`.
 
-After changing `FEISHU_OWNER_OPEN_ID`, check `ownerId` in the new `startup.config.loaded` entry and confirm its last 6 characters match the expected user. If `feishu.policy.rejected` reports `sender_not_allowed`, compare its `senderId` and `ownerId`: a mismatch means the message reached the plugin, but the sender is not the configured authorized user, so the plugin sends no reply.
+Start the bridge in the foreground:
 
-Set more variables only if they apply:
+```bash
+npm start
+```
 
-- Lark (international): `FEISHU_DOMAIN=lark`. Without it, the plugin connects to Feishu in China.
-- A daemon password: `PASEO_PASSWORD=<password>`.
-- A daemon that is not at `ws://127.0.0.1:6767/ws`: `PASEO_URL=<address>`.
+The log shows `startup.config.loaded`, then `startup.ready` once the Feishu/Lark connection is up. If a required variable is missing, the log shows `missing required env: …` and the process exits with status 1. For a long-running setup, see [Run as a systemd user service](#run-as-a-systemd-user-service).
 
-Then enable plugins and install:
-
-1. In the Paseo app, open **Settings > Plugins** and turn on **Enable plugins**. This is the daemon-wide switch for all plugins and corresponds to `pluginsEnabled` in `config.json`. If you edit the file directly, run `paseo reload`. You do not need to restart the daemon.
-2. Install the plugin:
-
-   ```bash
-   paseo plugin add github:nerdneilsfield/paseo-feishu
-   ```
-
-   To install from a local checkout, pass its absolute path instead of the `github:` source.
-
-3. Check that the plugin is running:
-
-   ```bash
-   paseo plugin ls
-   ```
-
-   The `paseo-feishu` row shows the status `running`.
-
-4. Read the log:
-
-   ```bash
-   paseo plugin logs paseo-feishu
-   ```
-
-   The log shows `Plugin ready`. If it shows `missing required env: …`, the listed variables did not reach the daemon process. See [Troubleshooting](#troubleshooting).
+If Orca cannot be read at startup, the bridge still starts. Its cards say "Orca 未连接" until a poll succeeds.
 
 ## 5. Configure the long connection and subscriptions
 
-The plugin receives events and card callbacks over a long-lived WebSocket connection, so you do not need a public address. Feishu/Lark lets you save the long-connection subscription method only while a client is connected, which is why this step comes after the plugin is running.
+The bridge receives events and card callbacks over a long-lived WebSocket connection, so you do not need a public address. Feishu/Lark lets you save the long-connection subscription method only while a client is connected, which is why this step comes after the bridge is running.
 
 1. On **Development Configuration > Events and Callbacks > Event Configuration**, set **Subscription Method** to **Receive events using long connection** and save.
 2. In **Added Events**, add **Receive message** (`im.message.receive_v1`).
@@ -118,13 +101,64 @@ Permission, event, and callback changes take effect only after you publish a new
 ## 7. Send your first message
 
 1. In Feishu/Lark, find your bot and open a private chat with it.
-2. Send any text message.
-3. A card titled "Paseo · 选择会话" appears. It lists the agents on your daemon, five per page. The message you sent is not forwarded to any agent.
-4. On the card, select **切换到此会话** next to an agent. The card changes to "Paseo · 当前会话".
-5. Send a text message. The bot replies "已发送（非任务完成）到当前会话。", and the same text appears in that agent's conversation in Paseo.
-6. When the agent finishes its turn, the bot sends "`<title>` · 已完成" with an excerpt of the reply.
+2. Send any text message. The message is not forwarded anywhere.
+3. A card titled "Orca · 选择 workspace" appears, listing the workspaces Orca knows about, five per page.
+4. Select **展开** (expand) on a workspace. The card now lists its terminals. Select **切换** (switch) on a terminal. The card changes to "Orca · 当前终端".
+5. Send a text message. The bot replies "Orca 已受理（非任务完成），进展将在回复卡显示。", and the text appears in that terminal.
+6. The reply card follows the turn. When the agent finishes, the bot sends "`<terminal title>` · 已完成" and the reply card shows the final answer.
+
+To start an agent from chat instead, select **新开终端** (new terminal) or **启动 agent** (start agent) on the terminal card. See [Reference](./reference.md#cards).
 
 If no card arrives, see [Troubleshooting](#troubleshooting).
+
+## Run as a systemd user service
+
+On Linux, a systemd user unit keeps the bridge running and restarts it after a failure. Put the variables in a file that only your user can read. Create the file with mode 600 first, then open it in an editor:
+
+```bash
+mkdir -p ~/.config/orca-feishu
+touch ~/.config/orca-feishu/env
+chmod 600 ~/.config/orca-feishu/env
+```
+
+Put these lines in the file, with your values:
+
+```ini
+FEISHU_APP_ID=<your App ID>
+FEISHU_APP_SECRET=<your App Secret>
+FEISHU_OWNER_OPEN_ID=<your open_id>
+```
+
+`EnvironmentFile=` reads `KEY=value` lines, without `export` and without quotes. Add `FEISHU_DOMAIN=lark` or other variables from section 4 to the same file.
+
+Create `~/.config/systemd/user/orca-feishu.service`:
+
+```ini
+[Unit]
+Description=orca-feishu: Orca terminals in Feishu/Lark
+
+[Service]
+WorkingDirectory=%h/orca-feishu
+EnvironmentFile=%h/.config/orca-feishu/env
+ExecStart=/usr/bin/npm start
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+Adjust the three paths to your system: `WorkingDirectory` is the checkout, and `ExecStart` is the absolute path of npm (`command -v npm`). `%h` is your home directory. Then start the service:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now orca-feishu.service
+journalctl --user -u orca-feishu.service -f
+```
+
+The bridge does not need to start after `orcad`. If Orca is not up yet, the bridge reports "Orca 未连接" and recovers once Orca answers. To keep a user service running after you log out, enable lingering for your user with `loginctl enable-linger`; this is a systemd setting, and this guide has not tested it on your system.
+
+Stopping or restarting the bridge does not stop agents, because they run in `orcad`. A turn that finishes while the bridge is stopped is not announced.
 
 ## Optional bot menu
 
@@ -136,57 +170,54 @@ In the Feishu/Lark developer console, configure three bot menu items. Use the ex
 | `/history` | Send text message |
 | `/help` | Send text message |
 
-Some console versions send the menu name itself and do not provide a separate message-content field. Do not depend on a Chinese label such as “会话” sending `/sessions`. If your console offers a separate text field, configure it according to the actual UI, keeping the command text exact. The `/help` card provides Chinese navigation buttons; ordinary Chinese messages remain prompts. Save and publish the app version as required by the console. The plugin does not change these settings or handle raw menu events; menu text follows the normal private-chat authorization and deduplication path.
+Some console versions send the menu name itself and do not provide a separate message-content field. If your console offers a separate text field, configure it according to the actual UI, keeping the command text exact. Save and publish the app version as required by the console. The bridge does not change these settings or handle raw menu events; menu text follows the normal private-chat path.
 
 See the [Pairlet menu configuration notes](https://github.com/heypandax/pairlet/blob/main/docs/FEISHU-BOT-MENU.md) for the menu-name behavior reported on a real device.
 
 ## Daily use
 
-- **Send a prompt:** while a session is bound, any plain text message goes to the agent as a prompt.
-- **Switch session:** select **选择会话** on the current-session card, or send `/sessions`.
-- **Help:** send `/help` for local navigation, even without a bound session or a Paseo connection.
-- **Check the binding:** send `/status` for the session title, short directory and current state.
-- **Read history:** send `/history` for the latest ten user/assistant excerpts, then `/history more` for earlier messages. History positions last only until switching or plugin restart; use Paseo for full text.
-- **Refresh:** select **刷新** on the picker or **状态** on a navigation card.
-- **Approve or deny:** when the agent asks for permission, a "Paseo · 审批请求" card arrives. Select **允许** or **拒绝**. If you already handled the request in Paseo, the card says so and does nothing.
+- **Send a prompt:** while a terminal is bound, any text message goes to it. A message sent while the agent is busy is queued by default; see `/behavior` in the [reference](./reference.md#chat-commands).
+- **Choose a terminal:** send `/sessions`, or select **选择终端** (choose terminal) on the current-terminal card.
+- **Check the binding:** send `/status`.
+- **Overview:** send `/overview` for Orca's state, the host, and every workspace and agent.
+- **Help:** send `/help`. It works without a bound terminal.
+- **Read history:** send `/history` for the latest 10 messages, then `/history more` for earlier ones.
+- **Answer a prompt:** when an agent waits for input, a "Orca · 需要处理" card shows the terminal screen. Press the key the screen asks for. Read the screen before you press: the key is sent as it is.
+- **Run a host command:** send `/shell <command>`. Commands that match the confirmation list ask first; see [Reference](./reference.md#shell).
+- **Other terminals:** when a terminal you did not pick finishes a turn or waits for input, a short card appears with **切到这个终端** (switch to this terminal).
 
-Only text messages are supported. Other message types get the reply "仅支持文本消息，其他类型暂不支持。"
-
-The bot's replies and card labels are in Chinese in version 0.2. The [reference](./reference.md#cards) lists them with their meanings.
+Only text and rich-text messages are forwarded. Other message types are ignored.
 
 ## Troubleshooting
 
-Start with the plugin log:
-
-```bash
-paseo plugin logs paseo-feishu
-```
+Start with the bridge log. Under systemd, use `journalctl --user -u orca-feishu.service`. Otherwise, read the terminal where you ran `npm start`.
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `paseo-feishu` is missing from `paseo plugin ls`, or its status is `disabled` | **Enable plugins** is off | Turn on the switch under **Settings > Plugins**. If you edited the config file, run `paseo reload`. |
-| Installation fails with `__dirname is not defined` | The plugin is an old version without `server/shim.ts` | Update the plugin to the latest version and reinstall. |
-| Installation fails with `requires Paseo <0.8.0` | `paseo-plugin.json` has no `requirements.paseo` | Restore the field with the value `>=0.8.0`. |
-| The log shows `missing required env: …` | The variables did not reach the daemon process | Put them in the daemon's startup environment and restart the daemon. |
-| After changing `FEISHU_OWNER_OPEN_ID`, the log still shows the old `ownerId` or `sender_not_allowed` | The plugin still inherits the daemon's old startup environment | Update the environment that actually starts the daemon, then restart it from that environment after running tasks finish. Reloading only the plugin does not import your terminal's new variables. |
-| The log shows `could not resolve bot identity` | Wrong App ID or App Secret, the Bot capability is off, or `FEISHU_DOMAIN` does not match your account | Check both values and the Bot capability. For a Lark account, set `FEISHU_DOMAIN=lark`. |
-| The plugin is `running` but messages get no reply | The app version is not published, `im.message.receive_v1` is not subscribed, the subscription method is not the long connection, or the sender is not `FEISHU_OWNER_OPEN_ID` | Recheck steps 5 and 6. Confirm that the open_id comes from this app. |
+| The process exits with `missing required env: …` | The variables are not in the environment that starts the process | Export them in that shell, or fix `EnvironmentFile=`, then start again. |
+| The process exits with `state file is corrupt` | The state file is not valid JSON, or it was written by the Paseo version of this project | Move the file aside (`mv`) and start again. The binding is lost, so choose the terminal again. Do not delete the file without a copy. |
+| The process exits with `could not resolve bot identity`, or a similar Feishu/Lark error | Wrong App ID or App Secret, the Bot capability is off, or `FEISHU_DOMAIN` does not match your account | Check both values and the Bot capability. For a Lark account, set `FEISHU_DOMAIN=lark`. |
+| The bridge is running, but messages get no reply | The app version is not published, `im.message.receive_v1` is not subscribed, the subscription method is not the long connection, or the sender is not `FEISHU_OWNER_OPEN_ID` | Recheck sections 5 and 6. The log line `feishu.message.rejected` with `reason` `sender_not_allowed` means the open_id is wrong. |
 | The card arrives but its buttons do nothing | The `card.action.trigger` callback is not added, or its subscription method is not the long connection | Recheck steps 3 and 4 of section 5. |
-| The bot replies "Paseo 未连接，消息未发送" (Paseo not connected, message not sent) | The plugin cannot reach the daemon: wrong address, wrong password, or the daemon just restarted | Check `PASEO_URL` and `PASEO_PASSWORD`, and read the connection error in the log. |
-| The bot replies "发送结果不确定，请到 Paseo 核对，未自动重发" (result uncertain) | The message was submitted but the plugin received no confirmation | Look at the agent's conversation in Paseo and decide whether to resend. |
-| The bot replies "当前会话不可用（不存在或已归档）…" (session unavailable) | The bound agent was deleted or archived | Select a session again. |
-| A card says "卡片已过期，请重新打开" (card expired) | You clicked an old card | Send `/sessions` to get a new one. |
-| An approval click returns "审批未成功（failed）…" | After submitting, Paseo still lists the request as pending | Check in Paseo. A second click on the same card takes the "already handled" path and does not submit again. |
+| The picker card says "Orca 未连接，操作不可用" | The bridge cannot run the `orca-ide` CLI, or `orcad` is not running | Check that `~/.orca/cli/bin/orca-ide status --json` works for the user that runs the bridge. Set `ORCA_CLI` if the CLI is elsewhere. |
+| The bot replies "Orca 未连接，消息未发送" | The CLI failed on the last poll | Check that `orcad` is running. The bridge recovers on its own after the next successful poll. |
+| The bot replies "当前终端不可用（不存在或已关闭）" | The terminal was closed, or `orcad` restarted | Choose a terminal again with `/sessions`. |
+| The bot replies "发送结果不确定，请到 Orca 核对，未自动重发" | The send was attempted, but no clear result came back | Look at the terminal in Orca and decide whether to send the text again. |
+| A card says "卡片已过期，请重新打开" | You clicked an old card | Send `/sessions` or `/status` to get a current card. |
+| A key card says "提示已变化，请看最新的卡" | The prompt changed after the card was sent | Use the newest key card. |
 
-The plugin's log code does not write the App Secret, the Paseo password, or message text. Error lines include the message of the underlying library error, so review a log before you share it.
+The log does not write the App Secret, the message text of forwarded prompts, or the full request bodies of errors. Error lines include the message of the underlying library error, so review a log before you share it.
 
 ## Uninstall
 
+Stop the process (Ctrl-C), or stop and disable the service:
+
 ```bash
-paseo plugin remove paseo-feishu
+systemctl --user disable --now orca-feishu.service
+rm ~/.config/systemd/user/orca-feishu.service
 ```
 
-Stopping the plugin closes its Feishu/Lark and Paseo connections and does not affect any agent. The state file is not deleted. To remove it, delete `~/.paseo/plugins-data/paseo-feishu/state.json` yourself.
+Stopping the bridge closes its Feishu/Lark connection and does not affect any agent or terminal in Orca. The state file and the `jobs/` directory next to it are not deleted. To remove them, delete `~/.orca-feishu/` yourself after you have checked it.
 
 ## Further reading
 

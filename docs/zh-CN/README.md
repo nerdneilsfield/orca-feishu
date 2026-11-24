@@ -1,87 +1,96 @@
 <p align="center">
-  <img src="../assets/logo.zh-CN.svg" alt="paseo-feishu：在飞书（Feishu/Lark）里继续 Paseo agent" width="480">
+  <img src="../assets/logo.zh-CN.svg" alt="orca-feishu：在飞书里遥控 Orca 终端中的 agent" width="480">
 </p>
 
 [English](../../README.md) | **简体中文**
 
-# paseo-feishu
+# orca-feishu
 
-人不在电脑前，也能在飞书（Feishu/Lark）私聊里接着用本机已有的 [Paseo](https://github.com/getpaseo/paseo) agent：选会话、发消息、收完成通知、点按钮批准或拒绝权限请求。
+人不在电脑前，也能在飞书（Feishu/Lark）私聊里遥控 [Orca](https://github.com/stablyai/orca) 终端里运行的编程 agent：选 workspace 和终端，发提示词，在手机上看回复，按键回答等待输入的提示，轮次结束时收到通知，还能在宿主机上运行命令。
 
-它是装在你自己 Paseo daemon 里的服务端插件。不新建 agent，不需要另起网关，也不需要公网地址。
+orca-feishu 是一个独立的 Node 进程。它和 Orca 的无窗口运行时 `orcad` 跑在同一台机器上，通过 `orca-ide` CLI 操控它。Orca 桌面端不需要开着。
 
-> **状态：实验性。** 已通过真实飞书机器人使用私聊收发、会话导航、动态回复卡和完成通知，并在手机上检查卡片排版。国际版 Lark 和全部权限处理流程尚未完成端到端验证。
-
-## 适用场景
-
-agent 在工作站上跑着，你离开座位后，权限提示没人点，任务结束了也不知道。paseo-feishu 用一条 WebSocket 长连接把一个飞书机器人接到 daemon 上：你在手机上发的文字，会进入你在电脑前用的那个 agent 会话。
-
-它只是遥控器，不是新的 agent 运行时，不会创建、归档或停止任何 agent。daemon 连不上时，它会告诉你消息没发出去，不排队，也不在恢复后补发。
-
-目前的边界是一个 daemon、一个机器人、一个授权用户，只做私聊。
+> **状态：** 实验性。Orca 一侧已经对真实的 `orcad` 跑过，飞书一侧用的是替身。飞书一侧（真实应用、真实消息、卡片按钮）在这个版本里还没有端到端跑过。
 
 ## 能做什么
 
-- 在卡片里选一个已有 agent，之后的文字消息原样发给这个会话。
-- agent 工作时持续更新同一张回复卡，一轮结束（完成、失败或取消）后发送简短通知。
-- `/help`、`/status`、`/sessions`、`/history` 由插件本地处理，提供历史摘录翻页和适合手机的导航。
-- 工具权限请求以带“允许”“拒绝”按钮的卡片送达。无法表达成二选一的请求（计划审阅、提问、模式变更）只提示你回 Paseo 处理。
-- 只响应一个指定用户的私聊消息和卡片点击。
-- 一个设置项同时支持国内的飞书和国际版 Lark。
+- 用卡片列出 workspace 和它的终端。选中一个终端后，你的文字消息都发到它那里。
+- 在聊天里新开终端、在终端里启动 agent CLI（claude、codex 等）、新建 workspace、关闭终端。
+- agent 工作时，一张回复卡持续更新；轮次结束时，发一条简短的通知。
+- agent 等待输入时，显示终端画面和按键按钮：数字、方向键、Tab、Enter、Esc、y、n。
+- agent 忙的时候发来的消息进入队列，每个轮次只发一条。
+- 你没有选的终端轮次结束或等待输入时，会提醒你，并带一个切换到它的按钮。
+- 用 `/shell` 在宿主机上运行命令；危险命令会先要求确认一次。
+- 只接受唯一授权用户在私聊里发来的消息和卡片点击。
+- 通过同一个配置项，同时支持中国版飞书（Feishu）和国际版 Lark。
 
-机器人的回复和卡片文案在 0.2 版里是中文。
+## 适用场景
+
+你在服务器上用 `orcad` 运行编程 agent。离开电脑时，agent 会继续工作，但你无法在手机上回答它的提示，也不知道轮次什么时候结束。orca-feishu 把一个飞书机器人接到 `orcad` 上，聊天消息就能到达你选中的那个终端。
+
+它只是远程遥控，不是新的 agent 运行时。只有你要求时，它才会打开或关闭终端。机器人的回复和卡片文案是中文。0.3 版支持一个 Orca 运行时、一个机器人、一个授权用户。
 
 ## 安装
 
-要求：已启用插件的 Paseo daemon（0.8.0 或更高）、Node.js 22 或更高、npm，以及一个飞书企业自建应用。创建应用的步骤见[设置](./setup.md)。
+需要：
+
+- 本机运行着 `orcad`。Orca 启动时会把 CLI 登记在 `~/.orca/cli/bin/orca-ide`。
+- Node.js 22 或更高版本，以及 npm。
+- 一个飞书或 Lark 自建应用。[设置与使用](setup.md)有完整步骤。
 
 ```bash
-paseo plugin add github:nerdneilsfield/paseo-feishu
+git clone <仓库地址> orca-feishu
+cd orca-feishu
+npm install
 ```
 
-安装时 Paseo 会运行 `npm install --omit=dev`。想从本地目录安装，把 `github:` 那一段换成目录的绝对路径。
-
-插件的依赖版本不锁定，每次安装都取 `@getpaseo/client` 和 `@larksuite/channel` 的最新版。上游有破坏性更新时，插件可能无法加载。
+入口通过 `tsx` 运行，`npm install` 会装好它。没有构建步骤。
 
 ## 快速开始
 
-先按[设置](./setup.md)建好飞书应用，再继续：
+先按[设置与使用](setup.md)完成应用配置。然后：
 
-1. 在启动 daemon 的环境里设置三个环境变量，然后重启 daemon。
+1. 在将要启动桥的 shell 里导出必填变量。要用服务运行的话，把它们写进环境文件，见[设置与使用](setup.md#用-systemd-用户服务运行)。
 
    ```bash
-   export FEISHU_APP_ID=<App ID>
-   export FEISHU_APP_SECRET=<App Secret>
-   export FEISHU_OWNER_OPEN_ID=<你的 open_id，ou_ 开头>
+   export FEISHU_APP_ID=<你的 App ID>
+   export FEISHU_APP_SECRET=<你的 App Secret>
+   export FEISHU_OWNER_OPEN_ID=<你的 open_id，以 ou_ 开头>
    ```
 
-2. 运行 `paseo plugin ls`，`paseo-feishu` 一行的状态是 `running`。
-3. 在飞书里给机器人发任意一条私聊文字。你会收到“Paseo · 选择会话”卡片；这条消息不会转发给任何 agent。
-4. 在卡片上选一个 agent。此后发的文字都会进入该 agent，消息受理后机器人回复“Paseo 已受理（非任务完成），进展将在回复卡显示。”。用 `/help` 打开导航，用 `/history` 查看最近消息。
+2. 启动桥。
 
-插件在启动时读取环境变量。重载插件不会导入之后在终端里 export 的新值；修改变量后，等运行中的任务结束，再从更新后的环境重启 daemon。
+   ```bash
+   npm start
+   ```
 
-缺少必需的环境变量时，插件只在日志里写 `missing required env: …`，然后空载。用 `paseo plugin logs paseo-feishu` 查看。
+   日志里出现 `startup.ready`，表示桥已连上飞书。
+
+3. 在私聊里给机器人发任意文字。会出现“Orca · 选择 workspace”卡片，这条消息不会被转发。
+4. 展开一个 workspace，选中一个终端，然后发送文字。发 `/help` 查看命令列表。
+
+配置只在启动时读取一次。改了变量之后，停止进程再重新启动。
+
+缺少必填变量时，进程会输出 `missing required env: …`，并以退出码 1 结束。
 
 ## 配置
 
-| 环境变量 | 必需 | 默认值 | 说明 |
+| 变量 | 必填 | 默认值 | 作用 |
 | --- | --- | --- | --- |
-| `FEISHU_APP_ID` | 是 | 无 | 应用的 App ID |
-| `FEISHU_APP_SECRET` | 是 | 无 | 应用的 App Secret |
-| `FEISHU_OWNER_OPEN_ID` | 是 | 无 | 唯一被授权用户的 open_id |
-| `FEISHU_DOMAIN` | 否 | `feishu` | `feishu` 为国内版，`lark` 为国际版，其他值按完整 URL 处理（私有部署） |
-| `PASEO_URL` | 否 | `ws://127.0.0.1:6767/ws` | daemon 的 WebSocket 地址 |
-| `PASEO_PASSWORD` | 否 | 无 | daemon 设了密码时填写，明文 |
-| `STATE_FILE` | 否 | `~/.paseo/plugins-data/paseo-feishu/state.json` | 绑定与去重状态文件 |
+| `FEISHU_APP_ID` | 是 | 无 | 飞书应用的 App ID |
+| `FEISHU_APP_SECRET` | 是 | 无 | 飞书应用的 App Secret |
+| `FEISHU_OWNER_OPEN_ID` | 是 | 无 | 唯一授权用户的 open_id |
+| `FEISHU_DOMAIN` | 否 | `feishu` | `feishu` 为中国版，`lark` 为国际版，或填完整 URL 用于私有部署 |
+| `ORCA_CLI` | 否 | `~/.orca/cli/bin/orca-ide` | `orca-ide` CLI 的路径 |
+| `STATE_FILE` | 否 | `~/.orca-feishu/state.json` | 绑定、队列等状态文件。shell 任务的文件放在它旁边的 `jobs/` 里 |
 
-每个变量、命令、卡片和限制的完整说明见[参考](./reference.md)。
+[参考](reference.md)列出了每个变量、命令、卡片和限制。
 
 ## 文档
 
-- [设置](./setup.md)：创建飞书应用、安装插件、发出第一条消息。
-- [参考](./reference.md)：配置、聊天命令、通知、状态文件、已知限制。
-- 问题请到 [issue](https://github.com/nerdneilsfield/paseo-feishu/issues) 反馈。
+- [设置与使用](setup.md)：创建飞书应用、启动桥、用 systemd 用户服务运行、发出第一条消息。
+- [参考](reference.md)：配置、聊天命令、卡片、消息处理规则、状态文件、日志和已知限制。
+- 问题请在本仓库的 issue 列表里反馈。
 
 ## 开发
 
@@ -91,8 +100,8 @@ npm run typecheck
 npm test
 ```
 
-测试用的是 fake 的 Paseo 与飞书端口，只能说明逻辑正确，不能代替真实应用上的端到端验证。
+测试使用假的 Orca 和飞书端口，只检查逻辑。它们不能代替在真实应用和真实 `orcad` 上的端到端运行。
 
 ## 许可证
 
-MIT，见 [LICENSE](../../LICENSE)。
+MIT。见 [LICENSE](../../LICENSE)。

@@ -2,255 +2,241 @@
 
 # Reference
 
-This page lists the configuration, chat commands, message handling rules, notifications, state file, and known limits of paseo-feishu. For installation and first use, see [Setup](./setup.md).
+This page lists the configuration, chat commands, cards, message handling, notifications, state file, logs, and known limits of orca-feishu. For installation and first use, see [Setup](./setup.md).
 
-Feishu and Lark are the same product under two names. This page writes "Feishu/Lark" for the product and uses `feishu` in names that appear in code, such as environment variables.
-
-The bot's replies and card labels are Chinese strings in version 0.2. This page quotes them verbatim and gives their meaning.
+The bot's replies and card labels are Chinese strings. This page quotes them verbatim and gives their meaning. Feishu and Lark are the same product under two names; names that appear in code, such as environment variables, use `feishu`.
 
 ## Configuration
 
-The plugin reads its configuration only from environment variables. It has no configuration file and no plugin settings. The daemon inherits its environment at startup; the plugin inherits that environment and reads its configuration once when it starts. Later terminal exports or shell configuration edits do not update the running daemon's environment. Neither `paseo plugin reload paseo-feishu` nor `paseo reload` imports your terminal's new environment variables. After changing a variable, start the daemon again from the updated environment. A daemon restart interrupts running tasks, so wait for those tasks to finish.
-
-After changing `FEISHU_OWNER_OPEN_ID`, check the last 6 characters of `ownerId` in the new `startup.config.loaded` entry to verify the value in use. `sender_not_allowed` means the SDK received the message, but its sender does not match the plugin's configured authorized user. The daemon can still hold an old value even when your terminal shows the correct one.
+orca-feishu reads its configuration only from environment variables. It has no configuration file. It reads them once, at startup.
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `FEISHU_APP_ID` | Yes | none | App ID of the Feishu/Lark app. Starts with `cli_`. |
 | `FEISHU_APP_SECRET` | Yes | none | App Secret of the Feishu/Lark app. |
 | `FEISHU_OWNER_OPEN_ID` | Yes | none | open_id of the one authorized user. Starts with `ou_`. |
-| `FEISHU_DOMAIN` | No | `feishu` | `feishu` or empty: Feishu in China (`https://open.feishu.cn`). `lark`: Lark international (`https://open.larksuite.com`). Any other value is used as a full URL, for a private deployment. The value is case-insensitive for `feishu` and `lark`. |
-| `PASEO_URL` | No | `ws://127.0.0.1:6767/ws` | WebSocket address of the Paseo daemon. |
-| `PASEO_PASSWORD` | No | none | Plaintext daemon password. Not needed when the daemon has no password. |
-| `STATE_FILE` | No | `$PASEO_HOME/plugins-data/paseo-feishu/state.json` | Path of the state file. |
-| `PASEO_HOME` | No | `~/.paseo` | Used only to derive the default `STATE_FILE`. |
+| `FEISHU_DOMAIN` | No | `feishu` | `feishu` or empty: Feishu in China (`https://open.feishu.cn`). `lark`: Lark international (`https://open.larksuite.com`). Any other value is used as a full URL, for a private deployment. `feishu` and `lark` are case-insensitive. |
+| `ORCA_CLI` | No | `~/.orca/cli/bin/orca-ide` | Path of the `orca-ide` CLI. `orcad` registers this path when it starts. |
+| `STATE_FILE` | No | `~/.orca-feishu/state.json` | Path of the state file. Shell job files are kept in a `jobs/` directory next to it. |
 
-If any required variable is missing, the plugin writes the missing names to its log and stays idle. It connects to neither Paseo nor Feishu/Lark, and `paseo plugin ls` still shows `running`. An empty string counts as missing.
+An empty value counts as missing. If a required variable is missing, the process logs `orca-feishu: missing required env: …` and exits with status 1. It does not start in a degraded mode.
 
-`PASEO_URL` accepts only a TCP WebSocket address. Unix sockets are not supported.
+**Startup order.** The process first reads one status snapshot from Orca. If Orca cannot be read, the process still starts, the cards say "Orca 未连接", and messages are not sent until a poll succeeds. Then it loads the state file, connects to Feishu/Lark, and checks the saved binding. If the state file is corrupt, or was written by the Paseo version of this project (version 1), startup fails with `state file is corrupt`, exits, and does not overwrite the file.
+
+**Shutdown.** `SIGINT` and `SIGTERM` close the Feishu/Lark connection, the session, and the Orca poller. The process waits up to 10 seconds. A second signal, or the timeout, exits at once.
 
 ## Chat commands
 
-Any text outside this table is not a command. While a session is bound, the plugin sends it to the agent as a prompt.
+Any text that is not a command below is a prompt. While a terminal is bound, it goes to that terminal. While nothing is bound, the bot sends the workspace picker and does not forward the text.
 
 | Input | Effect |
 | --- | --- |
-| `/sessions` | Sends the session picker card. |
-| `/overview` | Shows one status card for the Paseo daemon, the host machine, and every session. Read-only: it never changes the binding. |
-| `/status` | Shows the bound session title, short directory and current state. |
-| `/behavior` | Shows how a message is handled while the agent is busy; `/behavior queue\|steer\|interrupt` switches it. |
-| `/queue` | Lists queued messages; `/queue clear` empties the queue. |
-| `/shell <command>` | Runs a command on the host machine and returns the result as a card. |
-| `/shell` | Lists the five most recent jobs and their states. |
-| `/shell log <id>` | Shows the current output of one job. |
-| `/shell kill <id>` | Ends one job's whole process group. |
-| `/help` | Opens local navigation, including when unbound or Paseo is offline. |
-| `/history` | Shows the latest ten user/assistant excerpts and resets the paging position. |
-| `/history more` | Shows earlier excerpts; first run `/history`. |
+| `/help` | Sends the help card. `/help` with arguments replies with usage. |
+| `/sessions` | Sends the workspace picker. Must be the whole message. |
+| `/overview` | Sends the status card: Orca, the host, and every workspace and agent. Read-only. Must be the whole message. |
+| `/status` | Sends the card of the bound terminal. Must be the whole message. |
+| `/new <名字>` | Creates a workspace named `<名字>` in the project of the bound terminal's workspace. |
+| `/close` | Closes the bound terminal. Any argument replies with usage. |
+| `/behavior` | Shows how a message is handled while the agent is busy. |
+| `/behavior queue\|steer\|interrupt` | Switches that handling. |
+| `/queue` | Lists the queued messages of the bound terminal. |
+| `/queue clear` | Empties that queue. |
+| `/shell <命令>` | Runs a command on the host and sends the result as a card. |
+| `/shell` | Lists the five most recent shell jobs and their states. |
+| `/shell log <id>` | Sends the result card of one job, with its current output. |
+| `/shell kill <id>` | Sends SIGTERM to the job's process group. |
+| `/history` | Sends the latest 10 messages of the bound terminal's conversation. |
+| `/history more` | Sends the 10 messages before the last ones shown. Only valid after `/history`. |
 
-Commands are case-sensitive; surrounding whitespace is ignored. `/sessions`, `/overview` and `/status` must be the whole message. The exact first word `/help`, `/history`, `/behavior`, `/queue` or `/shell` is always handled locally, including invalid arguments (which return usage). `/helpful`, other provider commands such as `/compact`, and ordinary Chinese text keep the normal forwarding behavior.
+Commands are case-sensitive, and surrounding whitespace is ignored. `/help`, `/history`, `/behavior`, `/queue`, `/shell`, `/new` and `/close` are recognized by their first word, so an invalid argument gets a usage reply and is not forwarded. `/sessions`, `/overview` and `/status` are recognized only as the whole message; `/status extra` is treated as a prompt. Other slash commands, such as `/compact`, are forwarded as prompts.
 
-History uses projected SDK pages, filtering out reasoning and tools. Each command scans at most five pages of 50 entries, displays up to ten messages in sequence order, and buffers undisplayed excerpts in memory. Each excerpt is at most 1,000 characters; card text is limited to 12,000 with explicit truncation guidance to Paseo. A successful card send advances the position; failed reads or sends leave it unchanged. Switching, restarting or an invalid timeline cursor resets it. Read errors and gaps are reported separately from empty history. The menu configuration is described in [Setup](./setup.md#optional-bot-menu).
+**History.** `/history` reads the agent's conversation with Orca, at most 100 messages, and shows the newest 10. Each message is cut to 1,000 characters. Tool names appear next to the messages. When Orca has no conversation record for the terminal, `/history` shows the last 40 lines of the terminal screen instead, with a note. A failed read leaves the position unchanged and says so. Sending `/history` again starts from the newest message again.
+
+**Behavior labels.** `/behavior` shows these labels:
+
+- `queue`: 排队（本轮结束后再发）. Default.
+- `steer`: 插入（直接发到正在跑的终端）.
+- `interrupt`: 打断（先发 Esc，轮次停下后再发；没停下就排队）.
+
+## Cards
+
+Cards are built in `server/cards.ts`. Titles begin with `Orca ·`.
+
+| Card | Title | Buttons and content |
+| --- | --- | --- |
+| Workspace picker | `Orca · 选择 workspace` | One row per workspace: name, project, status, terminal count, running count, and how many need you. **展开** (expand) per row. **上一页** and **下一页** (previous and next page), **刷新** (refresh). Five rows per page. |
+| Terminal picker | `Orca · 选择终端` | The workspace's terminals. **切换** (switch) on each usable terminal; 当前 (current) for the bound one; 暂不可选 (not selectable yet) while the terminal is starting. **新开终端** (new terminal), **启动 agent** (start agent), **返回 workspace** (back), **刷新** (refresh). |
+| Agent list | `Orca · 启动 agent` | The agent CLIs Orca has installed. **启动** (start) on each one. **返回 workspace** and **刷新**. |
+| Current terminal | `Orca · 当前终端` | The terminal's name, its agent and state. Then: 后续消息将发送到此终端。 Navigation buttons. |
+| Help | `Orca · 帮助` | The command list and the navigation buttons. |
+| Commands | `Orca · 命令说明` | The command list, with **帮助** (help). |
+| Status | `Orca · 状态` | Orca version and runtime state, poll status, host (hostname, load, memory, uptime, the bridge's own memory), and the terminals of each workspace. |
+| Reply | `Orca · <phase>` | The reply card of a turn. See [Turns and replies](#turns-and-replies). |
+| Needs attention | `Orca · 需要处理` | The terminal's screen tail, and 11 key buttons: **1**, **2**, **3**, **4**, **↑**, **↓**, **Tab**, **Enter**, **y**, **n**, **Esc**. |
+| Turn ended or waiting, unbound | `Orca · 轮次已结束` or `Orca · 需要处理` | Workspace, terminal, state. **切到这个终端** (switch to this terminal). |
+| History | `Orca · 终端历史（摘录）` | Messages marked 用户 or 助手, with **更早** (earlier, when there are older messages) and **回到最新** (latest). |
+| Shell result | `Orca · shell #<id>` | The command, directory, state, and the last 3,000 characters of output. A non-zero exit code shows a red header; no exit code (killed by a signal) shows an orange one. |
+| Shell confirmation | `Orca · 确认执行` | The risk label, the command, the directory, and **执行** (run) or **取消** (cancel). |
+
+The reply card's phase is one of 处理中 (working), 正在使用工具 (using a tool), 等待处理 (waiting for input), 已完成 (done), or 已结束 (ended). Blue marks 处理中 and 正在使用工具, orange marks 等待处理, green marks 已完成, and grey marks 已结束.
+
+Some card values are cut to fixed lengths: titles at 60 characters, and the overview's titles at 28. Card callbacks are answered within 2.5 seconds. Slower work runs in the background, and the card is updated when it finishes.
+
+**Old cards expire.** The workspace picker and the terminal picker share one revision. Each new picker increments it. A button from an older picker replies "卡片已过期，请重新打开" (card expired; reopen it). Send `/sessions` to get a current card.
+
+## Choosing and managing terminals
+
+Selection has two levels: a workspace, then a terminal. Expanding a workspace runs `terminal list` for it.
+
+- **切换** on a terminal binds the chat to it. If the chat is bound to another terminal, the binding moves, and the picker card changes to 当前终端.
+- **新开终端** opens a plain shell terminal in the workspace and binds to it.
+- **启动 agent** shows the installed agent CLIs. Choosing one starts it in a new terminal and binds to it. The card shows 启动中 (starting) until the agent appears in Orca.
+- **切到这个终端** on a notification card binds to that terminal, if it still exists.
+- **/new <名字>** runs `worktree create` for the project of the bound terminal. If the project asks for a setup decision, the CLI cannot answer it, and the bot replies that the workspace must be created in the Orca desktop app.
+- **/close** closes the bound terminal, then clears the binding and that terminal's queue. If Orca reports the process is still running, or cannot confirm it stopped, the binding is kept and the bot says so. It does not ask for confirmation first.
+
+If the bound terminal disappears, for example after `orcad` restarts, the binding is cleared and the picker is sent with a note. Queued messages for that terminal are dropped, and the note lists the first 30 characters of each.
 
 ## Message handling
 
-For each incoming message, the plugin applies the following rules in order and stops at the first match.
+For each incoming message, the bridge applies these rules in order and stops at the first match.
 
 | Condition | Behavior |
 | --- | --- |
 | The sender is not `FEISHU_OWNER_OPEN_ID`, the chat is not private, or the sender is a bot | Dropped without a reply. |
-| The message is not text | Dropped without a reply. |
-| The message is a local command listed above (including invalid `/help` or `/history` arguments) | Runs local navigation or replies with usage, without an agent turn. |
-| A session switch is in progress | Replies "切换中：此消息未发送，请切换后重发。" (switching; message not sent). |
-| No session is bound | Sends the picker card. The message is not forwarded. |
-| Paseo is not connected | Replies "Paseo 未连接，消息未发送" (Paseo not connected; message not sent). The message is not queued. |
-| A session is bound and Paseo is connected | Sends the message to the bound agent. |
+| The message is not text or post | Dropped without a reply. |
+| The message ID was already handled | Ignored. The message is not forwarded twice. |
+| A local command from the table above | Runs the command. |
+| A terminal switch is in progress | Replies "切换中：此消息未发送，请切换后重发。" (switching; message not sent). |
+| No terminal is bound | Sends the workspace picker. The message is not forwarded. |
+| The bound terminal is not busy | Forwards the message to it. |
+| The terminal is busy | Applies the `/behavior` setting. |
 
-The plugin deduplicates messages by Feishu/Lark `message_id`. If Feishu/Lark redelivers a message, the agent does not receive it a second time. Messages that pass the channel checks are recorded before local routing or forwarding.
+Before forwarding, the bridge checks that the bound terminal still exists. If Orca cannot be reached, the bot replies "Orca 未连接，消息未发送". If the terminal is gone, the binding is cleared and the picker is sent.
 
-After a message is sent to the agent, the bot replies with one of four results:
+**Busy.** A terminal is busy when its agent is `working`, or when the bridge has sent a message and has not yet seen the agent start. `waiting` and `blocked` are not busy. A message sent then is refused with "终端正在等待操作", and the bot asks you to answer on the needs-attention card. The message is not queued. A plain shell terminal is never busy.
+
+**Results.** After a message is forwarded, the bot replies with one of these:
 
 | Reply | Meaning |
 | --- | --- |
-| Paseo 已受理（非任务完成），进展将在回复卡显示。 | Paseo accepted the message. This is not the agent's answer. A notification follows when the turn ends. |
-| 发送结果不确定，请到 Paseo 核对，未自动重发 | The request was sent but no confirmation came back. The plugin does not resend, to avoid running the prompt twice. |
-| 当前会话不可用（不存在或已归档），消息未发送，请重新选择会话。 | The bound agent no longer exists or is archived. |
-| Paseo 拒绝了这条消息，消息未发送。 | Paseo rejected the message. |
+| Orca 已受理（非任务完成），进展将在回复卡显示。 | Orca accepted the text. This is not the agent's answer. Progress appears on the reply card, and a notice follows when the turn ends. |
+| 发送结果不确定，请到 Orca 核对，未自动重发 | The send was attempted, but the result cannot be confirmed. The bridge does not resend, so the prompt does not run twice. |
+| 当前终端不可用（不存在或已关闭），消息未发送，请重新选择终端。 | The terminal is gone. |
+| Orca 未连接，消息未发送 | The Orca CLI cannot be reached. |
+| 终端正在等待操作，消息未发送。请先在“需要处理”卡上按键。 | The terminal is waiting for a key press. |
+| Orca 拒绝了这条消息，消息未发送。 | Orca refused the text. |
 
-## Cards
+**Queue.** The queue holds up to 20 messages per terminal. A full queue refuses the next message and says so. When a turn ends, the bridge sends the first queued message, and only that one. Its result decides what happens next:
 
-| Card | Title | Buttons |
-| --- | --- | --- |
-| Session picker | Paseo · 选择会话 | One **切换** (switch) per unbound agent, a **当前** (current) label in that place for the bound agent; **上一页** (previous) and **下一页** (next); **刷新** (refresh). |
-| Current session | Paseo · 当前会话 | **选择会话** (choose session), **历史** (history), **命令说明** (commands). |
-| Help | Paseo · 帮助 | The local navigation buttons. |
-| Commands | Paseo · 命令说明 | The command list, plus **帮助** (help) and the other local navigation buttons. |
-| Status | Paseo · 状态 | **刷新** (refresh), **选择会话** (session picker), and local navigation. |
-| History | Paseo · 会话历史（摘录） | **更早** (earlier, when available), **回到最新** (latest), and local navigation. |
-| Approval request | Paseo · 审批请求 | **允许本次** (allow once) and **拒绝** (deny). |
-| Approval handled | Paseo · 审批已处理 | None. |
+- Accepted: removed from the queue.
+- Terminal waiting for input, or Orca unreachable: kept at the head, retried when the next turn ends.
+- Rejected, or terminal not found: removed, and the bot says why.
+- Result unknown: removed, and the bot says "不确定是否送达，请看终端". It is never resent.
 
-Buttons use at most two equal-width columns per row. A single button fills its row, with the native centered label. Deny is a plain button, not a red one: declining is the safe exit, so emphasis stays on the action that actually runs something. Local navigation never points back at the card it is on: the current-session card has no **状态** (status) button, and the commands card returns to the help card with **帮助**.
+**Interrupt.** With `interrupt`, the bridge sends Esc, then checks the terminal once per poll for up to three polls. If the state has left `working`, the message is sent. If not, the message is queued and the bot says "打断没有生效，已排队，本轮结束后发送。". Whether Esc interrupts a turn depends on the agent CLI.
 
-Session selection takes two levels: pick a workspace, then a session inside it. A single flat list grows harder to search as sessions accumulate, and Paseo itself is project → workspace → agent, so the Feishu side keeps the same shape.
+## Turns and replies
 
-The first level shows one row per workspace: name, project name, session count, and how many are running or waiting. The row holding the bound session is marked 当前 (current). Five rows per page, ordered by most recent activity. The second level shows one row per session: a bold title, then provider, status, directory, and relative activity time on the next line, with the **切换** (switch) button in the same column. In that right-hand slot the bound session shows `当前` (current) instead of a button, because switching to it would only send the same card again; the placeholder keeps every title on the same left edge. Activity times are relative ("2 分钟前") rather than clock times, because the question a picker answers is how recent a session is, not what time it was. The full clock format is still used in history excerpts, where each message needs an absolute time.
+Orca does not report turns. The bridge infers them from the status snapshot, which it reads every two seconds.
 
-The second level offers **返回 workspace** (back to workspaces). Refresh stays on the level you are on, so refreshing a session list does not bounce you back to the workspace list. Expanding a workspace uses the most recent listing (up to 60 s old), because a card callback has only 3 seconds.
+- **Start.** The bound terminal's state changes to `working` from a state other than `waiting` or `blocked`. Going from `waiting` back to `working` continues the same turn, and no new card is created.
+- **End.** The state changes to `done`, and either the bridge sent a message that it has not yet seen finish, or the state was `working`, `waiting` or `blocked` just before. A turn that starts and finishes within one poll can therefore be missed, unless the bridge sent it.
+- **Reply card.** While the turn runs, the card shows the state, the elapsed time, the current tool, and the bottom of the terminal screen. It is updated at most once a second, and only when the screen changes. Conversation records are not used while a turn runs, because the latest one may belong to the previous turn.
+- **Final text.** After the turn ends, the card shows the agent's last assistant message from the status snapshot. Orca fills that field a little after the state changes, so the bridge waits up to three polls for it. If it is still empty, the bottom of the terminal screen is shown, marked as "回答不完整（只有终端画面的尾部）". A turn cut short with Esc has no final text, so it also takes this path.
+- **Notice.** When the turn ends, the reply card is finished first. Then the bot sends a text message `<terminal title> · 已完成`. If the card cannot be updated, the notice includes the final text.
+- **Agent left.** If the agent process exits, or its terminal closes, the reply card shows 已结束 with the reason "agent 已退出", and the queue for that terminal is dropped.
 
-The reply card leads with the session title and the assistant text, and closes with the last-event time. Header colour marks only states that need you: 处理中 and 正在使用工具 (working) are blue, 等待授权 and 等待回答 (needs approval or an answer) are orange, 已完成 is green, 失败 is red, and 已取消 is grey. While a turn is running with no public assistant text yet, the body reads 等待公开进展… (waiting for visible progress); a finished turn with no text reads 暂无公开助手内容 (no public assistant content).
+**Terminals that are not bound.** When a terminal that is not bound finishes a turn or starts waiting for input, the bot sends a short card, "Orca · 轮次已结束" or "Orca · 需要处理", with **切到这个终端**. Each state change is sent once.
 
-The channel checks callback structure and identity once. Session actions check the current card and binding; history paging uses the latest history card’s message ID.
+**Needs attention.** When the bound terminal starts waiting for input, the bot sends the "Orca · 需要处理" card with the screen tail and the key buttons. A key press is first checked against a fresh status. The key is sent only if the terminal is still waiting in the same state. Otherwise the bot shows a toast, "提示已变化，请看最新的卡", and sends nothing. The buttons on an old card stop working when the state changes, and the card is marked "（已过期）". The bridge sends the keys you press as they are, so read the screen before you press.
 
-**Status card.** `/overview` answers "is Paseo healthy and what needs me" without touching the binding. It has three parts.
+## Shell
 
-- **Paseo daemon**, read through `daemon.get_status`: version, pid, uptime, listen address, relay endpoint, and provider availability. Providers are listed only when unavailable, each with its error; a healthy set is summarized as one line. The plugin's own connection state is shown separately, because "daemon alive" and "this plugin can send" are different facts.
-- **Host**, read from the machine the plugin runs on: hostname, platform, core count, 1/5/15-minute load, used and total memory, uptime, and the plugin process's own RSS.
-- **Sessions**, split into waiting for you, running, and idle. Sessions with pending approvals are always listed; idle ones stop at eight with a count for the rest.
+`/shell` runs a command on the host without going through Orca. The command starts in a new process group, with the shell taken from the process's `$SHELL` (falling back to `/bin/sh`). Standard input is `/dev/null`, so a command that waits for input, such as `sudo` asking for a password, fails instead of hanging.
 
-The card header turns orange when any part is degraded: unreadable daemon state, a disconnected plugin, an unavailable provider, or a session waiting on you. When the daemon cannot be reached, the card says so and shows the reason instead of silently omitting the section. The daemon read has a 5-second ceiling, and the request opens its own short-lived connection so status checks never disturb the live session.
+- The working directory is the directory of the bound terminal's workspace. When nothing is bound, or Orca cannot be read, it is the directory where the bridge was started.
+- The bot replies `已启动 #<id>` and sends the result card when the command ends. Output and the exit code are written to files under `jobs/`, so a bridge restart can still deliver the result of a job that finished while it was down.
+- While a job runs, the bridge checks it every two seconds. With no unfinished job, it runs no timer.
+- `/shell` runs even when Orca is not connected. The command does not depend on Orca.
+- Up to 20 job records are kept. Records of jobs that are still running are never dropped.
 
-`daemon.get_status` exists only on the lower-level client, not on the public `PaseoApi`, so the plugin imports `@getpaseo/client/internal/daemon-client` for this one read. That path is documented upstream as an unsupported implementation detail; if it disappears, the status card loses the daemon section and the rest keeps working.
+**Confirmation.** A command that matches one of these patterns asks for confirmation first, and runs only after **执行**:
 
-**When the agent is already running.** `/behavior` decides what happens to a new message; the default is `queue`:
-
-| Mode | Behavior |
+| Label | Matches |
 | --- | --- |
-| `queue` | Store it and send it after the current turn ends. Default. |
-| `steer` | Insert it into the current turn. |
-| `interrupt` | Interrupt the current turn, then send it. |
+| 删除文件 | `rm` |
+| 改分区或磁盘 | `mkfs`, `fdisk`, `parted`, `dd` |
+| 关机或重启 | `shutdown`, `reboot`, `halt`, `poweroff` |
+| 停止或重启服务 | `systemctl` or `service` with `stop`, `restart`, `reload`, `disable` or `mask` |
+| 杀进程 | `kill`, `pkill`, `killall` |
+| 装或卸系统包 | `apt`, `apt-get`, `dnf`, `yum`, `pacman`, `brew`, `nix` with an install, remove or upgrade verb |
+| 装或卸依赖 | `npm`, `pnpm`, `yarn`, `bun` with an install, add, remove, update, upgrade or link verb |
+| 动 Orca 自己 | `orca` or `orca-ide` with `serve`, `stop` or `quit` |
+| 丢弃 git 历史或改动 | `git reset --hard`, `git clean -f`, forced push |
+| 递归改权限或属主 | `chmod -R`, `chown -R` |
+| 提权执行 | `sudo` |
+| 覆盖系统文件 | a redirect into `/etc`, `/usr`, `/boot` or `/var/lib` |
 
-`queue` is not part of the upstream protocol: `activeTurnBehavior` only has `interrupt` and `steer`, and the desktop app's queue is its own in-memory frontend state. So the plugin owns this queue and persists it per agent in the state file, surviving a restart.
+This list is for catching mistakes. It is not a block list: a command can be written another way and will not match. Commands that do not match run immediately.
 
-One message leaves the queue per turn: each queued message gets its own turn, and the agent is never flooded. A failed send stays at the head and is retried when the next turn ends; a user's text is never silently dropped. Each agent is capped at 20 queued messages; a full queue is refused with a message rather than growing without bound.
-
-The queue advances only after a turn ends and that turn's notification has passed deduplication — a repeated `turn_ended` must not advance the queue twice.
-
-**Running commands on the host.** `/shell` spawns its own process from the plugin. It does not go through Paseo and produces no agent turn. It exists for updating a plugin, upgrading the system, or restarting Paseo — none of which should require picking a session first.
-
-It uses the `$SHELL` the daemon inherited (falling back to `/bin/sh`), not a hard-coded `/bin/sh`. The command runs in a subshell, so a command's own `exit` cannot end the shell before the exit code is written, and each command stays independent of the next. stdin is `/dev/null`: commands that want input — `sudo` asking for a password, an editor — get EOF and fail immediately instead of hanging on input that will never come.
-
-The default working directory is the bound session's workspace directory; with no binding, or when the daemon does not report a directory, it falls back to the plugin's process directory. The command itself is not confined to that directory — `cd` anywhere the daemon's user can reach.
-
-**Started first, result later.** The command is detached into its own process group. The plugin answers "已启动" (started) immediately and sends the result as a card when the job ends. Both the log and the exit code are written to files (in a `jobs/` directory next to `$STATE_FILE`), so a plugin restart can still tell whether a job is alive and deliver any result that was never pushed. This is deliberate: `/shell systemctl restart paseo` takes the plugin down with it, and the result can only arrive after the restart.
-
-Polling runs only while a job is unfinished, once every two seconds; with nothing running it holds no timer.
-
-**Dangerous commands need one confirmation.** When a command matches the list (`rm`, partitioning and disk tools, shutdown or reboot, stopping a service, killing processes, system package installs, dependency installs, anything touching Paseo itself, `git reset --hard` or forced pushes, recursive permission changes, `sudo`, overwriting system files), the plugin sends a confirmation card first and only runs it after you press 执行 (run). This is a **confirmation** list, not a deny list: one `sudo` rephrases the same action, and the list neither stops that nor tries to. Its job is catching a slip of the hand, so it asks once too often rather than too seldom.
-
-Only the last 3,000 characters of output come back; the full log stays in its file and the card shows the path. A non-zero exit code turns the card header red, and a missing exit code (killed by a signal) turns it orange.
-
-**Old cards expire.** Each new picker card increments the picker revision and records the new card's message ID. If a clicked card's message ID or revision does not match the record, the plugin answers "卡片已过期，请重新打开" (card expired; reopen it). Send `/sessions` to get a current card.
-
-**Callback time limit.** Feishu/Lark requires a response to a card click within 3 seconds. If the handler has not answered after 2.5 seconds, the plugin returns a loading toast, so the response stays inside the limit. Other toasts are info, warning, and error. Switching, refreshing, and approving continue in the background, and the plugin updates the card or sends a text reply when they finish.
-
-**No indefinite waiting.** Every wait on a network call has a ceiling, because one hung call used to silence the chat permanently:
-
-| Wait | Ceiling | What recovers |
-| --- | --- | --- |
-| Live observation becomes ready | 10 s | The submission is refused and says so |
-| One card write (progress, picker, final) | 10–15 s | The next frame writes; a hung create is retried instead of abandoned; a stale progress frame cannot repaint a sealed card |
-| One timeline page for `/history` | 10 s | The next `/history` runs instead of queueing forever |
-| Outbound Feishu/Lark REST call | 20 s | SDK-level; without it a hung API blocks the bot |
-| One timeline read for the live card | 20 s | The read slot is released and the card marks its state as unverified; the next frame reads again |
-
-The final-answer read-back has the same 15 s ceiling. When it times out, fails, or only reaches the tail of a long turn, the card says the result is incomplete rather than showing 「暂无公开助手内容」 for a read that merely failed.
-
-A text message whose routing throws still gets a reply saying it was not sent. The history and card limits exist because both run inside a serialized chain: without them, one hung call queued every later request behind it, and the bot answered nothing at all.
-
-Card clicks use their own queue, separate from messages. A message handler that is still waiting therefore cannot block an approval or a picker click.
-
-**Card format.** Cards use card JSON 2.0, which needs Feishu/Lark client version 7.20 or later. Older clients show the card title and an upgrade prompt.
-
-**Update limits.** Feishu/Lark allows a card update only within 14 days of sending the message, and at most 5 updates per second for one message.
-
-## Notifications
-
-Notifications go only to the currently bound agent. With no bound session, the plugin sends none.
-
-| Event | Condition | What you receive |
-| --- | --- | --- |
-| An agent turn ends | The agent is currently bound and the turn has an ID | The current turn updates its reply card and sends a short notification; a late older turn sends a separate text result. |
-| An agent requests permission | The agent is the bound agent | An approval card, or a notice card that says to handle the request in Paseo. |
-| A permission request is resolved elsewhere | An approval card for it exists in the chat | The approval card changes to "已在 Paseo 处理" (handled in Paseo). |
-| An agent is archived | The agent is the bound agent | A text message that the binding is no longer usable and you must select a session again. |
-
-`<title>` is the agent's title. If the agent has none, it is the first 8 characters of the agent ID.
-
-**Live replies.** The plugin updates one card from public assistant messages, at most once per second. The final card shows up to 12,000 characters. If the card fails, a text notification carries the result. A late end event from the currently bound agent gets a separate text result with its turn ID, once; it does not change the current reply card. End events without a turn ID are ignored. Retired cards are not cached.
-
-The end-event payload no longer carries the conversation (Paseo 0.13 sends an empty `timeline`). The final answer is read back by `turnId` through `context.paseo.agents.ref(...).timeline.refetch`, paging backwards at most 10 pages of 100 entries. A turn longer than that yields only the tail of its answer. If the read fails, the notification is sent without body text.
-
-**Approval cards and notice cards.** The plugin builds an approval card with buttons only when the permission kind is a tool call and its actions are exactly one allow and one deny. Every other request gets a notice card that tells you to handle it in Paseo, with no buttons. Examples are free-text questions, plan reviews, mode changes, and requests with more than two actions.
-
-**No retry.** If sending a notification fails, the plugin logs the failure and does not retry. It records each notification's idempotency key before sending, so the same turn of the same agent, or the same permission request, never notifies twice. The cost is that a notification whose sending failed is not resent.
-
-**Which approval cards get updated.** When a request is resolved elsewhere, the plugin can update only approval cards it sent during the current run, up to the most recent 500. After a restart, approval cards sent earlier are not updated. If you click a button on such a card, the plugin first asks Paseo whether the request is still pending. For a handled request it answers "该请求已处理" (request already handled) and submits nothing.
-
-## Approvals
-
-When you click **允许本次** or **拒绝**, the plugin:
-
-1. Checks the current agent and chat, then reads the pending request once and verifies its allow/deny actions.
-2. Submits the decision to Paseo.
-3. Queries Paseo again to confirm the request left the pending list.
-4. Updates the card to "已允许" (allowed) or "已拒绝" (denied).
-
-Repeated clicks on the same request submit it once. If step 3 finds the request still pending, the bot replies "审批未成功（failed）…" and does not submit again. A failed confirmation is not recorded as handled. Check in Paseo before deciding whether to retry.
+The result card shows only the last 3,000 characters of output. The full log is in the `jobs/` directory, and the card shows its path.
 
 ## State file
 
-The default path is `~/.paseo/plugins-data/paseo-feishu/state.json`, with mode `0600`. The plugin writes a temporary file, calls `fsync`, and then atomically replaces the state file.
+The default path is `~/.orca-feishu/state.json`. The file is written to a temporary file with mode `0600`, flushed to disk, and then renamed over the old file.
 
 | Field | Contents | Limit |
 | --- | --- | --- |
-| `binding` | The bound agent ID, chat ID, user open_id, binding revision, and the message ID of the picker card | 1 entry |
-| `deliveries` | Handled message IDs with a state: `claimed`, `accepted`, `rejected`, or `unknown` | Last 500 inserted |
-| `notified` | Idempotency keys of sent notifications | Last 500 inserted |
-| `decidedPermissions` | Handled permission request IDs with a result: `allow`, `deny`, or `resolved_elsewhere` | Last 500 inserted |
+| `binding` | The bound terminal (workspace, pane, handle), the chat, the picker message ID and revision | One binding |
+| `queue` | Messages waiting for their turn to end, with their text | 20 per terminal |
+| `sendBehavior` | `queue`, `steer`, or `interrupt` | One value |
+| `shellJobs` | Shell jobs: command, directory, times, exit code, log path | 20 |
+| `shellPending` | The command waiting for a confirmation | One command |
+| `deliveries` | Handled message IDs with their state | 500 |
+| `notified` | Keys of notices already sent | 500 |
 
-The file does not store conversation content, passwords, or the App Secret.
+Queued messages and shell commands are stored until they are sent or finished. The file does not store the App Secret.
 
-The plugin drops records beyond each limit. After a restart, if Feishu/Lark redelivers an old message whose ID has fallen out of the newest 500, the plugin can forward it again.
-
-**A corrupt state file.** If the file is not valid JSON or does not match the expected structure, the Feishu/Lark connection does not start, the log reports the file path, and the plugin does not overwrite the file. Repair or delete the file, then reload the plugin with `paseo plugin reload paseo-feishu`. Deleting the file loses the binding, so you must select a session again.
+Terminal handles are valid only while `orcad` runs. After a restart, the bridge checks the bound terminal at startup and clears the binding if it no longer exists.
 
 ## Logs
 
-Read the log with `paseo plugin logs paseo-feishu`. Common entries:
+The bridge writes each entry as one line on standard output or standard error, in the form `[orca-feishu] {json}`. Under systemd, read them with `journalctl --user -u <unit>`.
 
-| Entry | Meaning |
+| Event | Meaning |
 | --- | --- |
-| `Plugin ready` | The plugin loaded. It does not mean Feishu/Lark or Paseo is connected. |
-| `missing required env: …` | The listed required variables are missing. The plugin stays idle. |
-| `could not resolve bot identity …` | Feishu/Lark rejected the App ID or App Secret, the Bot capability is off, or the domain does not match the account. |
-| `startup.session.loading` / `startup.session.ready` | State loading started / the session is ready. |
-| `feishu.connected` / `paseo.connected` | The corresponding connection is established. `startup.ready` includes the current `paseoConnected` state. |
-| `feishu.event.observed` | The SDK observed a message event, with its ID and type. This observer runs after the SDK's built-in handler. |
-| `feishu.policy.rejected` / `feishu.message.rejected` | SDK policy / plugin filtering rejected a message. `reason` explains why; user IDs show only their last 6 characters. |
-| `session.routed` | The message entered a command or forwarding branch. `/status` produces `action=status`. |
-| `session.consume.started` / `session.consume.succeeded` | Saving the message deduplication state started / finished. A lone started entry can indicate a stalled state write. |
-| `feishu.send.started` / `feishu.send.succeeded` / `feishu.send.failed` | A reply send started / succeeded / failed, including elapsed time and error details supplied by the SDK. |
-| `feishu.channel.error` / `session.failed` / `startup.failed` | An SDK, session, or asynchronous startup failure. |
-| `feishu.reconnecting` / `feishu.reconnected` | The Feishu/Lark connection is reconnecting / restored. |
+| `startup.config.loaded` | The configuration was read. `appId`, `ownerId` and `domain` are shown as short hints. |
+| `startup.ready` | The bridge is connected and has checked its binding. |
+| `startup.failed` | Startup failed. The process exits with status 1. |
+| `orca.ps.truncated` | Orca returned a truncated workspace list. |
+| `feishu.connected` | The Feishu/Lark connection is up. |
+| `feishu.reconnecting` / `feishu.reconnected` | The connection dropped and came back. |
+| `feishu.message.rejected` | A message was dropped. `reason` says why, for example `sender_not_allowed`. |
+| `feishu.policy.rejected` | The SDK's own policy dropped a message. |
+| `feishu.card.action.rejected` | A card click was refused. `reason` is `invalid_action` or `sender_not_allowed`. |
+| `session.routed` | A message entered a command or forwarding branch. `action` says which. |
+| `session.forward.result` | The result of forwarding a message. |
+| `session.queue.flushed` / `session.queue.flush.dropped` | A queued message was sent, or dropped. |
+| `shell.started` | A shell job started. |
+| `shutdown.signal` / `shutdown.forced` / `shutdown.timed_out` | Shutdown began, was forced by a second signal, or ran out of time. |
 
-New entries use a `[paseo-feishu]` prefix followed by one line of JSON. During message handling, `sourceMessageId` links routing and reply sends to the same input message. Error entries extract the error type, code, reason, HTTP status, Feishu/Lark API code, and request ID when the SDK supplies them. They do not serialize complete requests, responses, or raw events. Known App Secrets, Paseo passwords, Bearer tokens, and URL query parameters are redacted.
-
-To investigate a missing reply, send `/status` in private chat, then rerun `paseo plugin logs paseo-feishu`. The command returns a snapshot rather than following live output. For rejection entries, inspect `reason`. After `session.routed`, use the same `sourceMessageId` to follow state saving and reply delivery. Error messages come from underlying libraries; review the log for sensitive content before sharing it.
-
-## Lifecycle
-
-- At startup, the plugin starts the Paseo connection without waiting for it, loads the state file, and then starts the Feishu/Lark long connection. A Paseo connection failure is only logged, and the Feishu/Lark connection still starts. The SDK reconnects to Paseo automatically, and until it connects, messages get "Paseo 未连接，消息未发送".
-- If loading the state file fails, including when the file is corrupt, the Feishu/Lark connection does not start and the plugin stays idle.
-- When the plugin stops, it closes the Feishu/Lark connection, the session handler, and the Paseo connection in parallel. The host enforces its stop deadline.
-- The plugin never creates, archives, detaches, or stops an agent. Stopping the plugin does not affect running agents.
+Messages that reached a command or a forwarding branch carry `sourceMessageId`, which links their log entries together. Error entries keep the error's type, code, HTTP status and request ID, but not the request or the response body. The App Secret, URL query strings, `Bearer` tokens, and `app_secret`, `access_token`, `refresh_token` and `password` values are replaced with `[redacted]`.
 
 ## Known limits
 
-- One daemon, one bot, one authorized user, private chat only.
-- Text input only.
-- Messages sent while Paseo is disconnected are neither queued nor resent.
-- Failed notifications are not retried.
-- Deduplication and idempotency records keep the newest 500 entries each.
-- Dependency versions are not pinned. An upstream breaking change can make the plugin fail to load or run, and the plugin then needs an update.
-- Not yet verified against a real Feishu/Lark app: the long connection, card rendering and button callbacks, the 3-second callback limit, and real message delivery. Not yet verified on a real daemon: the `turn_ended` and permission hooks firing, sending a message to an agent, submitting an approval, and connecting with a password.
+- One Orca runtime, one bot, one authorized user, private chat only.
+- Text and rich-text (post) messages only. Images, files and other message types are dropped without a reply.
+- The bridge learns about changes by polling every two seconds. A turn that starts and finishes within one poll, and was not sent from chat, is not announced.
+- Events are not stored. A turn that finishes while the bridge is stopped is not announced when it starts again.
+- The reply card cannot stream text while the turn runs. It shows the terminal screen and the current tool. The final answer comes from Orca's last-message field, which Orca limits to 8,000 characters.
+- Permission requests are not structured. The needs-attention card shows the terminal screen and key buttons, and it has no approve or deny buttons.
+- Interrupt depends on the agent CLI. If Esc does not stop the turn, the message is queued.
+- `/history` shows the most recent 100 messages of the conversation. Older messages are not reachable from chat.
+- Terminal handles change when `orcad` restarts. Choose the terminal again after a restart.
+- Chat-mode agents in Orca (the "Chat" surface) are not supported. The CLI has no command to send them a message.
+- Other Orca hosts, such as SSH or paired servers, are not supported. Only the workspaces of the local runtime are listed.
+- A workspace created with `/new` needs a setup decision in some projects. The CLI cannot give one, so create those in the Orca desktop app.
+- The queue holds 20 messages per terminal. The shell keeps 20 jobs.
+- `@larksuite/channel` is declared as `*` in `package.json`, so a fresh install takes the latest release, which may break.
+- The Feishu/Lark side has not been run end to end with a real app in this version. See the status note in the [README](../../README.md).

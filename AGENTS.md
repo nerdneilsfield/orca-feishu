@@ -8,7 +8,7 @@ orca-feishu lets one Feishu/Lark user drive the coding agents running in [Orca I
 
 It is a standalone Node process that runs on the same machine as `orcad`, Orca's headless runtime, and controls it through the `orca-ide` CLI with `--json`. The owner's Orca desktop app runs on a laptop that is often asleep; this process must not depend on it.
 
-The code started as paseo-feishu, a Paseo daemon plugin, and is being ported. Until the port lands, `server/paseo.ts`, `paseo-plugin.json`, `server/shim.ts`, the `@getpaseo/*` dependencies, the README and `docs/` still describe Paseo. The plan, the verified facts about the CLI, and progress are in `docs/plans/2026-11-24-orca-port.md`; read it before changing anything on the Orca side.
+The code was ported from paseo-feishu; the design and the verified facts about the Orca CLI are in `docs/plans/2026-11-24-orca-port.md`.
 
 ## Requirements from the owner
 
@@ -50,7 +50,7 @@ One Node process holds a long-lived Feishu WebSocket and translates between chat
 - `server/notifications.ts` turns host events (turn ended, needs attention) into chat messages and cards.
 - `server/history.ts` serves `/history`.
 - `server/store.ts` persists state (binding, dedup table, queue, shell jobs) with a temp-file-plus-rename write. `server/shell.ts` runs detached host shell commands and guards dangerous ones behind a confirmation card. `server/log.ts` redacts secrets.
-- The Orca adapter (`server/orca.ts`; `server/paseo.ts` until the port lands) is the only file that runs the CLI or knows its JSON.
+- The Orca adapter (`server/orca.ts`) is the only file that runs the CLI or knows its JSON.
 
 `server/contracts.ts` is the seam: the port interface, persisted state shape, card action union and card builder signatures. A change to the port or to `PersistedState` touches several files; change the contract first.
 

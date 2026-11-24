@@ -62,6 +62,27 @@ const cardActionSchema = z.discriminatedUnion("action", [
     stateStartedAt: z.number().int(),
     key: z.enum(TERMINAL_KEYS),
   }),
+  z.object({
+    action: z.literal("new_terminal"),
+    worktreeId: z.string().min(1),
+    pickerRevision: z.number().int(),
+  }),
+  z.object({
+    action: z.literal("launch_agent"),
+    worktreeId: z.string().min(1),
+    pickerRevision: z.number().int(),
+  }),
+  z.object({
+    action: z.literal("pick_agent_kind"),
+    worktreeId: z.string().min(1),
+    agent: z.string().min(1),
+    pickerRevision: z.number().int(),
+  }),
+  z.object({
+    action: z.literal("switch_terminal"),
+    worktreeId: z.string().min(1),
+    paneKey: z.string().min(1),
+  }),
 ]);
 
 export function createFeishuChannel(

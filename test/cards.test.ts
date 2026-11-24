@@ -70,7 +70,8 @@ describe("schema 2.0", () => {
       builders.sessionPicker({ workspace: workspace(), terminals: [terminal({ paneKey: PANE })], pickerRevision: 1, currentPaneKey: null, connected: true, truncated: false }),
       builders.current({ terminal: terminal({ paneKey: PANE }), workspace: workspace() }),
       builders.attention({ terminal: terminal({ paneKey: PANE, state: "waiting" }), screen: ["❯ 1. red"], expired: false, seq: 0 }),
-      builders.notice({ title: "提示", text: "内容" }),
+      builders.agentPicker({ workspace: workspace(), agents: [{ id: "claude", name: "Claude" }], pickerRevision: 1 }),
+      builders.terminalEvent({ workspace: workspace(), terminal: terminal({ paneKey: PANE }), ended: true }),
       builders.help({ commands: true }),
       builders.history({ terminal: terminal({ paneKey: PANE }), workspace: null, messages: [], hasOlder: false, screen: null }),
       builders.overview({ workspaces: [], currentPaneKey: null, boundWorktreeId: null, boundChatId: null, status: status() }),
@@ -177,6 +178,62 @@ describe("session picker", () => {
     const back = collectButtons(picker([terminal({ paneKey: PANE })])).find((b) => callbackValue(b)["action"] === "back_workspaces");
     expect(callbackValue(back!)).toEqual({ action: "back_workspaces", pickerRevision: 3 });
     expect(collectMarkdown(picker([]))).toContain("还没有终端");
+  });
+
+  test("带“新开终端”和“启动 agent”两个按钮，都指明 workspace 和 picker revision", () => {
+    const buttons = collectButtons(picker([])).map(callbackValue).filter((v) => v["action"] === "new_terminal" || v["action"] === "launch_agent");
+    expect(buttons).toEqual([
+      { action: "new_terminal", worktreeId: "r1::/tmp/proj", pickerRevision: 3 },
+      { action: "launch_agent", worktreeId: "r1::/tmp/proj", pickerRevision: 3 },
+    ]);
+    // 两个按钮在同一个 value 前 128 个字符里就分得开，SDK 不会把它们当成同一次点击。
+    expect(JSON.stringify(buttons[0]).slice(0, 128)).not.toBe(JSON.stringify(buttons[1]).slice(0, 128));
+  });
+
+  test("agent 还没报到的终端显示启动中，不说它是普通终端", () => {
+    const text = collectMarkdown(picker([terminal({ paneKey: PANE, state: null, title: "Claude" })]));
+    expect(text).toContain("**Claude**\nclaude · 启动中");
+  });
+});
+
+describe("启动 agent 卡", () => {
+  const agents = [
+    { id: "claude", name: "Claude" },
+    { id: "some-very-long-agent-id-that-would-push-later-fields-past-128-characters", name: "A Long Name" },
+  ];
+
+  test("一个 CLI 一行，启动按钮带 agent、revision 和 workspace", () => {
+    const card = builders.agentPicker({ workspace: workspace(), agents, pickerRevision: 5 });
+    const text = collectMarkdown(card);
+    expect(text).toContain("在 **master** 里启动哪个 agent CLI？");
+    expect(text).toContain("**Claude**\n`claude`");
+    const picks = collectButtons(card).map(callbackValue).filter((v) => v["action"] === "pick_agent_kind");
+    expect(picks[0]).toEqual({ action: "pick_agent_kind", agent: "claude", pickerRevision: 5, worktreeId: "r1::/tmp/proj" });
+    // agent 落在 value 的前 128 个字符里：同一个 workspace 里的 CLI 靠它才分得开。
+    expect(new Set(picks.map((v) => JSON.stringify(v).slice(0, 128))).size).toBe(2);
+    expect(callbackValue(collectButtons(card).find((b) => callbackValue(b)["action"] === "back_workspaces")!)).toEqual({ action: "back_workspaces", pickerRevision: 5 });
+  });
+
+  test("一个 agent CLI 都没登记时明说", () => {
+    expect(collectMarkdown(builders.agentPicker({ workspace: workspace(), agents: [], pickerRevision: 1 }))).toContain("还没有登记 agent CLI");
+    expect(collectButtons(builders.agentPicker({ workspace: workspace(), agents: [], pickerRevision: 1 })).map(callbackValue).filter((v) => v["action"] === "pick_agent_kind")).toEqual([]);
+  });
+});
+
+describe("未绑定终端的短卡", () => {
+  test("写明 workspace、终端和状态，带“切到这个终端”按钮", () => {
+    const card = builders.terminalEvent({ workspace: workspace(), terminal: terminal({ paneKey: PANE, title: "Relay", state: "waiting" }), ended: false });
+    expect(collectMarkdown(card)).toContain("**master · Relay**\nclaude · ⚠️ 等待处理\n终端在等人操作。");
+    expect(collectButtons(card).map(callbackValue)).toEqual([{ action: "switch_terminal", paneKey: PANE, worktreeId: "r1::/tmp/proj" }]);
+    expect(header(card)).toEqual({ title: "Orca · 需要处理", template: "orange" });
+    const ended = builders.terminalEvent({ workspace: workspace(), terminal: terminal({ paneKey: PANE, state: "done" }), ended: true });
+    expect(collectMarkdown(ended)).toContain("claude · 空闲\n轮次已结束。");
+    expect(header(ended)).toEqual({ title: "Orca · 轮次已结束", template: "blue" });
+  });
+
+  test("workspace 已经不在快照里时，用 worktreeId 顶上", () => {
+    const card = builders.terminalEvent({ workspace: { id: "r1::/tmp/gone", name: "r1::/tmp/gone" }, terminal: terminal({ paneKey: PANE }), ended: true });
+    expect(collectMarkdown(card)).toContain("**r1::/tmp/gone · Claude**");
   });
 });
 
@@ -320,8 +377,8 @@ describe("历史、帮助、当前终端", () => {
       { action: "navigate", destination: "commands" },
     ]);
     const commands = blocks(builders.help({ commands: true })).find((c) => c.includes("/history more"))!;
-    for (const command of ["/help", "/sessions", "/overview", "/status", "/behavior", "/queue", "/shell", "/history", "/history more"]) expect(commands).toContain(`\`${command}\``);
-    expect(commands.split("\n")).toHaveLength(9);
+    for (const command of ["/help", "/sessions", "/close", "/new <名字>", "/overview", "/status", "/behavior", "/queue", "/shell", "/history", "/history more"]) expect(commands).toContain(`\`${command}\``);
+    expect(commands.split("\n")).toHaveLength(11);
     expect(collectMarkdown(builders.help({ commands: false }))).toContain("普通文字会发送到当前终端");
     expect(blocks(builders.help({ commands: false })).some((c) => c.includes("/sessions"))).toBe(false);
   });

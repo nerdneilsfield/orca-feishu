@@ -28,7 +28,7 @@ function setup(boundPaneKey: string | null = PANE) {
     sendCard: vi.fn(async (_chatId: string, _card: FeishuCard) => "msg-1"),
     updateCard: vi.fn(async () => {}),
   };
-  const cards = { notice: (input: Record<string, unknown>) => ({ kind: "notice", ...input }) } as unknown as CardBuilders;
+  const cards = { terminalEvent: (input: Record<string, unknown>) => ({ kind: "terminalEvent", ...input }) } as unknown as CardBuilders;
   const stop = registerNotifications(orca, { session: () => session, feishu, cards } satisfies NotificationDeps);
   return { orca, feishu, apply, poll, startup, stop, notified, setSession: (s: SessionController | null) => { session = s; } };
 }
@@ -42,8 +42,9 @@ describe("registerNotifications: 未绑定终端", () => {
     t.orca.setRow(other("done", 100));
     await flush();
     expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
+    // 卡片的构造器只拿到展示要用的字段：workspace 的 id 和名字，加上这一行快照。
     expect(t.feishu.sendCard).toHaveBeenCalledWith("chat-1", {
-      kind: "notice", title: "Orca · 轮次已结束", text: "**api · 别的终端**\n轮次已结束。用 /sessions 可以切到这个终端。",
+      kind: "terminalEvent", workspace: { id: WORKTREE, name: "api" }, terminal: other("done", 100), ended: true,
     });
     // 去重键带 stateStartedAt：同一次结束再投递一遍也不会再提醒。
     t.orca.emit({ key: OTHER, previous: other("working", 0), next: other("done", 100), worktreeId: WORKTREE });
@@ -58,7 +59,7 @@ describe("registerNotifications: 未绑定终端", () => {
     t.orca.setRow(other("waiting", 100));
     await flush();
     expect(t.feishu.sendCard).toHaveBeenLastCalledWith("chat-1", {
-      kind: "notice", title: "Orca · 需要处理", text: "**api · 别的终端**\n终端在等人操作。用 /sessions 可以切到这个终端。",
+      kind: "terminalEvent", workspace: { id: WORKTREE, name: "api" }, terminal: other("waiting", 100), ended: false,
     });
     t.orca.setRow(other("working", 200));
     await flush();
@@ -104,6 +105,18 @@ describe("registerNotifications: 绑定终端与轮询", () => {
     expect(t.poll).toHaveBeenCalledTimes(1);
     expect(t.startup).toHaveBeenCalledTimes(1);
     expect(t.feishu.sendCard).not.toHaveBeenCalled();
+  });
+
+  it("workspace 已经不在快照里时，卡片用 worktreeId 顶上，照样能切", async () => {
+    const t = setup();
+    t.orca.workspaces[0]!.name = "api";
+    const otherRow = other("waiting", 100);
+    t.orca.emit({ key: OTHER, previous: other("done", 0), next: otherRow, worktreeId: "r1::/tmp/gone" });
+    await flush();
+    expect(t.feishu.sendCard).toHaveBeenCalledWith("chat-1", {
+      kind: "terminalEvent", workspace: { id: "r1::/tmp/gone", name: "r1::/tmp/gone" }, terminal: otherRow, ended: false,
+    });
+    t.stop();
   });
 
   it("session 为 null 时忽略", async () => {

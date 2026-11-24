@@ -107,6 +107,13 @@ function cardEvt(value: unknown, operatorOpenId = OWNER): Record<string, unknown
 
 const VALID_SELECT = { action: "select_terminal", worktreeId: "r1::/tmp/proj", paneKey: "tab:leaf", pickerRevision: 3 };
 const VALID_KEY = { action: "send_key", paneKey: "tab:leaf", stateStartedAt: 1795501795667, key: "down" };
+/** 多终端管理的四个动作。 */
+const MANAGE_ACTIONS = [
+  { action: "new_terminal", worktreeId: "r1::/tmp/proj", pickerRevision: 3 },
+  { action: "launch_agent", worktreeId: "r1::/tmp/proj", pickerRevision: 3 },
+  { action: "pick_agent_kind", worktreeId: "r1::/tmp/proj", agent: "codex", pickerRevision: 3 },
+  { action: "switch_terminal", worktreeId: "r1::/tmp/proj", paneKey: "tab:leaf" },
+];
 
 beforeEach(() => {
   mocks.createLarkChannel.mockReset();
@@ -272,6 +279,7 @@ describe("cardAction 监听", () => {
     VALID_KEY,
     { ...VALID_KEY, seq: 3 },
     { ...VALID_KEY, key: "ctrl_c" },
+    ...MANAGE_ACTIONS,
   ])("parses local navigation values: %j", async (action) => {
     const { feishu, fake } = setup();
     const session = makeSession();
@@ -319,6 +327,10 @@ describe("cardAction 监听", () => {
       { ...VALID_KEY, key: "DOWN" },
       { ...VALID_KEY, stateStartedAt: "1795501795667" },
       { ...VALID_KEY, paneKey: "" },
+      { action: "new_terminal" },
+      { action: "pick_agent_kind", worktreeId: "r1::/tmp/proj", agent: "", pickerRevision: 1 },
+      { action: "switch_terminal", worktreeId: "r1::/tmp/proj", paneKey: "" },
+      { action: "launch_agent", worktreeId: "r1::/tmp/proj", pickerRevision: 1.5 },
     ]) {
       const res = (await fake.handlers["cardAction"]?.(cardEvt(bad))) as {
         toast: { type: string; content: string };

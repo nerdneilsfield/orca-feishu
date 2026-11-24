@@ -336,7 +336,7 @@ export interface FeishuPort {
 }
 
 // ───────── 卡片构造器（cards.ts 实现；session.ts / notifications.ts 注入使用，测试用 fake）─────────
-// 所有按钮 value 只带指示性字段（action / paneKey / stateStartedAt / revision），服务端必须重新校验。
+// 所有按钮 value 只带指示性字段（action / paneKey / worktreeId / stateStartedAt / revision），服务端必须重新校验。
 
 export interface CardBuilders {
   reply(input: ReplyView): FeishuCard;
@@ -364,7 +364,7 @@ export interface CardBuilders {
     connected: boolean;
     truncated: boolean;
   }): FeishuCard;
-  /** 第二层：某个 workspace 下的终端。 */
+  /** 第二层：某个 workspace 下的终端，带“新开终端”“启动 agent”两个按钮。 */
   sessionPicker(input: {
     workspace: WorkspaceSummary;
     terminals: TerminalSummary[];
@@ -373,13 +373,16 @@ export interface CardBuilders {
     connected: boolean;
     truncated: boolean;
   }): FeishuCard;
+  /** 点了“启动 agent”之后：在这个 workspace 里启动哪个 agent CLI。 */
+  agentPicker(input: { workspace: WorkspaceSummary; agents: Array<{ id: string; name: string }>; pickerRevision: number }): FeishuCard;
   current(input: { terminal: TerminalSummary; workspace: WorkspaceSummary | null }): FeishuCard;
+  /** 未绑定终端的短卡：轮次已结束，或者在等人操作，带“切到这个终端”按钮。 */
+  terminalEvent(input: { workspace: Pick<WorkspaceSummary, "id" | "name">; terminal: TerminalSummary; ended: boolean }): FeishuCard;
   /**
    * 需要处理卡：终端画面加按键按钮；expired 为 true 时去掉按钮。
    * seq 进到每个按钮的 value 里：SDK 按 value 的前 128 个字符去重，seq 不变的话同一个键在这张卡上只能按一次。
    */
   attention(input: { terminal: TerminalSummary; screen: string[]; expired: boolean; seq: number }): FeishuCard;
-  notice(input: { title: string; text: string }): FeishuCard;
 }
 
 // ───────── 卡片动作（channel.ts 解析后交给 session.ts）─────────
@@ -395,7 +398,11 @@ export type CardAction =
   | { action: "select_terminal"; worktreeId: string; paneKey: string; pickerRevision: number }
   | { action: "refresh_agents"; pickerRevision: number }
   | { action: "page_agents"; page: number; pickerRevision: number }
-  | { action: "send_key"; paneKey: string; stateStartedAt: number; key: TerminalKey };
+  | { action: "send_key"; paneKey: string; stateStartedAt: number; key: TerminalKey }
+  | { action: "new_terminal"; worktreeId: string; pickerRevision: number }
+  | { action: "launch_agent"; worktreeId: string; pickerRevision: number }
+  | { action: "pick_agent_kind"; worktreeId: string; agent: string; pickerRevision: number }
+  | { action: "switch_terminal"; worktreeId: string; paneKey: string };
 
 /** channel 已完成鉴权、私聊及消息类型校验。 */
 export interface IncomingText {

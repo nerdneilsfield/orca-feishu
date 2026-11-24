@@ -49,6 +49,17 @@ function refOf(scope: BindingScope): TerminalRef {
   return { worktreeId: scope.worktreeId, paneKey: scope.paneKey, handle: scope.handle };
 }
 
+/** 刚开出来的终端还没进快照时，用调用返回的句柄拼一个“启动中”的摘要。 */
+function startingSummary(ref: TerminalRef, agent: string | null): TerminalSummary {
+  return { paneKey: ref.paneKey, handle: ref.handle, title: agent ?? "shell", agent, state: null, stateStartedAt: null, sessionId: null, lastAssistantMessage: null, tool: null };
+}
+
+/** CLI 的错误详情压成一行、限长，用在给用户看的句子里。 */
+function detailLine(detail: string): string {
+  const line = detail.replace(/\s+/g, " ").trim();
+  return line.length > 200 ? `${line.slice(0, 200)}…` : line;
+}
+
 function head(text: string): string {
   const line = text.replace(/\s+/g, " ").trim();
   return line.length > DROPPED_HEAD ? `${line.slice(0, DROPPED_HEAD)}…` : line;
@@ -876,6 +887,17 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       await navigate(msg.chatId, action === "picker" ? "sessions" : action === "overview" ? "overview" : "status");
       return;
     }
+    if (first === "/new") {
+      await consume();
+      await handleNewWorkspace(msg.chatId, cmd.slice(first.length).trim());
+      return;
+    }
+    if (first === "/close") {
+      await consume();
+      if (cmd !== "/close") await safeSendText(msg.chatId, "用法：/close");
+      else await handleClose(msg.chatId);
+      return;
+    }
     if (switching) {
       logInfo("session.routed", { messageId: msg.messageId, action: "switching" });
       await consume();
@@ -1011,6 +1033,75 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     await safeSendText(targetChatId, OUTCOME_TEXT[outcome]);
   }
 
+  /** 这张卡是不是当前有效的选择卡：旧卡上的按钮一律拒绝。 */
+  function isCurrentPicker(messageId: string, revision: number): boolean {
+    const binding = state.binding;
+    return !switching && binding !== null && binding.pickerMessageId === messageId && binding.pickerRevision === revision;
+  }
+
+  /** 开始一次切换。核对期间 live-replies 继续跟着原来的终端：切换失败时不用重新绑定，也就不会重开回复卡。 */
+  function beginSwitch(): number {
+    switching = true;
+    generation = ++scopeGeneration;
+    history = null;
+    return generation;
+  }
+
+  /**
+   * 可观测翻转必须是原子的：绑定与 switching 在同一同步块内一起变，
+   * 落盘只影响崩溃恢复，不影响当前内存路由。
+   * pickerMessageId 非空表示是从选择卡切过去的：这张卡就地改成“当前终端”，卡上其余按钮随 revision 作废。
+   */
+  function adoptTerminal(chatId: string, target: TerminalRef, summary: TerminalSummary, pickerMessageId: string | null): void {
+    const binding = state.binding;
+    state.binding = {
+      chatId: binding?.chatId ?? chatId,
+      openId: ownerOpenId,
+      target: { worktreeId: target.worktreeId, paneKey: summary.paneKey, handle: summary.handle ?? target.handle },
+      bindingRevision: (binding?.bindingRevision ?? 0) + 1,
+      pickerMessageId: pickerMessageId ?? binding?.pickerMessageId ?? null,
+      pickerRevision: pickerMessageId ? (binding?.pickerRevision ?? 0) + 1 : binding?.pickerRevision ?? 0,
+      pickerWorkspaceId: binding?.pickerWorkspaceId ?? null,
+    };
+    switching = false;
+    liveReplies.bind(currentScope());
+  }
+
+  /** 绑定已经翻转：落盘，然后把点的那张卡改成“当前终端”。卡片失败不回滚，只发文字确认。 */
+  async function settleSwitch(cardMessageId: string, summary: TerminalSummary, expectedGeneration: number): Promise<void> {
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save binding", err);
+    }
+    if (closed || generation !== expectedGeneration) return;
+    rememberNavigation(cardMessageId, state.binding?.chatId ?? "");
+    const bound = currentScope();
+    try {
+      await paintSessionCard(nextCardEpoch(), cardMessageId, cards.current({ terminal: summary, workspace: bound ? workspaceOf(bound) : null }), expectedGeneration);
+    } catch (err) {
+      logErr(`updateCard ${short(cardMessageId)}`, err);
+      await safeSendText(state.binding?.chatId ?? "", "已切换到新终端，但卡片更新失败，下次打开选择卡即可看到最新状态。");
+    }
+  }
+
+  /** 新开或启动的终端回来了：取一下摘要就切过去，并把选择卡改成“当前终端”。 */
+  async function adoptCreatedTerminal(ref: TerminalRef, agent: string | null, pickerMessageId: string, expectedGeneration: number): Promise<void> {
+    let summary: TerminalSummary | null = null;
+    try {
+      summary = await orca.getTerminalFresh(ref);
+    } catch (err) {
+      logErr("verify new terminal", err);
+    }
+    if (closed || generation !== expectedGeneration) return;
+    // agent 行要等它自己报到才进快照；在那之前 terminal list 里它看着像普通终端。
+    if (!summary) summary = startingSummary(ref, agent);
+    // terminal list 里它的标题可能还没定下来（适配层记成 "shell"）：先拿 agent 的名字当标题。
+    else if (agent && summary.agent === null) summary = { ...summary, agent, title: summary.title === "shell" ? agent : summary.title };
+    adoptTerminal(state.binding?.chatId ?? "", ref, summary, pickerMessageId);
+    await settleSwitch(pickerMessageId, summary, expectedGeneration);
+  }
+
   async function handleSelect(evt: IncomingCardAction, action: Extract<CardAction, { action: "select_terminal" }>): Promise<CardResponse> {
     const binding = state.binding;
     if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== action.pickerRevision) {
@@ -1028,7 +1119,6 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     generation = ++scopeGeneration;
     history = null;
     const expectedGeneration = generation;
-    const cardEpoch = nextCardEpoch();
     const prevChatId = binding.chatId;
     runBackground(
       (async () => {
@@ -1054,38 +1144,201 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             : summary ? "未切换：目标终端还在启动，请稍后再试，保留原绑定。" : "未切换：目标终端不存在，保留原绑定。");
           return;
         }
-        state.binding = {
-          chatId: prevChatId,
-          openId: ownerOpenId,
-          target: { worktreeId: action.worktreeId, paneKey: summary.paneKey, handle: summary.handle },
-          bindingRevision: (state.binding?.bindingRevision ?? 0) + 1,
-          pickerMessageId: evt.messageId,
-          pickerRevision: (state.binding?.pickerRevision ?? 0) + 1,
-          pickerWorkspaceId: state.binding?.pickerWorkspaceId ?? null,
-        };
-        // 可观测翻转必须是原子的：绑定与 switching 在同一同步块内一起变，
-        // 落盘只影响崩溃恢复，不影响当前内存路由。
-        switching = false;
-        liveReplies.bind(currentScope());
-        try {
-          await enqueueSave();
-        } catch (err) {
-          logErr("save binding", err);
-        }
-        if (closed || generation !== expectedGeneration) return;
-        rememberNavigation(evt.messageId, prevChatId);
-        const bound = currentScope();
-        try {
-          await paintSessionCard(cardEpoch, evt.messageId, cards.current({ terminal: summary, workspace: bound ? workspaceOf(bound) : null }), expectedGeneration);
-        } catch (err) {
-          // 已成功保存的绑定不得回滚，只发文字确认。
-          logErr(`updateCard ${short(evt.messageId)}`, err);
-          await safeSendText(prevChatId, "已切换到新终端，但卡片更新失败，下次打开选择卡即可看到最新状态。");
-        }
+        adoptTerminal(prevChatId, { worktreeId: action.worktreeId, paneKey: summary.paneKey, handle: summary.handle }, summary, evt.messageId);
+        await settleSwitch(evt.messageId, summary, expectedGeneration);
       })(),
       "select_terminal",
     );
     return toast("loading", "正在切换终端…");
+  }
+
+  /** 第二层选择卡上的“新开终端”：开一个普通终端并自动切过去。 */
+  async function handleNewTerminal(evt: IncomingCardAction, action: Extract<CardAction, { action: "new_terminal" }>): Promise<CardResponse> {
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (!isCurrentPicker(evt.messageId, action.pickerRevision)) return toast("warning", "卡片已过期，请重新打开");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，开不了终端");
+    const chatId = state.binding!.chatId;
+    const expectedGeneration = beginSwitch();
+    runBackground(
+      (async () => {
+        let ref: TerminalRef | null = null;
+        try {
+          ref = await orca.createTerminal(action.worktreeId);
+        } catch (err) {
+          logErr("createTerminal", err);
+        }
+        if (closed || generation !== expectedGeneration) return;
+        if (!ref) {
+          switching = false;
+          await safeSendText(chatId, "没能新开终端，请稍后再试。");
+          return;
+        }
+        await adoptCreatedTerminal(ref, null, evt.messageId, expectedGeneration);
+      })(),
+      "new_terminal",
+    );
+    return toast("loading", "正在新开终端…");
+  }
+
+  /** 第二层选择卡上的“启动 agent”：先把这张卡换成 agent CLI 的列表。 */
+  async function handleLaunchAgent(evt: IncomingCardAction, action: Extract<CardAction, { action: "launch_agent" }>): Promise<CardResponse> {
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (!isCurrentPicker(evt.messageId, action.pickerRevision)) return toast("warning", "卡片已过期，请重新打开");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，启动不了 agent");
+    const chatId = state.binding!.chatId;
+    const expectedGeneration = generation;
+    const cardEpoch = nextCardEpoch();
+    runBackground(
+      (async () => {
+        let agents: Array<{ id: string; name: string }>;
+        try {
+          agents = await orca.listInstalledAgents();
+        } catch (err) {
+          logErr("listInstalledAgents", err);
+          await safeSendText(chatId, "读不到已安装的 agent CLI，请稍后再试。");
+          return;
+        }
+        const workspace = orca.listWorkspaces().find((w) => w.id === action.worktreeId);
+        if (closed || generation !== expectedGeneration) return;
+        if (!workspace) {
+          await safeSendText(chatId, "这个 workspace 已不可用，请重新打开选择卡。");
+          return;
+        }
+        try {
+          await paintSessionCard(cardEpoch, evt.messageId, cards.agentPicker({ workspace, agents, pickerRevision: action.pickerRevision }), expectedGeneration);
+        } catch (err) {
+          logErr(`updateCard ${short(evt.messageId)}`, err);
+          await safeSendText(chatId, "没能打开 agent 列表：卡片更新失败");
+        }
+      })(),
+      "launch_agent",
+    );
+    return toast("loading", "正在读取已安装的 agent…");
+  }
+
+  /** 在 agent CLI 列表上点了一个：启动它并自动切过去。 */
+  async function handlePickAgentKind(evt: IncomingCardAction, action: Extract<CardAction, { action: "pick_agent_kind" }>): Promise<CardResponse> {
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (!isCurrentPicker(evt.messageId, action.pickerRevision)) return toast("warning", "卡片已过期，请重新打开");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，启动不了 agent");
+    const chatId = state.binding!.chatId;
+    const expectedGeneration = beginSwitch();
+    runBackground(
+      (async () => {
+        let ref: TerminalRef | null = null;
+        try {
+          ref = await orca.launchAgent(action.worktreeId, action.agent);
+        } catch (err) {
+          logErr("launchAgent", err);
+        }
+        if (closed || generation !== expectedGeneration) return;
+        if (!ref) {
+          switching = false;
+          await safeSendText(chatId, `没能启动 ${action.agent}，请稍后再试。`);
+          return;
+        }
+        await adoptCreatedTerminal(ref, action.agent, evt.messageId, expectedGeneration);
+      })(),
+      "pick_agent_kind",
+    );
+    return toast("loading", `正在启动 ${action.agent}…`);
+  }
+
+  /** 未绑定终端短卡上的“切到这个终端”：终端还在就切过去，这张卡改成“当前终端”。 */
+  async function handleSwitchTerminal(evt: IncomingCardAction, action: Extract<CardAction, { action: "switch_terminal" }>): Promise<CardResponse> {
+    if (closed) return toast("error", "服务已关闭");
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，无法核对终端");
+    const bound = state.binding?.target;
+    if (bound?.paneKey === action.paneKey && bound.worktreeId === action.worktreeId) return toast("info", "已是当前终端，无需切换");
+    const expectedGeneration = beginSwitch();
+    let summary: TerminalSummary | null = null;
+    try {
+      summary = await orca.getTerminalFresh({ worktreeId: action.worktreeId, paneKey: action.paneKey, handle: "" });
+    } catch (err) {
+      logErr(`verify ${short(action.paneKey)}`, err);
+    }
+    if (closed) return toast("error", "服务已关闭");
+    if (!summary?.handle) {
+      switching = false;
+      return toast("warning", "这个终端已经不在了");
+    }
+    const found: TerminalSummary = summary;
+    adoptTerminal(evt.chatId, { worktreeId: action.worktreeId, paneKey: found.paneKey, handle: found.handle ?? "" }, found, null);
+    runBackground(settleSwitch(evt.messageId, found, expectedGeneration), "switch_terminal");
+    return toast("loading", "正在切换终端…");
+  }
+
+  /** /close：关闭当前绑定的终端。关的是用户自己选的终端，不做二次确认。 */
+  async function handleClose(chatId: string): Promise<void> {
+    const target = state.binding?.target;
+    if (!target) {
+      await safeSendText(chatId, "当前未绑定终端，没有可关闭的终端。");
+      return;
+    }
+    if (switching) {
+      await safeSendText(chatId, "切换中，请稍后再关闭。");
+      return;
+    }
+    if (!orca.isReady()) {
+      await safeSendText(chatId, "Orca 未连接，关不了终端。");
+      return;
+    }
+    let result: Awaited<ReturnType<OrcaPort["closeTerminal"]>>;
+    try {
+      result = await orca.closeTerminal(target.handle);
+    } catch (err) {
+      logErr("closeTerminal", err);
+      result = { ok: false, reason: "failed", detail: "terminal close 没有返回" };
+    }
+    if (result.ok) {
+      await loseBinding("已关闭当前终端");
+      return;
+    }
+    if (result.reason === "not_found") {
+      await loseBinding("要关闭的终端已经不存在");
+      return;
+    }
+    await safeSendText(chatId, result.reason === "still_running"
+      ? `关闭请求已经发出，但 Orca 报告进程仍在运行（${detailLine(result.detail)}）。绑定保留，可以稍后再发 /close。`
+      : `没能关闭这个终端（${detailLine(result.detail)}）。绑定保留。`);
+  }
+
+  /** /new <名字>：在当前绑定终端所在 workspace 的项目下新建 workspace。 */
+  async function handleNewWorkspace(chatId: string, name: string): Promise<void> {
+    const usage = "用法：/new <名字>（在当前绑定终端所在的项目下新建 workspace）";
+    const target = state.binding?.target;
+    if (!target) {
+      await safeSendText(chatId, `当前未绑定终端，不知道在哪个项目下新建。${usage}`);
+      return;
+    }
+    if (!name) {
+      await safeSendText(chatId, usage);
+      return;
+    }
+    if (!orca.isReady()) {
+      await safeSendText(chatId, "Orca 未连接，建不了 workspace。");
+      return;
+    }
+    const repoId = orca.listWorkspaces().find((w) => w.id === target.worktreeId)?.repoId;
+    if (!repoId) {
+      await safeSendText(chatId, "找不到当前绑定终端所在的 workspace，没能新建。");
+      return;
+    }
+    let result: Awaited<ReturnType<OrcaPort["createWorkspace"]>>;
+    try {
+      result = await orca.createWorkspace(repoId, name);
+    } catch (err) {
+      logErr("createWorkspace", err);
+      result = { ok: false, detail: "worktree create 没有返回" };
+    }
+    if (result.ok) {
+      await safeSendText(chatId, `已创建 workspace「${name}」。发 /sessions 刷新后就能选它。`);
+      return;
+    }
+    await safeSendText(chatId, result.detail.includes("Setup decision required")
+      ? "这个项目要求先决定是否运行 setup，命令行建不了。请到 Orca 桌面端创建这个 workspace。"
+      : `没能创建 workspace（${detailLine(result.detail)}）。`);
   }
 
   async function handlePickerRefresh(evt: IncomingCardAction, rev: number, page: number): Promise<CardResponse> {
@@ -1215,6 +1468,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       }
       case "select_terminal":
         return handleSelect(evt, action);
+      case "new_terminal":
+        return handleNewTerminal(evt, action);
+      case "launch_agent":
+        return handleLaunchAgent(evt, action);
+      case "pick_agent_kind":
+        return handlePickAgentKind(evt, action);
+      case "switch_terminal":
+        return handleSwitchTerminal(evt, action);
       case "send_key": {
         // 一收到点击就给这张卡的按钮换 value：SDK 按 value 去重，不换的话同一个键只能按一次。
         const scope = currentScope();

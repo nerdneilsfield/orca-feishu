@@ -77,6 +77,19 @@ export class FakeOrca implements OrcaPort {
   sendGate: Promise<void> | null = null;
   listGate: Promise<void> | null = null;
 
+  // ---- 管理类调用：记录 + 可脚本化的结果（"throw" 表示 CLI 报错）----
+  created: string[] = [];
+  launched: Array<{ worktreeId: string; agent: string }> = [];
+  closed: string[] = [];
+  createdWorkspaces: Array<{ repoId: string; name: string }> = [];
+  installedAgents: Array<{ id: string; name: string }> = [{ id: "claude", name: "Claude" }, { id: "codex", name: "Codex" }];
+  createResults: Array<TerminalRef | "throw"> = [];
+  launchResults: Array<TerminalRef | "throw"> = [];
+  closeResults: Array<{ ok: true } | { ok: false; reason: "not_found" | "still_running" | "failed"; detail: string }> = [];
+  createWorkspaceResults: Array<{ ok: true; worktreeId: string } | { ok: false; detail: string } | "throw"> = [];
+  /** launchAgent 之后 agent 行有没有马上进快照。真实的 orcad 要等 agent 自己报到，所以默认没有。 */
+  launchRowReported = false;
+
   private changeHandlers = new Set<(change: StatusChange) => void>();
   private pollHandlers = new Set<() => void>();
 
@@ -157,20 +170,50 @@ export class FakeOrca implements OrcaPort {
     this.pollHandlers.add(handler);
     return () => { this.pollHandlers.delete(handler); };
   }
+  /** 新终端默认出现在 terminal list 里（适配层的修改类调用返回前会立即轮询）。 */
+  private listNew(ref: TerminalRef, title: string): void {
+    const existing = this.terminals.get(ref.worktreeId) ?? this.workspaces.find((w) => w.id === ref.worktreeId)?.agents ?? [];
+    this.terminals.set(ref.worktreeId, [...existing, terminal({ paneKey: ref.paneKey, handle: ref.handle, title, agent: null, state: null, stateStartedAt: null, sessionId: null })]);
+  }
+
   async listInstalledAgents(): Promise<Array<{ id: string; name: string }>> {
-    return [];
+    return this.installedAgents;
   }
-  async createTerminal(): Promise<TerminalRef> {
-    throw new Error("not used in these tests");
+  async createTerminal(worktreeId: string): Promise<TerminalRef> {
+    this.created.push(worktreeId);
+    const scripted = this.createResults.shift();
+    if (scripted === "throw") throw new Error("terminal create failed");
+    const ref = scripted ?? { worktreeId, paneKey: "tab-new:leaf-new", handle: "term_new" };
+    this.listNew(ref, "zsh");
+    return ref;
   }
-  async launchAgent(): Promise<TerminalRef> {
-    throw new Error("not used in these tests");
+  async launchAgent(worktreeId: string, agent: string): Promise<TerminalRef> {
+    this.launched.push({ worktreeId, agent });
+    const scripted = this.launchResults.shift();
+    if (scripted === "throw") throw new Error("agent launch failed");
+    const ref = scripted ?? { worktreeId, paneKey: "tab-launch:leaf-launch", handle: "term_launch" };
+    // 在 terminal list 里它已经有了；agent 行要等它报到。
+    this.listNew(ref, `title-${agent}`);
+    if (this.launchRowReported) this.setRow(terminal({ paneKey: ref.paneKey, handle: ref.handle, agent, title: `title-${agent}` }));
+    return ref;
   }
-  async closeTerminal(): Promise<{ ok: true }> {
-    return { ok: true };
+  async closeTerminal(handle: string): Promise<{ ok: true } | { ok: false; reason: "not_found" | "still_running" | "failed"; detail: string }> {
+    this.closed.push(handle);
+    const result = this.closeResults.shift() ?? { ok: true };
+    if (!result.ok) return result;
+    // 关掉之后适配层会立即轮询：agent 行消失，terminal list 里也没有了。
+    for (const [id, list] of this.terminals) this.terminals.set(id, list.filter((t) => t.handle !== handle));
+    for (const w of this.workspaces) {
+      const gone = w.agents.find((a) => a.handle === handle);
+      if (gone) this.emit({ key: gone.paneKey, previous: gone, next: null, worktreeId: w.id });
+    }
+    return result;
   }
-  async createWorkspace(): Promise<{ ok: false; detail: string }> {
-    return { ok: false, detail: "not used in these tests" };
+  async createWorkspace(repoId: string, name: string): Promise<{ ok: true; worktreeId: string } | { ok: false; detail: string }> {
+    this.createdWorkspaces.push({ repoId, name });
+    const scripted = this.createWorkspaceResults.shift();
+    if (scripted === "throw") throw new Error("worktree create crashed");
+    return scripted ?? { ok: true, worktreeId: `${repoId}::/tmp/${name}` };
   }
   async readStatus(): Promise<StatusSnapshot> {
     if (this.statusBehavior) return this.statusBehavior();

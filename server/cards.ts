@@ -158,9 +158,11 @@ function screenBlock(screen: string[], empty: string): Record<string, unknown> {
   return lines.length === 0 ? md(empty) : md(`\`\`\`\n${lines.join("\n")}\n\`\`\``);
 }
 
-/** 一行里 agent 种类加状态；句柄还没签发的终端只能看，不能选。 */
+/** 一行里 agent 种类加状态；句柄还没签发、或者 agent 还没报到的终端只能看，不能发。 */
 function terminalMeta(terminal: TerminalSummary): string {
-  if (terminal.handle === null) return `${oneLine(terminal.agent ?? "agent")} · 启动中`;
+  if (terminal.handle === null || (terminal.agent !== null && terminal.state === null)) {
+    return `${oneLine(terminal.agent ?? "agent")} · 启动中`;
+  }
   const state = terminal.state === null ? "普通终端" : STATE_TEXT[terminal.state];
   return `${oneLine(terminal.agent ?? "shell")} · ${state}`;
 }
@@ -221,6 +223,8 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
           ...(commands ? [md([
             "`/help` 打开帮助",
             "`/sessions` 选择终端",
+            "`/close` 关闭当前终端",
+            "`/new <名字>` 在当前项目下新建 workspace",
             "`/overview` 查看 Orca 与宿主机状态",
             "`/status` 查看当前终端",
             "`/behavior` 查看或切换忙时处置方式",
@@ -440,6 +444,10 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         elements.push(splitRow(md(terminalLine(t)), action));
       }
       elements.push(...actionRows([
+        button("新开终端", { action: "new_terminal", worktreeId: workspace.id, pickerRevision }),
+        button("启动 agent", { action: "launch_agent", worktreeId: workspace.id, pickerRevision }),
+      ]));
+      elements.push(...actionRows([
         button("返回 workspace", { action: "back_workspaces", pickerRevision }),
         button("刷新", { action: "refresh_agents", pickerRevision }),
       ]));
@@ -451,6 +459,30 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
           title: { tag: "plain_text", content: "Orca · 选择终端" },
           template: connected ? "grey" : "orange",
         },
+        body: { elements },
+      };
+    },
+
+    agentPicker({ workspace, agents, pickerRevision }) {
+      const elements: Array<Record<string, unknown>> = [
+        md(`在 **${oneLine(workspace.name)}** 里启动哪个 agent CLI？新开的 agent 会自动成为当前终端。`),
+      ];
+      if (agents.length === 0) elements.push(md("这个 Orca 上还没有登记 agent CLI。请先在 Orca 桌面端安装。"));
+      for (const a of agents) {
+        // agent 放在 worktreeId 前面：SDK 按 value 前 128 个字符区分按钮。
+        elements.push(splitRow(
+          md(`**${oneLine(a.name)}**\n\`${oneLine(a.id)}\``),
+          button("启动", { action: "pick_agent_kind", agent: a.id, pickerRevision, worktreeId: workspace.id }, "primary"),
+        ));
+      }
+      elements.push(...actionRows([
+        button("返回 workspace", { action: "back_workspaces", pickerRevision }),
+        button("刷新", { action: "refresh_agents", pickerRevision }),
+      ]));
+      elements.push(...navigation("sessions"));
+      return {
+        schema: SCHEMA,
+        header: { title: { tag: "plain_text", content: "Orca · 启动 agent" }, template: "grey" },
         body: { elements },
       };
     },
@@ -501,14 +533,20 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       };
     },
 
-    notice(input) {
+    terminalEvent({ workspace, terminal, ended }) {
       return {
         schema: SCHEMA,
         header: {
-          title: { tag: "plain_text", content: input.title },
-          template: "blue",
+          title: { tag: "plain_text", content: ended ? "Orca · 轮次已结束" : "Orca · 需要处理" },
+          template: ended ? "blue" : "orange",
         },
-        body: { elements: [md(input.text)] },
+        body: {
+          elements: [
+            md(`**${oneLine(workspace.name)} · ${displayTitle(terminal.title, "终端")}**\n${terminalMeta(terminal)}\n${ended ? "轮次已结束。" : "终端在等人操作。"}`),
+            // paneKey 放在 worktreeId 前面：SDK 按 value 前 128 个字符区分按钮。
+            ...actionRows([button("切到这个终端", { action: "switch_terminal", paneKey: terminal.paneKey, worktreeId: workspace.id }, "primary")]),
+          ],
+        },
       };
     },
   };

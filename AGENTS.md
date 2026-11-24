@@ -34,7 +34,7 @@ The Orca CLI on this machine is `~/.orca/cli/bin/orca-ide`, registered by `orcad
 
 ```bash
 ~/.orca/cli/bin/orca-ide status --json
-~/.orca/cli/bin/orca-ide worktree ps --json     # every workspace and its agents, one call
+~/.orca/cli/bin/orca-ide worktree ps --json     # workspaces and their agents in one call (default --limit 200)
 ~/.orca/cli/bin/orca-ide skills get orca-cli    # the CLI guide for the installed version
 ```
 
@@ -58,6 +58,7 @@ How Orca differs from Paseo, which shapes the port:
 
 - The unit the chat binds to is a terminal in a workspace, identified by a handle (`term_<uuid>`) that stops being valid when `orcad` restarts. Paseo's unit was an agent with a stable id.
 - There is no event stream. The adapter polls `worktree ps --json` and turns differences between snapshots into status events.
+- Pass user-controlled CLI values as one argument, `--text=<value>`. With `--text <value>` the CLI parses a value starting with `--` as another flag (`--help` prints help).
 - Agent state is `working`, `waiting`, `blocked` or `done`. `waiting` and `blocked` both mean the CLI is showing a prompt. Orca does not expose the request or an approve/deny call; the answer is a key press sent with `terminal send`.
 - Orca's CLI guide tells agents never to type into another agent's terminal or answer its prompts. That rule is for agents. This project relays the owner's own input from their phone, which is the case the guide leaves to a person.
 

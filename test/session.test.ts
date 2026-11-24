@@ -359,11 +359,11 @@ describe("session: 发送结果", () => {
     expect((await load(fx)).deliveries[`m-${reason}`]?.state).toBe("rejected");
   });
 
-  it("终端其实在等人（prompt_blocked）：提示去需要处理卡，不入队", async () => {
+  it("终端其实在等人（prompt_blocked）：提示文本可能已进输入框，不入队", async () => {
     const fx = await bound();
     fx.orca.sendResults.push({ ok: false, reason: "prompt_blocked" });
     await fx.session.handleText(text({ messageId: "m-pb", text: "x" }));
-    expect(sentTexts(fx).at(-1)).toContain("需要处理");
+    expect(sentTexts(fx).at(-1)).toContain("可能已写进输入框但没有提交");
     expect((await load(fx)).queue).toEqual({});
   });
 
@@ -600,15 +600,85 @@ describe("session: 多终端管理 (A8)", () => {
     expect(lastCard<{ ended: boolean }>(fx).ended).toBe(true);
     const click = () => fx.session.handleCardAction({ messageId: `m-${fx.feishu.seq}`, chatId: CHAT, action: { action: "switch_terminal", worktreeId: WORKTREE, paneKey: OTHER_PANE } });
 
-    // 这张卡放了一会儿，终端已经被关掉了。
+    // 这张卡放了一会儿，终端已经被关掉了。核对放到后台，回调先返回“正在切换”。
     fx.orca.freshScript.push(null);
-    expect((await click()).toast.content).toBe("这个终端已经不在了");
+    expect((await click()).toast.type).toBe("loading");
+    await vi.waitFor(() => expect(sentTexts(fx).at(-1)).toContain("这个终端已经不在了"));
     expect(fx.session.currentScope()?.paneKey).toBe(PANE);
     expect(fx.orca.freshCalls.at(-1)).toEqual({ worktreeId: WORKTREE, paneKey: OTHER_PANE, handle: "" });
 
     expect((await click()).toast.type).toBe("loading");
     await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey ?? null).toBe(OTHER_PANE));
     await vi.waitFor(() => expect(lastUpdate<{ kind: string; paneKey: string }>(fx)).toMatchObject({ kind: "current", paneKey: OTHER_PANE }));
+  });
+
+  it("群聊里点被转发的短卡或选择卡：一律拒绝，绑定不变", async () => {
+    const fx = await setup([terminal({ paneKey: PANE }), OTHER]);
+    await selectTerminal(fx);
+    // 短卡被转到群聊：evt.chatId 是群聊，不是绑定的那个聊天。
+    const group = await fx.session.handleCardAction({
+      messageId: "m-card", chatId: "chat_group", action: { action: "switch_terminal", worktreeId: WORKTREE, paneKey: OTHER_PANE },
+    });
+    expect(group.toast.content).toContain("无操作权限");
+    expect(fx.session.currentScope()?.paneKey).toBe(PANE);
+
+    const picker = await openPicker(fx);
+    const groupPicker = await fx.session.handleCardAction({
+      messageId: picker.messageId, chatId: "chat_group", action: { action: "new_terminal", worktreeId: WORKTREE, pickerRevision: picker.revision },
+    });
+    expect(groupPicker.toast.content).toContain("卡片已过期");
+    expect(fx.orca.created).toHaveLength(0);
+    expect((await load(fx)).binding?.chatId).toBe(CHAT);
+  });
+
+  it("/close 关 A 的等待期间切到 B：只报告 A 已关闭，不动 B 的绑定", async () => {
+    const fx = await setup([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 + 500 }), OTHER]);
+    await selectTerminal(fx);
+    await fx.session.handleText(text({ messageId: "q1", text: "A 的排队消息" }));
+    let release!: () => void;
+    fx.orca.closeGate = new Promise<void>((r) => { release = r; });
+    const closing = fx.session.handleText(text({ messageId: "c-close", text: "/close" }));
+    await vi.waitFor(() => expect(fx.orca.closed).toEqual([HANDLE]));
+    // 关闭还没返回，用户切到了 B。
+    await fx.session.handleText(text({ messageId: "c-sessions", text: "/sessions" }));
+    const cur = { messageId: `m-${fx.feishu.seq}`, revision: (await load(fx)).binding!.pickerRevision };
+    await fx.session.handleCardAction({
+      messageId: cur.messageId, chatId: CHAT, action: { action: "select_terminal", worktreeId: WORKTREE, paneKey: OTHER_PANE, pickerRevision: cur.revision },
+    });
+    await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey).toBe(OTHER_PANE));
+    release();
+    await closing;
+    // B 还是当前绑定，队列（属于 B）没被动。
+    expect(fx.session.currentScope()?.paneKey).toBe(OTHER_PANE);
+    expect((await load(fx)).binding?.target?.paneKey).toBe(OTHER_PANE);
+    expect(sentTexts(fx).at(-1)).toContain("当前已绑定别的终端");
+  });
+
+  it("同一个 paneKey 换了新句柄：发送前刷新绑定，用新句柄发", async () => {
+    const fx = await bound();
+    fx.orca.setRow(terminal({ paneKey: PANE, handle: "term_new" }));
+    await fx.session.handleText(text({ messageId: "m1", text: "用新句柄" }));
+    expect(fx.orca.sends).toEqual([{ ref: { worktreeId: WORKTREE, paneKey: PANE, handle: "term_new" }, text: "用新句柄" }]);
+    expect((await load(fx)).binding?.target?.handle).toBe("term_new");
+  });
+
+  it("选择卡上重新点同一个终端、句柄却换了：切过去刷新句柄，不回“已是当前终端”", async () => {
+    const fx = await bound();
+    const st = await load(fx);
+    fx.orca.setRow(terminal({ paneKey: PANE, handle: "term_new" }));
+    const res = await fx.session.handleCardAction({
+      messageId: st.binding!.pickerMessageId!, chatId: CHAT,
+      action: { action: "select_terminal", worktreeId: WORKTREE, paneKey: PANE, pickerRevision: st.binding!.pickerRevision },
+    });
+    expect(res.toast.type).toBe("loading");
+    await vi.waitFor(async () => expect((await load(fx)).binding?.target?.handle).toBe("term_new"));
+    // 句柄一致时才是幂等的。
+    const st2 = await load(fx);
+    const again = await fx.session.handleCardAction({
+      messageId: st2.binding!.pickerMessageId!, chatId: CHAT,
+      action: { action: "select_terminal", worktreeId: WORKTREE, paneKey: PANE, pickerRevision: st2.binding!.pickerRevision },
+    });
+    expect(again.toast.content).toContain("已是当前终端");
   });
 });
 
@@ -673,17 +743,31 @@ describe("session: 队列 (A3)", () => {
     expect((await load(fx)).queue[PANE]?.map((q) => q.text)).toEqual(["别丢"]);
   });
 
-  it("出队被拒（prompt_blocked、not_connected）：留在队首，下一次轮次结束再发", async () => {
+  it("出队被拒（not_connected）：留在队首，下一次轮次结束再发", async () => {
     const fx = await bound({ state: "working", stateStartedAt: T0 + 500 });
     await fx.session.handleText(text({ messageId: "q1", text: "留着" }));
-    fx.orca.sendResults.push({ ok: false, reason: "prompt_blocked" });
+    fx.orca.sendResults.push({ ok: false, reason: "not_connected" });
     fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 600, lastAssistantMessage: "做完了" }));
-    await vi.waitFor(() => expect(sentTexts(fx).at(-1)).toContain("终端在等待操作"));
+    await vi.waitFor(() => expect(sentTexts(fx).at(-1)).toContain("仍保留在队列中"));
     expect((await load(fx)).queue[PANE]?.map((q) => q.text)).toEqual(["留着"]);
     fx.orca.setRow(terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 + 700 }));
     fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 800, lastAssistantMessage: "又做完了" }));
     await vi.waitFor(async () => expect((await load(fx)).queue).toEqual({}));
     expect(fx.orca.sends.map((s) => s.text)).toEqual(["留着", "留着"]);
+  });
+
+  it("出队遇到 prompt_blocked：移出队列并说明（文本可能已经进了输入框），不再重发", async () => {
+    const fx = await bound({ state: "working", stateStartedAt: T0 + 500 });
+    await fx.session.handleText(text({ messageId: "q1", text: "会被写进去" }));
+    fx.orca.sendResults.push({ ok: false, reason: "prompt_blocked" });
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 600, lastAssistantMessage: "做完了" }));
+    await vi.waitFor(() => expect(sentTexts(fx).at(-1)).toContain("可能已写进输入框但没有提交"));
+    expect((await load(fx)).queue).toEqual({});
+    // 之后的轮次也不会把它再发一遍。
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 + 700 }));
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 800, lastAssistantMessage: "又做完了" }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(fx.orca.sends.map((s) => s.text)).toEqual(["会被写进去"]);
   });
 
   it("/queue 查看与清空；/behavior 切换处置方式", async () => {
@@ -746,7 +830,8 @@ describe("session: 队列 (A3)", () => {
 
     // 第一件的那一轮：Claude 答了，行却没经过 working，时间也没换。
     fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: ended, lastAssistantMessage: "第一件的回答" }));
-    for (let i = 0; i < 3; i++) {
+    // 出队的 send 自己会推一个轮询周期，所以这里再等 2 个周期就到 5 个。
+    for (let i = 0; i < 2; i++) {
       fx.orca.emit();
       await new Promise((r) => setTimeout(r, 5));
     }
@@ -759,13 +844,94 @@ describe("session: 队列 (A3)", () => {
     expect(reminders()).toBe(2);
     expect(cardsOf(fx, "reply").some((c) => c.text === "第一件的回答")).toBe(true);
   });
+
+  it("出队时核对不出结果：留在队首，之后每个空闲轮询周期自己再试", async () => {
+    const fx = await bound({ state: "working", stateStartedAt: T0 + 500 });
+    await fx.session.handleText(text({ messageId: "q1", text: "会重试的" }));
+    fx.orca.freshScript.push("throw");
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 600, lastAssistantMessage: "做完了" }));
+    await vi.waitFor(() => expect(sentTexts(fx).at(-1)).toContain("仍保留在队列中"));
+    expect(fx.orca.sends).toHaveLength(0);
+    // 终端一直空闲：下一个成功的轮询周期自己推进，这次核对成功，消息发出去。
+    fx.orca.emit();
+    await vi.waitFor(() => expect(fx.orca.sends.map((s) => s.text)).toEqual(["会重试的"]));
+    expect((await load(fx)).queue).toEqual({});
+  });
+
+  it("出队时绑定终端只剩 shell（agent 已退出）：不发，留在队首", async () => {
+    const fx = await bound({ state: "working", stateStartedAt: T0 + 500 });
+    await fx.session.handleText(text({ messageId: "q1", text: "留给 agent 的" }));
+    const shell = terminal({ paneKey: PANE, agent: null, state: null, stateStartedAt: null, sessionId: null, title: "zsh" });
+    fx.orca.freshScript.push(shell);
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 600, lastAssistantMessage: "做完了" }));
+    await vi.waitFor(() => expect(sentTexts(fx).at(-1)).toContain("已经没有 agent"));
+    expect(fx.orca.sends).toHaveLength(0);
+    expect((await load(fx)).queue[PANE]?.map((q) => q.text)).toEqual(["留给 agent 的"]);
+  });
+
+  it("核对期间队列被清空：不再发送", async () => {
+    const fx = await bound({ state: "working", stateStartedAt: T0 + 500 });
+    await fx.session.handleText(text({ messageId: "q1", text: "别发" }));
+    let release!: () => void;
+    fx.orca.freshGate = new Promise<void>((r) => { release = r; });
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 600, lastAssistantMessage: "做完了" }));
+    await vi.waitFor(() => expect(fx.orca.freshCalls.length).toBeGreaterThan(0));
+    await fx.session.handleText(text({ messageId: "c-clear", text: "/queue clear" }));
+    release();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(fx.orca.sends).toHaveLength(0);
+    expect((await load(fx)).queue).toEqual({});
+  });
+
+  it("空闲终端上两条消息几乎同时到达：第二条进队列，第一轮结束后才发", async () => {
+    const fx = await bound();
+    let release!: () => void;
+    fx.orca.sendGate = new Promise<void>((r) => { release = r; });
+    const first = fx.session.handleText(text({ messageId: "m1", text: "第一条" }));
+    await vi.waitFor(() => expect(fx.orca.sends).toHaveLength(1));
+    await fx.session.handleText(text({ messageId: "m2", text: "第二条" }));
+    expect(fx.orca.sends.map((s) => s.text)).toEqual(["第一条"]);
+    expect((await load(fx)).queue[PANE]?.map((q) => q.text)).toEqual(["第二条"]);
+    release();
+    await first;
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 + 700 }));
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 800, lastAssistantMessage: "回答" }));
+    await vi.waitFor(() => expect(fx.orca.sends.map((s) => s.text)).toEqual(["第一条", "第二条"]));
+  });
+
+  it("出队进行中时新消息进队列，不会和出队同时发出", async () => {
+    const fx = await bound({ state: "working", stateStartedAt: T0 + 500 });
+    await fx.session.handleText(text({ messageId: "q1", text: "排队的" }));
+    let release!: () => void;
+    fx.orca.sendGate = new Promise<void>((r) => { release = r; });
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 600, lastAssistantMessage: "做完了" }));
+    await vi.waitFor(() => expect(fx.orca.sends.map((s) => s.text)).toEqual(["排队的"]));
+    await fx.session.handleText(text({ messageId: "m2", text: "新消息" }));
+    expect(fx.orca.sends.map((s) => s.text)).toEqual(["排队的"]);
+    expect((await load(fx)).queue[PANE]?.map((q) => q.text)).toEqual(["新消息"]);
+    release();
+  });
+
+  it("出队前先把队首移出队列记为在途并落盘：发送途中退出也不会重启后重发", async () => {
+    const fx = await bound({ state: "working", stateStartedAt: T0 + 500 });
+    await fx.session.handleText(text({ messageId: "q1", text: "在途的一条" }));
+    let release!: () => void;
+    fx.orca.sendGate = new Promise<void>((r) => { release = r; });
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 600, lastAssistantMessage: "做完了" }));
+    await vi.waitFor(async () => expect((await load(fx)).inFlight[PANE]?.text).toBe("在途的一条"));
+    // 发送还没返回：队列里已经没有它了。
+    expect((await load(fx)).queue[PANE] ?? []).toEqual([]);
+    release();
+    await vi.waitFor(async () => expect((await load(fx)).inFlight).toEqual({}));
+    expect(fx.orca.sends.map((s) => s.text)).toEqual(["在途的一条"]);
+  });
 });
 
 describe("session: 需要处理卡 (A5)", () => {
   const waiting = (stateStartedAt: number) => terminal({
     paneKey: PANE, state: "waiting", stateStartedAt, tool: { name: "AskUserQuestion", input: null },
   });
-  const keyAction = (key: "2" | "enter", stateStartedAt: number) => ({
+  const keyAction = (key: "2" | "enter" | "down", stateStartedAt: number) => ({
     messageId: "attention-card", chatId: CHAT as string, action: { action: "send_key" as const, paneKey: PANE, stateStartedAt, key },
   });
 
@@ -843,6 +1009,43 @@ describe("session: 需要处理卡 (A5)", () => {
     await fx.session.handleText(text({ messageId: "m-w", text: "回答" }));
     expect(fx.orca.sends).toHaveLength(1);
     expect((await load(fx)).queue).toEqual({});
+  });
+
+  it("按下一个键之后重读画面，把卡片更新成新的 seq 和新画面", async () => {
+    const fx = await bound({ state: "done", stateStartedAt: T0 + 100 });
+    fx.orca.screen = ["❯ 1. red", "  2. green"];
+    fx.orca.setRow(waiting(T0 + 200));
+    await vi.waitFor(() => expect(cardsOf(fx, "attention")).toHaveLength(1));
+    const before = cardsOf(fx, "attention").length;
+
+    fx.orca.screen = ["❯ 2. green", "moved down"];
+    const res = await fx.session.handleCardAction(keyAction("down", T0 + 200));
+    expect(res.toast.type).toBe("success");
+    const updated = fx.feishu.updates.filter((u) => (u.card as { kind: string }).kind === "attention").at(-1)!.card as unknown as { screen: string[]; seq: number };
+    expect(updated.screen).toEqual(["❯ 2. green", "moved down"]);
+    expect(updated.seq).toBeGreaterThan(0);
+    // 没有多开一张需要处理卡。
+    expect(cardsOf(fx, "attention")).toHaveLength(before);
+  });
+
+  it("连着按两个键、第二个还在串行链里时切走：第二个键不会发到原终端", async () => {
+    const fx = await bound({ state: "done", stateStartedAt: T0 + 100 });
+    fx.orca.setRow(waiting(T0 + 200));
+    await vi.waitFor(() => expect(cardsOf(fx, "attention")).toHaveLength(1));
+    expect((await fx.session.handleCardAction(keyAction("2", T0 + 200))).toast.type).toBe("success");
+    expect(fx.orca.keys.map((k) => k.key)).toEqual(["2"]);
+
+    // 第二个键排进串行链，核对被按住。
+    let release!: () => void;
+    fx.orca.freshGate = new Promise<void>((r) => { release = r; });
+    const second = fx.session.handleCardAction(keyAction("2", T0 + 200));
+    await vi.waitFor(() => expect(fx.orca.freshCalls.length).toBeGreaterThan(1));
+    // 核对期间关掉这个终端：绑定没了。
+    await fx.session.handleText(text({ messageId: "c-close2", text: "/close" }));
+    expect(fx.session.currentScope()).toBeNull();
+    release();
+    expect((await second).toast.content).toContain("不是当前绑定");
+    expect(fx.orca.keys.map((k) => k.key)).toEqual(["2"]);
   });
 });
 
@@ -1035,5 +1238,44 @@ describe("session: 启动、持久化与收尾", () => {
     await fx.session.handleText(text({ messageId: "m-late", text: "late" }));
     expect(fx.orca.sends).toHaveLength(0);
     expect(await fx.session.markNotified("x")).toBe(false);
+  });
+
+  it("重启时发现在途记录：不重发，只告诉用户去看终端", async () => {
+    const state = persisted([]);
+    state.inFlight[PANE] = { id: "q-x", text: "上次可能已经发出去的一条", at: 1 };
+    const fx = await setup([terminal({ paneKey: PANE })], state);
+    expect(fx.orca.sends).toHaveLength(0);
+    expect(sentTexts(fx).join("\n")).toContain("可能已经发出");
+    expect((await load(fx)).inFlight).toEqual({});
+  });
+
+  it("worktree 已被删除：发送前核对判终端不存在，解除绑定并回选择卡", async () => {
+    const fx = await bound();
+    fx.orca.workspaces = [];
+    fx.orca.terminals.delete(WORKTREE);
+    await fx.session.handleText(text({ messageId: "m-gone", text: "发不出去" }));
+    expect(fx.orca.sends).toHaveLength(0);
+    expect(sentTexts(fx).some((t) => t.includes("已解除绑定"))).toBe(true);
+    expect((await load(fx)).binding?.target).toBeNull();
+    expect(lastCard<{ kind: string }>(fx).kind).toBe("workspacePicker");
+  });
+
+  it("send 返回前快照就到了 done 和新正文：sentAt 发送前已登记，收尾只提醒一次且正文正确", async () => {
+    const fx = await bound();
+    let release!: () => void;
+    fx.orca.sendGate = new Promise<void>((r) => { release = r; });
+    const sending = fx.session.handleText(text({ messageId: "m1", text: "短轮次" }));
+    await vi.waitFor(() => expect(fx.orca.sends).toHaveLength(1));
+    // 发送还没返回，快照已经到 done 并带上新正文（“短轮次”）。
+    fx.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 900, lastAssistantMessage: "短轮次的回答" }));
+    release();
+    await sending;
+    await vi.waitFor(() => expect(cardsOf(fx, "reply").at(-1)?.text).toBe("短轮次的回答"));
+    expect(sentTexts(fx).filter((t) => t.includes("已完成"))).toHaveLength(1);
+    // 之后不会对同一轮再提醒一次。
+    fx.orca.emit();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sentTexts(fx).filter((t) => t.includes("已完成"))).toHaveLength(1);
+    expect(fx.session.liveReplies.isBusy(fx.session.currentScope())).toBe(false);
   });
 });

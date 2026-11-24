@@ -34,13 +34,17 @@ export interface WorkspaceSummary {
 
 export type SendResult =
   | { ok: true }
-  /** 确定没有送达：CLI 明确拒绝或请求没有发出。可以重试。 */
+  /**
+   * 确定没有送达：CLI 明确拒绝或请求没有发出。可以重试。
+   * 只有 `prompt_blocked` 特殊：Orca 是先写文本、再在发 Enter 前检查的，所以被拒时文本可能已经
+   * 进了输入框，只是没有提交（`terminal-agent-prompt.ts:125,167`）。它不开新轮次，但不保证输入框是空的。
+   */
   | { ok: false; reason: "not_connected" | "not_found" | "prompt_blocked" | "rejected"; detail?: string }
   /** 不能证明没有送达：超时、传输中断、输出无法解析、runtime_timeout。不得自动重发。 */
   | { ok: false; reason: "unknown"; detail?: string };
 
 /** 键名白名单是信任边界：卡片 value 里的键名由 channel.ts 按这张表校验，不接受任意字节。 */
-export const TERMINAL_KEYS = ["enter", "esc", "ctrl_c", "up", "down", "tab", "1", "2", "3", "4", "y", "n"] as const;
+export const TERMINAL_KEYS = ["enter", "esc", "up", "down", "tab", "1", "2", "3", "4", "y", "n"] as const;
 export type TerminalKey = (typeof TERMINAL_KEYS)[number];
 
 export interface StatusChange { key: string; previous: TerminalSummary | null; next: TerminalSummary | null; worktreeId: string }
@@ -81,8 +85,8 @@ export interface OrcaPort {
   readTranscript(sessionId: string, limit: number): Promise<TranscriptEntry[]>;
   onChange(handler: (change: StatusChange) => void): () => void;
   /**
-   * 每个轮询周期调用一次（失败的轮询也算），先于这个周期的变化事件。
-   * 回复卡读画面、等最终正文的回填都按它计数。
+   * 每个**成功的**轮询周期调用一次，先于这个周期的变化事件（失败的轮询不调用：
+   * 回复卡读画面、等最终正文的回填、以及中断之后的核对都按它计数，把失败的轮询算进去会提前收尾）。
    */
   onPoll(handler: () => void): () => void;
   listInstalledAgents(): Promise<Array<{ id: string; name: string }>>;
@@ -141,14 +145,21 @@ export interface LiveReplies {
   bind(scope: BindingScope | null): void;
   /** 终端有 agent，且正在 working，或本进程刚发出、快照还没观察到。waiting、blocked 不算忙。 */
   isBusy(scope: BindingScope | null): boolean;
-  /** 本进程对绑定终端发送成功之后调用。 */
+  /** 调用 CLI 发送**之前**登记这条消息：orca.send 返回前会先轮询一次，回来再登记就晚了。 */
   markSent(scope: BindingScope): void;
+  /** 撤销 markSent：这次发送确定没送达（含 prompt_blocked），不会开新轮次。unknown 不撤销。 */
+  unmarkSent(scope: BindingScope): void;
   /** 绑定终端的那一行变了；next 为 null 表示行消失。别的终端的变化被忽略。 */
   apply(change: StatusChange): void;
   /** 每个轮询周期一次：读画面，推进最终正文的等待。 */
   poll(): Promise<void>;
   /** 需要处理卡上刚收到一次点击：给那张卡的按钮换一组 value。 */
   rotateKeys(scope: BindingScope): void;
+  /**
+   * 按下键之后重新读终端画面，用新的 seq 和新画面更新需要处理卡；返回的 Promise 在写完卡之后
+   * （或超时/过期/被换掉时）完成。session 在卡片回调里 await 它。
+   */
+  refreshAttention(scope: BindingScope): Promise<void>;
   close(): void;
 }
 
@@ -197,6 +208,11 @@ export interface PersistedState {
    * Orca 没有“队列”这个概念，所以队列由本进程管理并持久化。
    */
   queue: Record<string, QueuedMessage[]>;
+  /**
+   * 已经从队首取出、正在发送、结果还没落盘的那一条，按 paneKey 分组。
+   * 发送前先把它移出 queue 并落盘：进程在这里退出，重启后才不会把同一条再发一遍。
+   */
+  inFlight: Record<string, QueuedMessage>;
   /**
    * 终端忙时新消息怎么处理。steer：直接发送；interrupt：先发 Esc 再发；
    * queue：等本轮结束后再发。持久化，重启后保持用户的选择。
@@ -289,6 +305,7 @@ export function emptyState(): PersistedState {
     deliveries: {},
     notified: [],
     queue: {},
+    inFlight: {},
     sendBehavior: "queue",
     shellJobs: [],
     shellPending: null,
@@ -435,10 +452,12 @@ export interface SessionController {
    * Orca 还没有一份成功的快照时什么都不做，下一次轮询再试；只真正执行一次。
    */
   startup(): Promise<void>;
-  /** 轮次结束时推进队列：一次只发一条。 */
-  flushQueue(paneKey: string): void;
+  /**
+   * 每个成功的轮询周期调用一次：绑定终端空闲（不忙、state 为 done）且队列非空时推进一次。
+   * 切走再切回、核对失败、队首被拒之后，队列靠它自己继续走。
+   */
+  pumpQueue(): void;
   currentScope(): BindingScope | null;
-  isCurrentScope(scope: BindingScope): boolean;
   /** 绑定终端的 paneKey，不看是否正在切换。通知用它判断一个终端是不是绑定的那个。 */
   boundPaneKey(): string | null;
   /** 绑定所在的聊天；所有者还没跟机器人说过话时为 null。未绑定终端的提醒发到这里。 */

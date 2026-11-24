@@ -66,15 +66,14 @@ function makeFakeSdk(): FakeSdk {
 }
 
 function makeSession(over: Partial<SessionController> = {}): SessionController {
-  const liveReplies: LiveReplies = { bind() {}, isBusy: () => false, markSent() {}, apply() {}, poll: async () => {}, rotateKeys() {}, close() {} };
+  const liveReplies: LiveReplies = { bind() {}, isBusy: () => false, markSent() {}, unmarkSent() {}, apply() {}, poll: async () => {}, rotateKeys() {}, refreshAttention: async () => {}, close() {} };
   return {
     liveReplies,
     handleText: vi.fn().mockResolvedValue(undefined),
     handleCardAction: vi.fn().mockResolvedValue({ toast: { type: "success", content: "ok" } }),
     startup: vi.fn().mockResolvedValue(undefined),
-    flushQueue() {},
+    pumpQueue() {},
     currentScope: (): BindingScope | null => null,
-    isCurrentScope: () => false,
     boundPaneKey: () => null,
     boundChatId: () => null,
     markNotified: vi.fn().mockResolvedValue(true),
@@ -278,7 +277,6 @@ describe("cardAction 监听", () => {
     // 键名在白名单里就放行；value 里多出来的 seq（每次点击后都会变）被丢掉，不进契约。
     VALID_KEY,
     { ...VALID_KEY, seq: 3 },
-    { ...VALID_KEY, key: "ctrl_c" },
     ...MANAGE_ACTIONS,
   ])("parses local navigation values: %j", async (action) => {
     const { feishu, fake } = setup();
@@ -322,6 +320,7 @@ describe("cardAction 监听", () => {
       { action: "page_agents", page: "x", pickerRevision: 1 },
       // 键名是信任边界：白名单外的键名、任意字节都不放行。
       { ...VALID_KEY, key: "q" },
+      { ...VALID_KEY, key: "ctrl_c" },
       { ...VALID_KEY, key: "\x03" },
       { ...VALID_KEY, key: " " },
       { ...VALID_KEY, key: "DOWN" },

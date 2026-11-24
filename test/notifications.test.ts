@@ -16,12 +16,14 @@ function setup(boundPaneKey: string | null = PANE) {
   const apply = vi.fn();
   const poll = vi.fn(async () => {});
   const startup = vi.fn(async () => {});
+  const pumpQueue = vi.fn();
   let session: SessionController | null = {
     boundPaneKey: () => boundPaneKey,
     boundChatId: () => "chat-1",
     markNotified: async (key: string) => { if (notified.has(key)) return false; notified.add(key); return true; },
     liveReplies: { apply, poll },
     startup,
+    pumpQueue,
   } as unknown as SessionController;
   const feishu = {
     sendText: vi.fn(async () => {}),
@@ -30,7 +32,7 @@ function setup(boundPaneKey: string | null = PANE) {
   };
   const cards = { terminalEvent: (input: Record<string, unknown>) => ({ kind: "terminalEvent", ...input }) } as unknown as CardBuilders;
   const stop = registerNotifications(orca, { session: () => session, feishu, cards } satisfies NotificationDeps);
-  return { orca, feishu, apply, poll, startup, stop, notified, setSession: (s: SessionController | null) => { session = s; } };
+  return { orca, feishu, apply, poll, startup, pumpQueue, stop, notified, setSession: (s: SessionController | null) => { session = s; } };
 }
 
 describe("registerNotifications: 未绑定终端", () => {
@@ -93,17 +95,19 @@ describe("registerNotifications: 绑定终端与轮询", () => {
     t.stop();
   });
 
-  it("每个轮询周期调用一次 live-replies.poll 和 session.startup；取消订阅后不再收到", async () => {
+  it("每个轮询周期调用一次 live-replies.poll、session.startup 与 session.pumpQueue；取消订阅后不再收到", async () => {
     const t = setup();
     t.orca.emit();
     expect(t.poll).toHaveBeenCalledTimes(1);
     expect(t.startup).toHaveBeenCalledTimes(1);
+    expect(t.pumpQueue).toHaveBeenCalledTimes(1);
     t.stop();
     t.orca.emit();
     t.orca.setRow(other("done", 100));
     await flush();
     expect(t.poll).toHaveBeenCalledTimes(1);
     expect(t.startup).toHaveBeenCalledTimes(1);
+    expect(t.pumpQueue).toHaveBeenCalledTimes(1);
     expect(t.feishu.sendCard).not.toHaveBeenCalled();
   });
 

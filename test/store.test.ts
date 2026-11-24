@@ -53,6 +53,13 @@ describe("createFileStore", () => {
     expect(await store.load()).toEqual(s);
   });
 
+  it("loads a version 2 file that predates inFlight", async () => {
+    const p = await tmpFile("no-inflight.json");
+    const { inFlight: _omit, ...rest } = emptyState();
+    await fs.writeFile(p, JSON.stringify(rest), "utf8");
+    expect(await createFileStore(p).load()).toEqual(emptyState());
+  });
+
   it("throws StoreCorruptError on invalid JSON", async () => {
     const p = await tmpFile("bad.json");
     await fs.writeFile(p, "{not json", "utf8");
@@ -73,7 +80,7 @@ describe("createFileStore", () => {
     await expect(createFileStore(p2).load()).rejects.toBeInstanceOf(StoreCorruptError);
   });
 
-  it("refuses a version 1 (Paseo) state file instead of migrating or overwriting it", async () => {
+  it("refuses a version 1 state file instead of migrating or overwriting it", async () => {
     const p = await tmpFile("v1.json");
     const v1 = JSON.stringify({
       version: 1, binding: { chatId: "c", openId: "o", agentId: "a", bindingRevision: 1, pickerMessageId: null, pickerRevision: 1 },

@@ -38,6 +38,8 @@ export function registerNotifications(orca: OrcaPort, deps: NotificationDeps): (
     // startup() 只在 Orca 有了第一份成功快照之后才真正执行一次。
     void session.startup().catch((err: unknown) => logError("notifications.startup.failed", err));
     void session.liveReplies.poll().catch((err: unknown) => logError("notifications.poll.failed", err));
+    // 绑定终端空闲且队列非空时推进一次：切走再切回、核对失败之后队列靠这一步继续走。
+    try { session.pumpQueue(); } catch (err) { logError("notifications.pump.failed", err); }
   });
   return () => {
     offChange();

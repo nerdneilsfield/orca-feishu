@@ -14,8 +14,9 @@ export const WORKTREE = "r1::/tmp/proj";
 export const PANE = "tab-1:leaf-1";
 export const HANDLE = "term_1";
 export const REF: TerminalRef = { worktreeId: WORKTREE, paneKey: PANE, handle: HANDLE };
-/** 快照里 stateStartedAt 的基准：一个远在将来的 epoch 毫秒，保证比测试里的“现在”晚。 */
-export const T0 = 3_000_000_000_000;
+/** 快照里 stateStartedAt 的基准：一个比测试里的“现在”早的 epoch 毫秒。
+ *  要比本进程的 sentAt（发送那一刻的墙钟）早，否则“这次发送已经被观察到”的判断会被 T0 顶翻。 */
+export const T0 = Date.now() - 600_000;
 
 export function terminal(over: Partial<TerminalSummary> & { paneKey: string }): TerminalSummary {
   return {
@@ -76,6 +77,8 @@ export class FakeOrca implements OrcaPort {
   /** 设置后 send / listTerminals 先等它。 */
   sendGate: Promise<void> | null = null;
   listGate: Promise<void> | null = null;
+  /** 设置后 closeTerminal 先等它：用来把一次关闭按在“等待中”。 */
+  closeGate: Promise<void> | null = null;
 
   // ---- 管理类调用：记录 + 可脚本化的结果（"throw" 表示 CLI 报错）----
   created: string[] = [];
@@ -147,11 +150,16 @@ export class FakeOrca implements OrcaPort {
   async send(ref: TerminalRef, text: string): Promise<SendResult> {
     this.sends.push({ ref: { ...ref }, text });
     if (this.sendGate) await this.sendGate;
-    return this.sendResults.shift() ?? { ok: true };
+    const result = this.sendResults.shift() ?? { ok: true };
+    // 真实适配层的 send 在返回前会立即轮询一次；替身也推一个周期。
+    this.emit();
+    return result;
   }
   async sendKey(ref: TerminalRef, key: TerminalKey): Promise<SendResult> {
     this.keys.push({ ref: { ...ref }, key });
-    return this.keyResults.shift() ?? { ok: true };
+    const result = this.keyResults.shift() ?? { ok: true };
+    this.emit();
+    return result;
   }
   async readScreen(_handle: string, maxLines: number): Promise<string[]> {
     this.screenCalls++;
@@ -199,6 +207,7 @@ export class FakeOrca implements OrcaPort {
   }
   async closeTerminal(handle: string): Promise<{ ok: true } | { ok: false; reason: "not_found" | "still_running" | "failed"; detail: string }> {
     this.closed.push(handle);
+    if (this.closeGate) await this.closeGate;
     const result = this.closeResults.shift() ?? { ok: true };
     if (!result.ok) return result;
     // 关掉之后适配层会立即轮询：agent 行消失，terminal list 里也没有了。

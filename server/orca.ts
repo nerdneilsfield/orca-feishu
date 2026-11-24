@@ -33,16 +33,36 @@ const WRITE_TIMEOUT_MS = 60_000;
 const PS_LIMIT = 100_000;
 const SPAWN_ERRORS = new Set(["ENOENT", "EACCES"]);
 
+/**
+ * CLI 从环境里读“连哪个 Orca”的变量；本项目只连本机运行时，这些继承来的值必须摘掉，
+ * 否则会连到别的 Orca。清单取自 Orca 源码
+ * `src/main/ipc/pty/host-env/inherited-orca-identity-env.ts` 的 REMOTE_RUNTIME_SELECTOR_ENV_KEYS
+ * （`src/cli/runtime/client.ts:76-77` 读 ORCA_PAIRING_CODE / ORCA_REMOTE_PAIRING / ORCA_ENVIRONMENT）。
+ */
+const RUNTIME_SELECTOR_ENV_KEYS = ["ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE", "ORCA_REMOTE_PAIRING"] as const;
+
+/** 子进程环境：本进程的环境减掉运行期选择变量。 */
+export function orcaChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const child = { ...env };
+  for (const key of RUNTIME_SELECTOR_ENV_KEYS) delete child[key];
+  return child;
+}
+
 function defaultExec(cli: string): Exec {
   return (args, timeoutMs) =>
     new Promise((resolve) => {
-      execFile(cli, args, { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, encoding: "utf8" }, (err, stdout, stderr) => {
-        if (!err) return resolve({ stdout, stderr });
-        const e = err as NodeJS.ErrnoException & { killed?: boolean };
-        // 非零退出码时 code 是数字；起不来的进程 code 是 "ENOENT" 之类的字符串。
-        const failure = typeof e.code === "string" && SPAWN_ERRORS.has(e.code) ? "spawn" : e.killed ? "timeout" : "other";
-        resolve({ stdout, stderr, failure });
-      });
+      execFile(
+        cli,
+        args,
+        { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, encoding: "utf8", env: orcaChildEnv(process.env) },
+        (err, stdout, stderr) => {
+          if (!err) return resolve({ stdout, stderr });
+          const e = err as NodeJS.ErrnoException & { killed?: boolean };
+          // 非零退出码时 code 是数字；起不来的进程 code 是 "ENOENT" 之类的字符串。
+          const failure = typeof e.code === "string" && SPAWN_ERRORS.has(e.code) ? "spawn" : e.killed ? "timeout" : "other";
+          resolve({ stdout, stderr, failure });
+        },
+      );
     });
 }
 
@@ -80,12 +100,25 @@ const NOT_FOUND_CODES = new Set([
   "terminal_exited",
 ]);
 
+// 传输类错误码：请求根本没到达运行时。清单取自 Orca 源码
+// `src/cli/runtime/connection/transport.ts`（runtime_unavailable、runtime_access_denied）。
+// 还要 CLI 明确报告 requestSent:false：runtime_unavailable 也可能是“连上之后断开”，那时请求
+// 已经发出去了，重试会重复送达。runtime_timeout、invalid_runtime_response 同样归 unknown。
+const TRANSPORT_CODES = new Set(["runtime_unavailable", "runtime_access_denied"]);
+
 const KEY_BYTES: Record<TerminalKey, string> = {
-  enter: "\r", esc: "\x1b", ctrl_c: "\x03", up: "\x1b[A", down: "\x1b[B", tab: "\t",
+  enter: "\r", esc: "\x1b", up: "\x1b[A", down: "\x1b[B", tab: "\t",
   "1": "1", "2": "2", "3": "3", "4": "4", y: "y", n: "n",
 };
 
 const AGENT_STATES = ["working", "waiting", "blocked", "done"] as const satisfies readonly AgentState[];
+/**
+ * Chat 会话也在 agents[] 里。它的 address 是 `orca_session_id:<id>`；`structuredHost` 为 'held'
+ * 时没有 structuredHostOwned 可以过滤（`src/shared/agent-hook-listener/listener-event.ts:81,91`、
+ * `src/main/runtime/workspaces/process-listing/runtime-worktree-agent-rows.ts:39-46`）。
+ * 终端 agent 的 address 是终端句柄，形如 `term_<uuid>`；不带这个前缀的行一律滤掉。
+ */
+const TERMINAL_ADDRESS_PREFIX = "term_";
 const gateSchema = z.looseObject({ paneKey: z.string().optional(), structuredHostOwned: z.boolean().optional() });
 const nullableString = z.string().nullish();
 const agentRowSchema = z.looseObject({
@@ -238,7 +271,6 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     } catch (err) {
       if (pollOk) logError("orca.poll.failed", err);
       pollOk = false;
-      notifyPoll();
       return;
     }
     const next = new Map<string, Entry>();
@@ -248,9 +280,11 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
         const agents: TerminalSummary[] = [];
         for (const raw of w.agents) {
           const gate = gateSchema.parse(raw);
-          // Chat 会话也在 agents[] 里；只留终端 agent 行。
+          // Chat 会话也在 agents[] 里；只留终端 agent 行（见 TERMINAL_ADDRESS_PREFIX）。
           if (gate.structuredHostOwned === true || !gate.paneKey) continue;
-          const summary = toSummary(agentRowSchema.parse(raw));
+          const row = agentRowSchema.parse(raw);
+          if (row.address && !row.address.startsWith(TERMINAL_ADDRESS_PREFIX)) continue;
+          const summary = toSummary(row);
           agents.push(summary);
           next.set(summary.paneKey, { worktreeId: w.worktreeId, summary });
         }
@@ -262,7 +296,6 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     } catch (err) {
       if (pollOk) logError("orca.poll.failed", err);
       pollOk = false;
-      notifyPoll();
       return;
     }
     for (const key of handleByPane.keys()) if (!next.has(key)) handleByPane.delete(key);
@@ -321,9 +354,12 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     }
     if (c.kind === "spawn") return { ok: false, reason: "not_connected", detail: c.message };
     if (c.kind !== "cli") return { ok: false, reason: "unknown", detail: c.message };
-    if (c.requestSent === false) return { ok: false, reason: "not_connected", detail: c.message };
+    // 只有“传输层报告请求没发出去”才算确定没送达。单看 requestSent 不够：invalid_argument
+    // （本地 RPC 字节上限，`transport.ts:249-254`）也带 requestSent:false，但那是本地拒绝，重试无用。
+    if (c.requestSent === false && TRANSPORT_CODES.has(c.code)) return { ok: false, reason: "not_connected", detail: c.message };
     if (c.code === "agent_prompt_blocked") return { ok: false, reason: "prompt_blocked", detail: c.message };
     if (NOT_FOUND_CODES.has(c.code)) return { ok: false, reason: "not_found", detail: c.message };
+    if (c.code === "invalid_argument") return { ok: false, reason: "rejected", detail: c.message };
     // 包括 runtime_timeout：请求发出后超时，不能证明没有送达。
     return { ok: false, reason: "unknown", detail: `${c.code}: ${c.message}` };
   }
@@ -378,6 +414,9 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
       await pollOnce();
       const row = entries?.get(ref.paneKey);
       if (row) return row.summary;
+      // 快照里没有这个 paneKey：worktree 也不在快照里，说明它已经被删掉，终端一定不存在。
+      // 这时不能去 terminal list（它对已删除的 worktree 会抛错），直接判定不存在。
+      if (pollOk && !workspaces.some((w) => w.id === ref.worktreeId)) return null;
       const shell = (await fillHandles(ref.worktreeId)).find((t) => `${t.tabId}:${t.leafId}` === ref.paneKey);
       return shell ? shellSummary(ref.paneKey, shell.handle, shell.title) : null;
     },

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { createOrcaPort } from "../server/orca.js";
+import { createOrcaPort, orcaChildEnv } from "../server/orca.js";
 import type { Exec, ExecResult } from "../server/orca.js";
 import type { StatusChange, TerminalRef } from "../server/contracts.js";
 
@@ -71,8 +71,10 @@ describe("快照解析", () => {
   it("滤掉 Chat 行；缺 address 的行不使解析失败，句柄用 terminal list 补上", async () => {
     const chat = { paneKey: undefined, address: "orca_session_id:abc", structuredHostOwned: true, state: "working" };
     const chatWithPane = { ...chat, paneKey: "t:chat" };
+    // 空闲 Chat 会话：structuredHost 为 held，没有 structuredHostOwned，但 address 是会话地址。
+    const heldChat = { paneKey: "t:held-chat", address: "orca_session_id:def", state: "done", stateStartedAt: 1 };
     const { port } = harness(
-      [ps("ps-working", (a) => [chat, chatWithPane, { ...a[0], address: undefined }])],
+      [ps("ps-working", (a) => [chat, chatWithPane, heldChat, { ...a[0], address: undefined }])],
       (args) => (args[0] === "terminal" && args[1] === "list" ? out(fixture("terminal-list")) : { stdout: "", stderr: "", failure: "other" }),
     );
     await port.start();
@@ -141,7 +143,7 @@ describe("事件", () => {
     await port.close();
   });
 
-  it("onPoll 每个轮询周期调用一次（失败的轮询也算），先于这个周期的变化事件", async () => {
+  it("onPoll 只在成功的轮询周期调用，先于这个周期的变化事件；失败的轮询不计数", async () => {
     const { port } = harness([
       ps("ps-idle"), // 基线
       working(), // done -> working
@@ -155,10 +157,11 @@ describe("事件", () => {
     expect(log).toEqual(["poll"]);
     await port.getTerminalFresh(REF);
     expect(log).toEqual(["poll", "poll", "change"]);
+    // 失败的轮询不触发 onPoll：回复卡的收尾计数、中断核对都不能被失败周期推着走。
     await port.getTerminalFresh(REF).catch(() => undefined);
-    expect(log).toEqual(["poll", "poll", "change", "poll"]);
+    expect(log).toEqual(["poll", "poll", "change"]);
     await port.getTerminalFresh(REF);
-    expect(log).toEqual(["poll", "poll", "change", "poll", "poll", "change"]);
+    expect(log).toEqual(["poll", "poll", "change", "poll", "change"]);
     await port.close();
   });
 
@@ -210,9 +213,13 @@ describe("send", () => {
     expect((await sendWith(out(fixture("send-not-writable")))).result).toMatchObject({ ok: false, reason: "not_found" });
   });
 
-  it("CLI 不存在或报告请求未发出 -> not_connected", async () => {
+  it("CLI 不存在 -> not_connected；本地拒绝（例如 RPC 字节上限）-> rejected", async () => {
     expect((await sendWith({ stdout: "", stderr: "spawn orca-ide ENOENT", failure: "spawn" })).result).toMatchObject({ ok: false, reason: "not_connected" });
+    // requestSent:false 单独不够：invalid_argument 是本地的字节上限拒绝，重试也不会变（`transport.ts:249-254`）。
     expect((await sendWith(cliError("invalid_argument", "too big", { effectsApplied: false, requestSent: false }))).result)
+      .toMatchObject({ ok: false, reason: "rejected" });
+    // 传输层报告请求没发出去：确定没送达，可以重试。
+    expect((await sendWith(cliError("runtime_unavailable", "no transport", { requestSent: false }))).result)
       .toMatchObject({ ok: false, reason: "not_connected" });
   });
 
@@ -308,5 +315,29 @@ describe("其余调用", () => {
     const status = await port.readStatus();
     expect(status).toMatchObject({ orca: { appVersion: "1.4.268", runtimeState: "ready" }, orcaError: null, pollOk: true });
     await port.close();
+  });
+});
+
+describe("getTerminalFresh 与子进程环境", () => {
+  it("worktree 已从快照里消失：直接判终端不存在，不再调 terminal list（对已删除的 worktree 会抛错）", async () => {
+    const gone = "deadbeef-0000-0000-0000-000000000000::/tmp/gone";
+    const { port, calls } = harness([ps("ps-idle")], (args) => {
+      if (args[0] === "terminal" && args[1] === "list") throw new Error("worktree not found");
+      return { stdout: "", stderr: "", failure: "other" };
+    });
+    await port.start();
+    expect(await port.getTerminalFresh({ worktreeId: gone, paneKey: "tab-x:leaf-x", handle: "term_x" })).toBeNull();
+    expect(calls.some((a) => a[0] === "terminal" && a[1] === "list")).toBe(false);
+    await port.close();
+  });
+
+  it("子进程环境里摘掉选择运行时的变量，只连本机", () => {
+    const child = orcaChildEnv({
+      PATH: "/bin",
+      ORCA_ENVIRONMENT: "corp",
+      ORCA_PAIRING_CODE: "orca://pair?code=x",
+      ORCA_REMOTE_PAIRING: "orca://pair?code=y",
+    });
+    expect(child).toEqual({ PATH: "/bin" });
   });
 });

@@ -525,7 +525,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         body: {
           elements: [
             md(`**${displayTitle(terminal.title, "当前终端")}**\n${terminalMeta(terminal)}`),
-            ...(expired ? [md("提示已经变化，这张卡上的按键不能再用了。请看最新的卡。")] : [md("终端在等人操作。按键会原样发到终端，先看清下面的画面再按：")]),
+            ...(expired ? [md("提示已经变化，这张卡上的按键不能再用了。请看最新的卡。")] : [md("终端在等人操作。按键会原样发到终端，先看清下面的画面再按；每按一次等卡片刷新后再按下一次：")]),
             screenBlock(screen, "（没有读到画面）"),
             ...(expired ? [] : actionRows(keyButtons)),
           ],
@@ -554,5 +554,5 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
 
 const KEY_LABEL: Record<(typeof TERMINAL_KEYS)[number], string> = {
   "1": "1", "2": "2", "3": "3", "4": "4",
-  up: "↑", down: "↓", tab: "Tab", enter: "Enter", esc: "Esc", y: "y", n: "n", ctrl_c: "Ctrl-C",
+  up: "↑", down: "↓", tab: "Tab", enter: "Enter", esc: "Esc", y: "y", n: "n",
 };

@@ -385,15 +385,21 @@ export function createLiveReplies(deps: {
 
   // ---- 需要处理卡 ----
 
-  function writeAttention(card: Attention): void {
+  function writeAttention(card: Attention): Promise<void> {
     // 串行，并且画的是执行时的状态：换号和过期撞在一起时，最后落到飞书的是过期的那张。
-    attentionWrite = attentionWrite.then(async () => {
-      if (closed) return;
-      const sent = await bounded(feishu.updateCard(card.messageId!, cards.attention({
-        terminal: card.terminal, screen: card.screen, expired: card.expired, seq: card.seq,
-      })));
-      if (sent instanceof WriteTimeout) logError("live.attention.update.timed_out", sent, { messageId: card.messageId });
-    }).catch((err: unknown) => logError("live.attention.update.failed", err, { messageId: card.messageId ?? undefined }));
+    const run = attentionWrite.then(async () => {
+      if (closed || card.messageId === null) return;
+      try {
+        const sent = await bounded(feishu.updateCard(card.messageId, cards.attention({
+          terminal: card.terminal, screen: card.screen, expired: card.expired, seq: card.seq,
+        })));
+        if (sent instanceof WriteTimeout) logError("live.attention.update.timed_out", sent, { messageId: card.messageId });
+      } catch (err) {
+        logError("live.attention.update.failed", err, { messageId: card.messageId });
+      }
+    });
+    attentionWrite = run.catch(() => undefined);
+    return run;
   }
 
   function expireAttention(): void {
@@ -465,6 +471,12 @@ export function createLiveReplies(deps: {
       unobserved = 0;
     },
 
+    unmarkSent(s) {
+      if (closed || !scope || scope.paneKey !== s.paneKey) return;
+      sentAt = null;
+      unobserved = 0;
+    },
+
     apply(change) {
       const s = scope;
       if (closed || !s || change.key !== s.paneKey) return;
@@ -484,6 +496,10 @@ export function createLiveReplies(deps: {
       if (turnEnded(previous, next, hadSent)) {
         // 上一轮还在等回填：先按已有的内容收尾，不让它把这一轮的正文算进去。
         settleFinalWait(null);
+        // 这一轮结束了：sentAt 不能留着，否则 isBusy 一直是真，队列推不动，
+        // 5 个周期后又会对同一轮再发一次“已完成”。
+        sentAt = null;
+        unobserved = 0;
         endTurn(next!, inTurn);
         return;
       }
@@ -529,6 +545,24 @@ export function createLiveReplies(deps: {
       if (closed || !scope || scope.paneKey !== s.paneKey || !card || card.expired || card.messageId === null) return;
       card.seq += 1;
       writeAttention(card);
+    },
+
+    /** 按下键之后重读画面，用新的 seq 和新画面更新卡片；写卡完成后才返回。 */
+    async refreshAttention(s) {
+      const card = attention;
+      if (closed || !scope || scope.paneKey !== s.paneKey || !card || card.expired || card.messageId === null) return;
+      const v = version;
+      let screen: string[];
+      try {
+        screen = await orca.readScreen(s.handle, SCREEN_LINES);
+      } catch (err) {
+        logError("live.screen.failed", err, { paneKey: idHint(s.paneKey) });
+        return;
+      }
+      if (!valid(v) || attention !== card || card.expired) return;
+      card.screen = screen;
+      card.seq += 1;
+      await writeAttention(card);
     },
 
     close() {

@@ -247,6 +247,25 @@ describe("live replies: 忙闲", () => {
     expect(t.live.isBusy(scope)).toBe(true);
     t.live.close();
   });
+
+  it("unmarkSent 撤销登记：确定没送达之后不再算忙", async () => {
+    const t = setup(done("OLD", 5_000));
+    t.live.markSent(scope);
+    expect(t.live.isBusy(scope)).toBe(true);
+    t.live.unmarkSent(scope);
+    expect(t.live.isBusy(scope)).toBe(false);
+    t.live.close();
+  });
+
+  it("轮次结束（done 的时间变了）时立刻清掉 sentAt：isBusy 变假，队列不再被拦住", async () => {
+    const t = setup(done("OLD", 5_000));
+    t.live.markSent(scope);
+    // 新的时间仍早于 sentAt（快照比墙钟慢），所以只能靠“轮次结束”这一步清。
+    await cycle(t, done("SHORT", 4_000));
+    expect(t.live.isBusy(scope)).toBe(false);
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    t.live.close();
+  });
 });
 
 describe("live replies: 需要处理卡", () => {
@@ -276,6 +295,25 @@ describe("live replies: 需要处理卡", () => {
     const before = t.feishu.updateCard.mock.calls.length;
     t.live.rotateKeys(scope);
     for (let i = 0; i < 3; i++) await cycle(t);
+    expect(t.feishu.updateCard.mock.calls.length).toBe(before);
+    t.live.close();
+  });
+
+  it("按下键之后重读画面：卡片换成新的 seq 和新画面，await 到写完为止", async () => {
+    const t = setup(done("OLD", 5_000));
+    await cycle(t, prompt("waiting"));
+    await vi.waitFor(() => expect(t.feishu.sendCard).toHaveBeenCalledTimes(1));
+    t.orca.screen = ["❯ 2. green", "moved down"];
+    await t.live.refreshAttention(scope);
+    expect(t.feishu.updateCard).toHaveBeenCalledTimes(1);
+    expect(t.lastCard()).toContain("2. green");
+    expect(t.lastCard()).toContain("moved down");
+    expect(t.lastCard()).toContain('"seq":1');
+    // 过期之后不再刷新。
+    await cycle(t, terminal({ paneKey: PANE, state: "working", stateStartedAt: NOW + 60 }));
+    await vi.waitFor(() => expect(t.lastCard()).toContain("已过期"));
+    const before = t.feishu.updateCard.mock.calls.length;
+    await t.live.refreshAttention(scope);
     expect(t.feishu.updateCard.mock.calls.length).toBe(before);
     t.live.close();
   });

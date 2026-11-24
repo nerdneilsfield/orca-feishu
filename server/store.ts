@@ -53,11 +53,13 @@ const pendingShellSchema = z.object({
   at: z.number(),
 });
 
-// 版本 1 属于 Paseo 版：绑定对象和状态文件路径都变了，不做迁移。
+// 版本 1 的状态文件属于另一个宿主：绑定对象和状态文件路径都变了，不做迁移。
 const stateSchema = z.object({
   version: z.literal(2),
   binding: bindingSchema.nullable(),
   queue: z.record(z.string(), z.array(queuedSchema)),
+  // 旧的状态文件没有这个字段；缺省就是空的，不算损坏。
+  inFlight: z.record(z.string(), queuedSchema).default({}),
   sendBehavior: z.enum(["steer", "interrupt", "queue"]),
   shellJobs: z.array(shellJobSchema),
   shellPending: pendingShellSchema.nullable(),
@@ -76,6 +78,7 @@ function trimState(state: PersistedState): PersistedState {
     version: 2,
     binding: state.binding,
     queue: state.queue,
+    inFlight: state.inFlight,
     sendBehavior: state.sendBehavior,
     shellJobs: state.shellJobs.slice(-SHELL_JOB_LIMIT),
     shellPending: state.shellPending,

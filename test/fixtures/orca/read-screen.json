@@ -1,0 +1,199 @@
+{
+  "id": "a2f1f472-1bea-4d66-80a7-4f41cac8fdb9",
+  "ok": true,
+  "result": {
+    "terminal": {
+      "handle": "term_e33376eb-fe5b-4cec-8684-2c320c647687",
+      "status": "running",
+      "tail": [
+        "  125 egg",
+        "  126 fish",
+        "  127 gate",
+        "  128 hat",
+        "  129 ink",
+        "  130 jar",
+        "  131 apple",
+        "  132 bird",
+        "  133 cat",
+        "  134 dog",
+        "  135 egg",
+        "  136 fish",
+        "  137 gate",
+        "  138 hat",
+        "  139 ink",
+        "  140 jar",
+        "  141 apple",
+        "  142 bird",
+        "  143 cat",
+        "  ⎿  Interrupted · What should Claude do instead?",
+        "❯ Use the AskUserQuestion tool to ask me which colour I prefer, with options red, green, blue. Wait for my answer, then",
+        "  reply with the chosen colour only.",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        " ☐ Colour",
+        "Which colour do you prefer?",
+        "❯ 1. red",
+        "     Red",
+        "  2. green",
+        "     Green",
+        "  3. blue",
+        "     Blue",
+        "  4. Type something.",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "  5. Chat about this",
+        "Enter to select · ↑/↓ to navigate · Esc to cancel"
+      ],
+      "truncated": false,
+      "limited": false,
+      "oldestCursor": "0",
+      "nextCursor": "1364",
+      "latestCursor": "1364",
+      "returnedLineCount": 35,
+      "tailRows": [
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 1
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 84
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 1
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        },
+        {
+          "wrapped": false,
+          "trailingSpaces": 0
+        }
+      ],
+      "source": "screen"
+    }
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

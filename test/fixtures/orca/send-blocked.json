@@ -1,0 +1,23 @@
+{
+  "id": "f51e21cc-b2b0-4dad-8726-269b8e963e36",
+  "ok": false,
+  "error": {
+    "code": "agent_prompt_blocked",
+    "message": "agent_prompt_blocked The agent is showing a permission or trust prompt; a person answers it with separate --text and --enter sends, and another agent never answers it. Terminal prompt request ID: 1998d1c7-6fbd-4bd0-88bc-74d59bcc4509. Re-issue the exact command with --retry-request 1998d1c7-6fbd-4bd0-88bc-74d59bcc4509 --wait-submit <seconds>; do not retry it without that ID.",
+    "data": {
+      "orchestrationRequestId": "1998d1c7-6fbd-4bd0-88bc-74d59bcc4509",
+      "originalCommand": [
+        "orca-ide",
+        "terminal",
+        "send",
+        "--terminal=term_e33376eb-fe5b-4cec-8684-2c320c647687",
+        "--text=x",
+        "--enter",
+        "--json"
+      ]
+    }
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

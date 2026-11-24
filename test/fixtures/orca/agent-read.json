@@ -1,0 +1,97 @@
+{
+  "id": "487f0176-437f-4c51-a50e-14357b0e9ed7",
+  "ok": true,
+  "result": {
+    "orcaSessionId": "64696f17-74c6-4234-b45f-c18d5e47fea5",
+    "kind": "terminal",
+    "agent": "claude",
+    "source": "transcript",
+    "entries": [
+      {
+        "kind": "message",
+        "role": "user",
+        "text": "--help reply with exactly the word ALPHA and nothing else"
+      },
+      {
+        "kind": "message",
+        "role": "assistant",
+        "text": "ALPHA"
+      },
+      {
+        "kind": "message",
+        "role": "user",
+        "text": "Run the bash command: sleep 25; echo T1-LONG. Then reply DONE-LONG."
+      },
+      {
+        "kind": "message",
+        "role": "assistant",
+        "text": "",
+        "tools": [
+          {
+            "name": "Bash"
+          }
+        ]
+      },
+      {
+        "kind": "message",
+        "role": "assistant",
+        "text": "",
+        "tools": [
+          {
+            "name": "Bash"
+          }
+        ]
+      },
+      {
+        "kind": "message",
+        "role": "assistant",
+        "text": "Waiting for the background command to finish."
+      },
+      {
+        "kind": "message",
+        "role": "assistant",
+        "text": "DONE-LONG"
+      },
+      {
+        "kind": "message",
+        "role": "user",
+        "text": "Without using any tools, write the numbers from 1 to 1500, one per line, each with a short English word after it. Do not stop early."
+      },
+      {
+        "kind": "message",
+        "role": "assistant",
+        "text": "1 apple\n2 bird\n3 cat\n4 dog\n5 egg\n6 fish\n7 gate\n8 hat\n9 ink\n10 jar\n11 apple\n12 bird\n13 cat\n14 dog\n15 egg\n16 fish\n17 gate\n18 hat\n19 ink\n20 jar\n21 apple\n22 bird\n23 cat\n24 dog\n25 egg\n26 fish\n27 gate\n28 ha ...(truncated in fixture)"
+      },
+      {
+        "kind": "message",
+        "role": "system",
+        "text": "Conversation interrupted"
+      },
+      {
+        "kind": "message",
+        "role": "user",
+        "text": "Use the AskUserQuestion tool to ask me which colour I prefer, with options red, green, blue. Wait for my answer, then reply with the chosen colour only."
+      },
+      {
+        "kind": "message",
+        "role": "assistant",
+        "text": "",
+        "tools": [
+          {
+            "name": "AskUserQuestion"
+          }
+        ]
+      },
+      {
+        "kind": "message",
+        "role": "assistant",
+        "text": "green"
+      }
+    ],
+    "limited": false,
+    "state": "done"
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

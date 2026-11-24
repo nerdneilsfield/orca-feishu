@@ -1,0 +1,57 @@
+{
+  "id": "212ff6a4-6429-4c08-8442-a0bd8d4f74c7",
+  "ok": true,
+  "result": {
+    "terminals": [
+      {
+        "handle": "term_e33376eb-fe5b-4cec-8684-2c320c647687",
+        "ptyId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo@@2697fe90",
+        "incarnationId": "de3a79cc-a6de-4ded-ba25-2105d35a3725",
+        "orphaned": false,
+        "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+        "worktreePath": "/tmp/orca-feishu-spike/repo",
+        "branch": "",
+        "tabId": "4fccc568-ada6-4537-9463-56d62622cf89",
+        "leafId": "8cec0b9f-2f97-4430-bf65-dcb3a684313c",
+        "title": "Help flag output ALPHA",
+        "connected": true,
+        "writable": true,
+        "lastOutputAt": 1795501871006,
+        "preview": "❯ Sautéed for 3s · done 1:31 AM",
+        "executionHostId": "local",
+        "agentIdentity": "claude"
+      },
+      {
+        "handle": "term_6592fa28-46b3-4cfd-8c29-9d0c1b6fe1a6",
+        "ptyId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo@@1f0aa307",
+        "incarnationId": "72b7161a-45d4-4e25-9a9e-aeb0ea47440e",
+        "orphaned": false,
+        "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+        "worktreePath": "/tmp/orca-feishu-spike/repo",
+        "branch": "",
+        "tabId": "51ad3ceb-5b3d-41d4-9252-9277b9343eec",
+        "leafId": "2b48cae7-15d3-4d17-b462-3e8e43395471",
+        "title": null,
+        "connected": true,
+        "writable": true,
+        "lastOutputAt": 1795501881248,
+        "preview": "zr <path>   - 移除目录\nzq <path>   - 查询路径 (不跳转)\nzl <path>   - 列出所有匹配路径\n💡 命令行编辑：Ctrl-X Ctrl-E（或 Esc-v）→ vim\nuser@host /tmp/orca-feishu-spike/repo master [?]\nΔ",
+        "executionHostId": "local"
+      }
+    ],
+    "hostScope": {
+      "hostIds": [
+        "local"
+      ],
+      "omittedHostIds": []
+    },
+    "topologyRevisions": {
+      "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo": 5
+    },
+    "totalCount": 2,
+    "truncated": false
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

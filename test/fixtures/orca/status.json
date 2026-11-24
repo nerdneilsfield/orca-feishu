@@ -1,0 +1,43 @@
+{
+  "id": "local-status",
+  "ok": true,
+  "result": {
+    "target": {
+      "kind": "local"
+    },
+    "app": {
+      "running": true,
+      "pid": 3756941,
+      "desktopWindowStatus": "blocked"
+    },
+    "runtime": {
+      "state": "ready",
+      "reachable": true,
+      "connectionState": "connected",
+      "runtimeId": "50182d69-8d57-4932-8263-8de740cde171",
+      "appVersion": "1.4.268",
+      "remoteUpdateSupport": {
+        "installMode": "unsupported-headless-serve",
+        "automatic": false,
+        "reason": "updater-unavailable"
+      },
+      "capabilities": [
+        "(omitted in fixture)"
+      ],
+      "degradations": [
+        {
+          "code": "browser_unavailable",
+          "capability": "browser.headless.v1",
+          "message": "Browser automation has no backend on this host. Install the Orca desktop app, or set ORCA_BROWSER_EXECUTABLE to a Chromium executable.",
+          "reason": "unconfigured"
+        }
+      ]
+    },
+    "graph": {
+      "state": "ready"
+    }
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

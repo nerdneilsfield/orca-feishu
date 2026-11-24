@@ -1,0 +1,103 @@
+{
+  "id": "bb8349b0-c734-450c-bb58-c525c458831e",
+  "ok": true,
+  "result": {
+    "worktrees": [
+      {
+        "workspaceKind": "git",
+        "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+        "repoId": "99c60c7b-83e5-44e5-970e-3d3714e59d93",
+        "hostId": "local",
+        "identity": {
+          "key": "wt2:local:26535feb-acd8-4b1f-a41b-ba4e4493df5d",
+          "executionHostId": "local",
+          "instanceId": "26535feb-acd8-4b1f-a41b-ba4e4493df5d"
+        },
+        "terminalPlatform": "linux",
+        "repo": "repo",
+        "path": "/tmp/orca-feishu-spike/repo",
+        "branch": "refs/heads/master",
+        "isArchived": false,
+        "isMainWorktree": true,
+        "hasHostSidebarActivity": true,
+        "defaultBranch": true,
+        "worktreeInstanceId": "26535feb-acd8-4b1f-a41b-ba4e4493df5d",
+        "parentWorktreeId": null,
+        "childWorktreeIds": [],
+        "workspaceLineage": null,
+        "displayName": "master",
+        "workspaceStatus": "in-progress",
+        "sortOrder": 1795500653434,
+        "lastActivityAt": 1795501760785,
+        "linkedIssue": null,
+        "linkedPR": null,
+        "linkedLinearIssue": null,
+        "linkedGitLabMR": null,
+        "linkedGitLabIssue": null,
+        "linkedItems": [],
+        "comment": "",
+        "isPinned": false,
+        "isActive": false,
+        "unread": false,
+        "liveTerminalCount": 1,
+        "hasAttachedPty": true,
+        "unverifiableTerminalCount": 0,
+        "lastOutputAt": 1795501764794,
+        "preview": "nswer flow using the AskUserQuestion tool\ncapability\nCompleted: Claude responded with \"SPIKE-TWO\" - appears to be a test response or identifier rather than the expected\ncolor selection interaction\nNext Steps: Session appears to be in testing/demonstration mode; no active development work in progress",
+        "status": "active",
+        "agents": [
+          {
+            "paneKey": "4fccc568-ada6-4537-9463-56d62622cf89:8cec0b9f-2f97-4430-bf65-dcb3a684313c",
+            "address": "term_e33376eb-fe5b-4cec-8684-2c320c647687",
+            "orcaSessionId": "64696f17-74c6-4234-b45f-c18d5e47fea5",
+            "parentPaneKey": null,
+            "state": "done",
+            "agentType": "claude",
+            "prompt": "",
+            "taskTitle": null,
+            "displayName": null,
+            "lastAssistantMessage": null,
+            "toolName": null,
+            "toolInput": null,
+            "interrupted": false,
+            "mainAgent": {
+              "state": "done",
+              "stateStartedAt": 1795501763941
+            },
+            "stateStartedAt": 1795501763941,
+            "updatedAt": 1795501763941,
+            "hasLivePty": true,
+            "programStatus": {
+              "state": "idle",
+              "observedAt": 1795501764353
+            }
+          }
+        ],
+        "sidebarStatus": "done",
+        "terminalVerdict": "live",
+        "environment": {
+          "id": "local",
+          "name": "local"
+        },
+        "parent": null,
+        "address": {
+          "environment": "local",
+          "worktree": "identity:wt2:local:26535feb-acd8-4b1f-a41b-ba4e4493df5d",
+          "line": "--environment local --worktree identity:wt2:local:26535feb-acd8-4b1f-a41b-ba4e4493df5d"
+        }
+      }
+    ],
+    "hostScope": {
+      "hostIds": [
+        "local"
+      ],
+      "omittedHostIds": []
+    },
+    "totalCount": 1,
+    "truncated": false,
+    "installationId": "fbc1cf78-5bc9-4cb9-a0f0-aa5b25235910"
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

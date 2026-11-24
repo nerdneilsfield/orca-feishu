@@ -1,0 +1,31 @@
+{
+  "id": "ed968286-54cb-4eaf-9de3-92403b109fb9",
+  "ok": true,
+  "result": {
+    "agents": [
+      {
+        "id": "claude",
+        "name": "Claude",
+        "default": false
+      },
+      {
+        "id": "claude-agent-teams",
+        "name": "Claude Agent Teams",
+        "default": false
+      },
+      {
+        "id": "codex",
+        "name": "Codex",
+        "default": false
+      },
+      {
+        "id": "opencode",
+        "name": "OpenCode",
+        "default": false
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "id": "a38711a2-d2c1-431f-a5cc-d3f7d3870cba",
+  "ok": true,
+  "result": {
+    "terminal": {
+      "processId": 697304,
+      "handle": "term_6592fa28-46b3-4cfd-8c29-9d0c1b6fe1a6",
+      "tabId": "51ad3ceb-5b3d-41d4-9252-9277b9343eec",
+      "paneKey": "51ad3ceb-5b3d-41d4-9252-9277b9343eec:2b48cae7-15d3-4d17-b462-3e8e43395471",
+      "ptyId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo@@1f0aa307",
+      "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+      "title": null,
+      "executionHostId": "local",
+      "incarnationId": "72b7161a-45d4-4e25-9a9e-aeb0ea47440e",
+      "hostPlatform": "linux",
+      "surface": "background",
+      "warning": "Terminal term_6592fa28-46b3-4cfd-8c29-9d0c1b6fe1a6 is running, but Orca could not make it discoverable. Run `orca terminal focus --terminal term_6592fa28-46b3-4cfd-8c29-9d0c1b6fe1a6` to reveal and focus it."
+    }
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

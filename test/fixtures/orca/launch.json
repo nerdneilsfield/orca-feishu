@@ -1,0 +1,22 @@
+{
+  "id": "5e71dc91-3db8-4255-b2ce-c6380ab6fc44",
+  "ok": true,
+  "result": {
+    "outcome": {
+      "kind": "terminal",
+      "handle": "term_e33376eb-fe5b-4cec-8684-2c320c647687",
+      "paneKey": "4fccc568-ada6-4537-9463-56d62622cf89:8cec0b9f-2f97-4430-bf65-dcb3a684313c"
+    },
+    "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+    "receipt": {
+      "mode": "terminal",
+      "preferred": "terminal",
+      "reason": "requested",
+      "detail": "Started a terminal agent, as requested."
+    },
+    "operationId": "1795501760737-7709d05280a845b786154acf27245964"
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

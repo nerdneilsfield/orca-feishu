@@ -1,0 +1,23 @@
+{
+  "id": "2f3af0d3-ae1b-4771-8cdd-e05b5e87a48f",
+  "ok": false,
+  "error": {
+    "code": "terminal_not_writable",
+    "message": "terminal_not_writable Terminal prompt request ID: 4776bc2d-3778-4207-ac42-1a0ec277ba86. Re-issue the exact command with --retry-request 4776bc2d-3778-4207-ac42-1a0ec277ba86 --wait-submit <seconds>; do not retry it without that ID.",
+    "data": {
+      "orchestrationRequestId": "4776bc2d-3778-4207-ac42-1a0ec277ba86",
+      "originalCommand": [
+        "orca-ide",
+        "terminal",
+        "send",
+        "--terminal=term_6592fa28-46b3-4cfd-8c29-9d0c1b6fe1a6",
+        "--text=x",
+        "--enter",
+        "--json"
+      ]
+    }
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

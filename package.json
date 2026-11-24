@@ -17,14 +17,14 @@
   },
   "dependencies": {
     "@getpaseo/client": "*",
-    "@larksuite/channel": "*"
+    "@larksuite/channel": "*",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@getpaseo/plugin": "*",
     "@getpaseo/protocol": "*",
     "@types/node": "^22.0.0",
     "typescript": "^5.9.3",
-    "vitest": "^3.2.0",
-    "zod": "^4.4.3"
+    "vitest": "^3.2.0"
   }
 }

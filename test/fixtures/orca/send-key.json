@@ -1,0 +1,14 @@
+{
+  "id": "47864859-5cde-4c23-83e9-49a1d52314bd",
+  "ok": true,
+  "result": {
+    "send": {
+      "handle": "term_e33376eb-fe5b-4cec-8684-2c320c647687",
+      "accepted": true,
+      "bytesWritten": 1
+    }
+  },
+  "_meta": {
+    "runtimeId": "50182d69-8d57-4932-8263-8de740cde171"
+  }
+}

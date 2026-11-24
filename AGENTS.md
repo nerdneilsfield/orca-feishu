@@ -6,15 +6,17 @@ Guidance for coding agents working in this repository. `CLAUDE.md` points here; 
 
 orca-feishu lets one Feishu/Lark user drive the coding agents running in [Orca IDE](https://github.com/stablyai/orca) from a private chat: pick a workspace and a terminal, send prompts, watch the reply, answer permission prompts, get told when a turn ends, and run shell commands on the host.
 
-The code started as paseo-feishu, a Paseo daemon plugin. It is being ported to an Orca plugin. Until the port lands, `server/paseo.ts`, `paseo-plugin.json`, `server/shim.ts`, the `@getpaseo/*` dependencies, the README and `docs/` still describe Paseo. The port plan and its progress are in `docs/plans/2026-11-24-orca-port.md`; read it before changing anything on the Orca side.
+It is a standalone Node process that runs on the same machine as `orcad`, Orca's headless runtime, and controls it through the `orca-ide` CLI with `--json`. The owner's Orca desktop app runs on a laptop that is often asleep; this process must not depend on it.
+
+The code started as paseo-feishu, a Paseo daemon plugin, and is being ported. Until the port lands, `server/paseo.ts`, `paseo-plugin.json`, `server/shim.ts`, the `@getpaseo/*` dependencies, the README and `docs/` still describe Paseo. The plan, the verified facts about the CLI, and progress are in `docs/plans/2026-11-24-orca-port.md`; read it before changing anything on the Orca side.
 
 ## Requirements from the owner
 
 - Keep the existing architecture and the chat interaction (commands, cards, two-level picker, message queue, live reply card, notifications, `/shell`). Replace Paseo with Orca underneath; do not redesign the Feishu side.
 - Managing several workspaces and several terminals from chat must be convenient. This is the main feature Orca adds over the Paseo version.
-- Orca can do less than Paseo in places. Where it does, say so in the plan's gap table and in user-facing text; do not fake the missing behavior.
+- Orca can do less than Paseo in places, and the owner accepts that: the desktop app comes first and Feishu is a temporary phone remote. Say what is missing in the plan's gap table and in user-facing text; do not fake it.
 - Use a mature, maintained library for anything one exists for. Check its current API (context7 or its source) before using it. Hand-write only when no library fits, and say why. Dependencies may be added or removed freely.
-- Orca is reached only through its plugin Host API (`trusted-worker` profile). Do not use Orca's internal JSON-RPC socket, its Electron IPC, or its "Chat" agent surface. Agents are CLIs (claude, codex, ...) running in Orca terminals.
+- Reach Orca only through the `orca-ide` CLI. Not an Orca plugin (plugins run only in the desktop app and cannot write to or read from terminals on a remote runtime), and not `orcad`'s JSON-RPC socket (undocumented). Agents are CLIs (claude, codex, ...) in Orca terminals; Orca's "Chat" agent surface is out of scope.
 
 ## Commands
 
@@ -26,21 +28,21 @@ npx vitest run test/session.test.ts       # one file
 npx vitest run test/session.test.ts -t "queue"   # one test by name
 ```
 
-There is no build step and no linter. Orca transpiles the worker's `.ts` files as it loads them.
+There is no build step and no linter.
 
-Loading the plugin into a running Orca for a real check (the Linux CLI is `orca-ide`; a bare `orca` on Linux is usually the GNOME screen reader):
+The Orca CLI on this machine is `~/.orca/cli/bin/orca-ide`, registered by `orcad` itself and matched to its version. A bare `orca` on Linux is usually the GNOME screen reader. Useful when working on the adapter:
 
 ```bash
-orca-ide plugin types .        # writes Orca typings to .orca/types/
-orca-ide plugin dev load .     # loads this folder, stays attached and prints worker logs
-orca-ide plugin logs
+~/.orca/cli/bin/orca-ide status --json
+~/.orca/cli/bin/orca-ide worktree ps --json     # every workspace and its agents, one call
+~/.orca/cli/bin/orca-ide skills get orca-cli    # the CLI guide for the installed version
 ```
 
 ## Architecture
 
-One Node process, started by the host, holds a long-lived Feishu WebSocket and translates between chat and the host's agents. The layers, outermost first:
+One Node process holds a long-lived Feishu WebSocket and translates between chat and Orca's agents. The layers, outermost first:
 
-- `index.server.ts` is the entry point. It reads configuration, builds every component, and returns the cleanup the host calls on unload.
+- `index.server.ts` is the entry point. It reads configuration from the environment, builds every component, and shuts them down on SIGINT/SIGTERM.
 - `server/channel.ts` owns Feishu: the `@larksuite/channel` connection, owner allowlist, private-chat-only check, card action validation, and the 3-second card callback deadline. It knows nothing about the host.
 - `server/session.ts` is the orchestrator. It routes text and card actions, owns the binding (which target the chat is talking to), the picker, the message queue, `/shell`, and every command. It talks to the host only through the port type in `server/contracts.ts`.
 - `server/cards.ts` builds Feishu card JSON (schema 2.0). Pure functions; no I/O.
@@ -48,16 +50,16 @@ One Node process, started by the host, holds a long-lived Feishu WebSocket and t
 - `server/notifications.ts` turns host events (turn ended, needs attention) into chat messages and cards.
 - `server/history.ts` serves `/history`.
 - `server/store.ts` persists state (binding, dedup table, queue, shell jobs) with a temp-file-plus-rename write. `server/shell.ts` runs detached host shell commands and guards dangerous ones behind a confirmation card. `server/log.ts` redacts secrets.
-- The host adapter (`server/paseo.ts` today, an Orca adapter after the port) is the only file that may import host SDK types.
+- The Orca adapter (`server/orca.ts`; `server/paseo.ts` until the port lands) is the only file that runs the CLI or knows its JSON.
 
 `server/contracts.ts` is the seam: the port interface, persisted state shape, card action union and card builder signatures. A change to the port or to `PersistedState` touches several files; change the contract first.
 
 How Orca differs from Paseo, which shapes the port:
 
-- The unit the chat binds to is a terminal in a workspace, identified by a terminal id that stops being valid when Orca restarts. Paseo's unit was an agent with a stable id.
-- Orca gives terminal text (`terminal.read`, newest 2000 lines, plain text), not a structured timeline. There are no message items, tool-call items, turn ids or cursors.
-- Agent state comes from the `agent.status.changed` event and `agents.list`: `working`, `blocked`, `waiting`, `done`. `blocked` means the CLI is showing a prompt; Orca does not expose the request or an approve/deny call. The only way to answer is `terminal.sendText`.
-- An Orca worker may be stopped when idle unless the manifest contributes a hook or a status bar item.
+- The unit the chat binds to is a terminal in a workspace, identified by a handle (`term_<uuid>`) that stops being valid when `orcad` restarts. Paseo's unit was an agent with a stable id.
+- There is no event stream. The adapter polls `worktree ps --json` and turns differences between snapshots into status events.
+- Agent state is `working`, `waiting`, `blocked` or `done`. `waiting` and `blocked` both mean the CLI is showing a prompt. Orca does not expose the request or an approve/deny call; the answer is a key press sent with `terminal send`.
+- Orca's CLI guide tells agents never to type into another agent's terminal or answer its prompts. That rule is for agents. This project relays the owner's own input from their phone, which is the case the guide leaves to a person.
 
 ## Tests
 

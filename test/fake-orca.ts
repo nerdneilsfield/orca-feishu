@@ -3,6 +3,7 @@ import type {
   ChatItem,
   ChatRequest,
   ChatResult,
+  ChatSummary,
   ChatTurnView,
   OrcaPort,
   SendResult,
@@ -12,6 +13,7 @@ import type {
   TerminalRef,
   TerminalSummary,
   TranscriptEntry,
+  Target,
   WorkspaceSummary,
 } from "../server/contracts.js";
 
@@ -19,6 +21,9 @@ export const WORKTREE = "r1::/tmp/proj";
 export const PANE = "tab-1:leaf-1";
 export const HANDLE = "term_1";
 export const REF: TerminalRef = { worktreeId: WORKTREE, paneKey: PANE, handle: HANDLE };
+export const TARGET: Target = { kind: "terminal", worktreeId: WORKTREE, paneKey: PANE, handle: HANDLE };
+export const CHAT_SESSION = "chat-sess-1";
+export const CHAT_TARGET: Target = { kind: "chat", worktreeId: WORKTREE, sessionId: CHAT_SESSION };
 /** 快照里 stateStartedAt 的基准：一个比测试里的“现在”早的 epoch 毫秒。
  *  要比本进程的 sentAt（发送那一刻的墙钟）早，否则“这次发送已经被观察到”的判断会被 T0 顶翻。 */
 export const T0 = Date.now() - 600_000;
@@ -37,8 +42,20 @@ export function terminal(over: Partial<TerminalSummary> & { paneKey: string }): 
   };
 }
 
+export function chat(over: Partial<ChatSummary> & { sessionId: string }): ChatSummary {
+  return {
+    worktreeId: WORKTREE,
+    agent: "claude",
+    title: `chat-${over.sessionId}`,
+    state: "done",
+    stateStartedAt: T0,
+    lastAssistantMessage: null,
+    ...over,
+  };
+}
+
 export function workspace(agents: TerminalSummary[], over: Partial<WorkspaceSummary> = {}): WorkspaceSummary {
-  return { id: WORKTREE, name: "master", projectName: "proj", repoId: "r1", directory: "/tmp/proj", status: "idle", terminalCount: agents.length, agents, ...over };
+  return { id: WORKTREE, name: "master", projectName: "proj", repoId: "r1", directory: "/tmp/proj", status: "idle", terminalCount: agents.length, agents, chats: [], ...over };
 }
 
 export const HOST = {
@@ -176,12 +193,30 @@ export class FakeOrca implements OrcaPort {
     return this.transcript.slice(-limit);
   }
 
-  // ---- Chat：最小的桩，T2 起再按需扩写 ----
+  // ---- Chat ----
+  chatAvailabilityState: ChatAvailability = "available";
+  /** readChatTurn 的脚本：按先后取用，最后一条会一直返回；"throw" 表示抛错。 */
+  chatTurns: Array<ChatTurnView | null | "throw"> = [];
+  chatTurnCalls = 0;
+  /** 设置后 readChatTurn 先等它。 */
+  chatReadGate: Promise<void> | null = null;
+  sentChats: Array<{ sessionId: string; text: string }> = [];
+  chatSendResults: SendResult[] = [];
+  /** 设置后 sendChat 先等它。 */
+  chatSendGate: Promise<void> | null = null;
+
   async chatAvailability(): Promise<ChatAvailability> {
-    return "available";
+    return this.chatAvailabilityState;
+  }
+  chatAvailabilityCached(): ChatAvailability {
+    return this.chatAvailabilityState;
   }
   async readChatTurn(_sessionId: string): Promise<ChatTurnView | null> {
-    return null;
+    this.chatTurnCalls++;
+    if (this.chatReadGate) await this.chatReadGate;
+    const scripted = this.chatTurns.length > 1 ? this.chatTurns.shift() : this.chatTurns[0];
+    if (scripted === "throw") throw new Error("chat read failed");
+    return scripted ?? null;
   }
   async readChatHistory(_sessionId: string, _before: string | null, _limit: number): Promise<{ items: ChatItem[]; olderCursor: string | null }> {
     return { items: [], olderCursor: null };
@@ -189,8 +224,12 @@ export class FakeOrca implements OrcaPort {
   async pendingChatRequests(_sessionId: string): Promise<ChatRequest[]> {
     return [];
   }
-  async sendChat(_sessionId: string, _text: string): Promise<SendResult> {
-    return { ok: true };
+  async sendChat(sessionId: string, text: string): Promise<SendResult> {
+    this.sentChats.push({ sessionId, text });
+    if (this.chatSendGate) await this.chatSendGate;
+    const result = this.chatSendResults.shift() ?? { ok: true };
+    this.emit();
+    return result;
   }
   async cancelChat(_sessionId: string, _turnId: string): Promise<ChatResult & { cancelled?: boolean }> {
     return { ok: true };

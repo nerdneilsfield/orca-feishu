@@ -9,7 +9,7 @@ const other = (state: TerminalSummary["state"], n: number) =>
 
 async function flush() { for (let i = 0; i < 10; i++) await Promise.resolve(); }
 
-function setup(boundPaneKey: string | null = PANE) {
+function setup(boundTargetKey: string | null = PANE) {
   const orca = new FakeOrca();
   orca.workspaces = [workspace([terminal({ paneKey: PANE }), other("done", 0)], { name: "api" })];
   const notified = new Set<string>();
@@ -18,7 +18,7 @@ function setup(boundPaneKey: string | null = PANE) {
   const startup = vi.fn(async () => {});
   const pumpQueue = vi.fn();
   let session: SessionController | null = {
-    boundPaneKey: () => boundPaneKey,
+    boundTargetKey: () => boundTargetKey,
     boundChatId: () => "chat-1",
     markNotified: async (key: string) => { if (notified.has(key)) return false; notified.add(key); return true; },
     liveReplies: { apply, poll },

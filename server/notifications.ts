@@ -1,35 +1,38 @@
-import type { NotificationDeps, OrcaPort, SessionController, StatusChange } from "./contracts.js";
+import type { NotificationDeps, OrcaPort, SessionController, StatusChange, TerminalSummary } from "./contracts.js";
+import { isTerminalSummary } from "./contracts.js";
 import { isPromptState, turnEnded } from "./live-replies.js";
 import { logError } from "./log.js";
 
 /**
- * 把 Orca 的快照变化变成聊天里的消息。绑定终端的事交给 live-replies（回复卡、完成提醒、需要处理卡）；
+ * 把 Orca 的快照变化变成聊天里的消息。绑定目标的事交给 live-replies（回复卡、完成提醒、需要处理卡）；
  * 别的终端轮次结束或开始等人时发一张短卡，带“切到这个终端”按钮。
+ * unbound Chat 的提醒属于 T4（这里先跳过）。
  * 返回取消订阅的函数。
  */
 export function registerNotifications(orca: OrcaPort, deps: NotificationDeps): () => void {
   function notifyUnbound(change: StatusChange, session: SessionController): void {
     const { previous, next } = change;
     const chatId = session.boundChatId();
-    if (!next || !chatId) return;
+    if (!next || !chatId || !isTerminalSummary(next)) return;
+    const terminal: TerminalSummary = next;
     // 未绑定终端没有 sentAt：轮次结束只按状态转换判断。
-    const ended = turnEnded(previous, next, false);
-    const prompt = isPromptState(next.state) && !isPromptState(previous?.state);
+    const ended = turnEnded(previous, terminal, false);
+    const prompt = isPromptState(terminal.state) && !isPromptState(previous?.state);
     if (!ended && !prompt) return;
     void (async () => {
-      if (!(await session.markNotified(`${change.key}:${ended ? "done" : next.state}:${next.stateStartedAt}`))) return;
+      if (!(await session.markNotified(`${change.key}:${ended ? "done" : terminal.state}:${terminal.stateStartedAt}`))) return;
       const known = orca.listWorkspaces().find((w) => w.id === change.worktreeId);
       const workspace = { id: change.worktreeId, name: known?.name ?? change.worktreeId };
-      await deps.feishu.sendCard(chatId, deps.cards.terminalEvent({ workspace, terminal: next, ended }));
+      await deps.feishu.sendCard(chatId, deps.cards.terminalEvent({ workspace, terminal, ended }));
     })().catch((err) => logError("notifications.unbound.failed", err));
   }
 
   const offChange = orca.onChange((change) => {
     const session = deps.session();
     if (!session) return;
-    // 按绑定判断而不是 currentScope()：切换的核对期间绑定还没变，那个终端仍然由 live-replies 跟着。
-    const boundPaneKey = session.boundPaneKey();
-    if (boundPaneKey !== null && boundPaneKey === change.key) session.liveReplies.apply(change);
+    // 按绑定判断而不是 currentScope()：切换的核对期间绑定还没变，那个目标仍然由 live-replies 跟着。
+    const bound = session.boundTargetKey();
+    if (bound !== null && bound === change.key) session.liveReplies.apply(change);
     else notifyUnbound(change, session);
   });
   const offPoll = orca.onPoll(() => {

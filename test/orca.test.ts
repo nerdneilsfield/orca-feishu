@@ -577,3 +577,33 @@ describe("Chat：可用性与启动", () => {
   });
 });
 
+
+describe("Chat 快照", () => {
+  it("保留 Chat 行：workspace.chats 是会话摘要；变化事件的 key 是 chat:<sessionId>", async () => {
+    const { port, changes } = harness(
+      [ps("chat/ps-chat-working"), ps("chat/ps-chat-done")],
+      (args) => (args[0] === "terminal" && args[1] === "list" ? out(fixture("terminal-list")) : { stdout: "", stderr: "", failure: "other" }),
+    );
+    await port.start();
+    const ws = port.listWorkspaces()[0]!;
+    expect(ws.agents).toEqual([]);
+    expect(ws.chats).toEqual([{
+      sessionId: "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+      worktreeId: WORKTREE,
+      agent: "claude",
+      title: "Reply with PONG1 only",
+      state: "working",
+      stateStartedAt: 1795596026021,
+      lastAssistantMessage: null,
+    }]);
+    // 再轮询一次触发行变化。
+    await port.getTerminalFresh(REF).catch(() => undefined);
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({
+      key: "chat:9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+      previous: { state: "working" },
+      next: { state: "done" },
+    });
+    await port.close();
+  });
+});

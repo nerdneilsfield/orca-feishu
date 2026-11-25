@@ -8,18 +8,21 @@ import type {
   ChatItem,
   ChatRequest,
   ChatResult,
+  ChatSummary,
   ChatTurnView,
   HostStatus,
   OrcaPort,
   SendResult,
   StatusChange,
   StatusSnapshot,
+  TargetSummary,
   TerminalKey,
   TerminalRef,
   TerminalSummary,
   TranscriptEntry,
   WorkspaceSummary,
 } from "./contracts.js";
+import { isTerminalSummary, targetKey } from "./contracts.js";
 import { logError, logInfo } from "./log.js";
 import { createOrcaRpc, type RpcResult } from "./orca-rpc.js";
 
@@ -123,11 +126,23 @@ const AGENT_STATES = ["working", "waiting", "blocked", "done"] as const satisfie
  * Chat 会话也在 agents[] 里。它的 address 是 `orca_session_id:<id>`；`structuredHost` 为 'held'
  * 时没有 structuredHostOwned 可以过滤（`src/shared/agent-hook-listener/listener-event.ts:81,91`、
  * `src/main/runtime/workspaces/process-listing/runtime-worktree-agent-rows.ts:39-46`）。
- * 终端 agent 的 address 是终端句柄，形如 `term_<uuid>`；不带这个前缀的行一律滤掉。
+ * terminal agent 的 address 是终端句柄，形如 `term_<uuid>`。
  */
+const CHAT_ADDRESS_PREFIX = "orca_session_id:";
 const TERMINAL_ADDRESS_PREFIX = "term_";
 const gateSchema = z.looseObject({ paneKey: z.string().optional(), structuredHostOwned: z.boolean().optional() });
 const nullableString = z.string().nullish();
+/** Chat 行的判断不需要 paneKey（held 行可能没有）；单独给一份宽松 schema。 */
+const chatRowSchema = z.looseObject({
+  address: z.string().optional(),
+  orcaSessionId: z.string().optional(),
+  state: z.enum(AGENT_STATES),
+  agentType: nullableString,
+  displayName: nullableString,
+  conversationName: nullableString,
+  lastAssistantMessage: nullableString,
+  stateStartedAt: z.number(),
+});
 const agentRowSchema = z.looseObject({
   paneKey: z.string(),
   address: z.string().optional(),
@@ -136,6 +151,7 @@ const agentRowSchema = z.looseObject({
   agentType: nullableString,
   displayName: nullableString,
   taskTitle: nullableString,
+  conversationName: nullableString,
   lastAssistantMessage: nullableString,
   toolName: nullableString,
   toolInput: nullableString,
@@ -238,7 +254,7 @@ const mutationResultSchema = z.looseObject({
 });
 const cancelledSchema = z.looseObject({ cancelled: z.boolean().optional() });
 
-interface Entry { worktreeId: string; summary: TerminalSummary }
+interface Entry { worktreeId: string; summary: TargetSummary }
 
 /** 把 page.items 里的根条目（去掉子 agent）按 itemId 去重成 ChatItem，保持首次出现的顺序。 */
 function projectChatItems(raw: unknown[]): ChatItem[] {
@@ -365,7 +381,8 @@ function parseHistoryCursor(value: string): { epoch: string; sequence: number } 
   return Number.isInteger(sequence) && sequence >= 0 && epoch !== "" ? { epoch, sequence } : null;
 }
 
-function sameTurn(a: TerminalSummary, b: TerminalSummary): boolean {
+/** 两行算不算“同一轮”：这三个字段不变就不发变化事件。 */
+function sameTurn(a: TargetSummary, b: TargetSummary): boolean {
   return a.state === b.state && a.stateStartedAt === b.stateStartedAt && a.lastAssistantMessage === b.lastAssistantMessage;
 }
 
@@ -417,6 +434,25 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
   const pollHandlers = new Set<() => void>();
   /** address 缺失的行，用 terminal list 补上的句柄。 */
   const handleByPane = new Map<string, string>();
+  /** Chat 接口的可用性缓存；`available` 之后不再重探（降级与 runtimeId 节流属于 T4）。 */
+  let chatAvailabilityCache: ChatAvailability = "unreachable";
+  let availabilityProbing = false;
+
+  async function probeChatAvailability(): Promise<ChatAvailability> {
+    const r = await rpc.call("agentSession.agents", {});
+    if (r.ok) return "available";
+    return r.kind === "incompatible" ? "incompatible" : "unreachable";
+  }
+
+  /** 每个成功的轮询周期：当前不是 available 就后台重探一次，不阻塞轮询。 */
+  function refreshChatAvailability(): void {
+    if (availabilityProbing || chatAvailabilityCache === "available") return;
+    availabilityProbing = true;
+    void probeChatAvailability()
+      .then((state) => { chatAvailabilityCache = state; })
+      .catch((err: unknown) => logError("orca.chat.availability.failed", err))
+      .finally(() => { availabilityProbing = false; });
+  }
 
   function toSummary(row: z.output<typeof agentRowSchema>): TerminalSummary {
     return {
@@ -429,6 +465,26 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
       sessionId: row.orcaSessionId ?? null,
       lastAssistantMessage: row.lastAssistantMessage || null,
       tool: row.toolName ? { name: row.toolName, input: row.toolInput ?? null } : null,
+    };
+  }
+
+  /** `orca_session_id:<id>` 或 held 行的会话 id。 */
+  function chatSessionId(row: z.output<typeof chatRowSchema>): string | null {
+    if (row.orcaSessionId) return row.orcaSessionId;
+    return row.address?.startsWith(CHAT_ADDRESS_PREFIX) ? row.address.slice(CHAT_ADDRESS_PREFIX.length) : null;
+  }
+
+  function toChatSummary(row: z.output<typeof chatRowSchema>, worktreeId: string): ChatSummary | null {
+    const sessionId = chatSessionId(row);
+    if (!sessionId) return null;
+    return {
+      sessionId,
+      worktreeId,
+      agent: row.agentType ?? null,
+      title: row.conversationName || row.displayName || row.agentType || "Chat",
+      state: row.state,
+      stateStartedAt: row.stateStartedAt,
+      lastAssistantMessage: row.lastAssistantMessage || null,
     };
   }
 
@@ -471,10 +527,21 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     try {
       for (const w of parsed.worktrees) {
         const agents: TerminalSummary[] = [];
+        const chats: ChatSummary[] = [];
         for (const raw of w.agents) {
           const gate = gateSchema.parse(raw);
-          // Chat 会话也在 agents[] 里；只留终端 agent 行（见 TERMINAL_ADDRESS_PREFIX）。
-          if (gate.structuredHostOwned === true || !gate.paneKey) continue;
+          // Chat 会话也在 agents[] 里：address 是 orca_session_id:<id>，运行中的行带 structuredHostOwned。
+          const chatRow = chatRowSchema.safeParse(raw);
+          const isChat = gate.structuredHostOwned === true || (chatRow.success && (chatRow.data.address?.startsWith(CHAT_ADDRESS_PREFIX) ?? false));
+          if (isChat) {
+            if (!chatRow.success) continue;
+            const chat = toChatSummary(chatRow.data, w.worktreeId);
+            if (!chat) continue;
+            chats.push(chat);
+            next.set(targetKey({ kind: "chat", worktreeId: w.worktreeId, sessionId: chat.sessionId }), { worktreeId: w.worktreeId, summary: chat });
+            continue;
+          }
+          if (!gate.paneKey) continue;
           const row = agentRowSchema.parse(raw);
           if (row.address && !row.address.startsWith(TERMINAL_ADDRESS_PREFIX)) continue;
           const summary = toSummary(row);
@@ -483,7 +550,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
         }
         list.push({
           id: w.worktreeId, name: w.displayName, projectName: w.repo, repoId: w.repoId, directory: w.path,
-          status: w.status, terminalCount: w.liveTerminalCount ?? 0, agents,
+          status: w.status, terminalCount: w.liveTerminalCount ?? 0, agents, chats,
         });
       }
     } catch (err) {
@@ -498,6 +565,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     pollOk = true;
     lastPollAt = Date.now();
     workspaces = list;
+    refreshChatAvailability();
     const previous = entries;
     entries = next;
     notifyPoll();
@@ -576,10 +644,11 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
   return {
     async start() {
       await pollOnce();
-      if (pollOk && [...(entries?.values() ?? [])].some((e) => e.summary.handle === null)) {
+      const terminals = [...(entries?.values() ?? [])].flatMap((entry) => (isTerminalSummary(entry.summary) ? [entry.summary] : []));
+      if (pollOk && terminals.some((summary) => summary.handle === null)) {
         try { await fillHandles(); } catch (err) { logError("orca.terminals.failed", err); }
         // 补上句柄后让快照里的摘要同步；这一步不产生事件，句柄不在事件比较的字段里。
-        for (const e of entries?.values() ?? []) e.summary.handle ??= handleByPane.get(e.summary.paneKey) ?? null;
+        for (const summary of terminals) summary.handle ??= handleByPane.get(summary.paneKey) ?? null;
       }
       schedule();
     },
@@ -606,7 +675,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     async getTerminalFresh(ref) {
       await pollOnce();
       const row = entries?.get(ref.paneKey);
-      if (row) return row.summary;
+      if (row && isTerminalSummary(row.summary)) return row.summary;
       // 快照里没有这个 paneKey：worktree 也不在快照里，说明它已经被删掉，终端一定不存在。
       // 这时不能去 terminal list（它对已删除的 worktree 会抛错），直接判定不存在。
       if (pollOk && !workspaces.some((w) => w.id === ref.worktreeId)) return null;
@@ -641,10 +710,10 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     // ---- Chat 形态：走 RPC ----
 
     async chatAvailability() {
-      const r = await rpc.call("agentSession.agents", {});
-      if (r.ok) return "available";
-      return r.kind === "incompatible" ? "incompatible" : "unreachable";
+      return probeChatAvailability();
     },
+
+    chatAvailabilityCached: () => chatAvailabilityCache,
 
     async readChatTurn(sessionId) {
       // 每周期读 tail、limit 200；不读 before/after 增量，按 itemId 取最高 revision。

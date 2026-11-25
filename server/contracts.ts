@@ -30,6 +30,8 @@ export interface WorkspaceSummary {
   status: string;
   terminalCount: number;
   agents: TerminalSummary[];
+  /** Orca 托管的 Chat 会话；数据来自 CLI 快照。 */
+  chats: ChatSummary[];
 }
 
 export type SendResult =
@@ -47,7 +49,7 @@ export type SendResult =
 export const TERMINAL_KEYS = ["enter", "esc", "up", "down", "tab", "1", "2", "3", "4", "y", "n"] as const;
 export type TerminalKey = (typeof TERMINAL_KEYS)[number];
 
-export interface StatusChange { key: string; previous: TerminalSummary | null; next: TerminalSummary | null; worktreeId: string }
+export interface StatusChange { key: string; previous: TargetSummary | null; next: TargetSummary | null; worktreeId: string }
 
 export interface TranscriptEntry { role: "user" | "assistant"; text: string; tools: string[] }
 
@@ -94,6 +96,36 @@ export type ChatResult =
   | { ok: true }
   | { ok: false; reason: "not_connected" | "gone" | "stale" | "resolved" | "rejected" | "incompatible" | "unknown"; detail?: string };
 
+/** 快照里一条 Chat 会话的摘要。 */
+export interface ChatSummary {
+  sessionId: string;
+  worktreeId: string;
+  agent: string | null;
+  /** conversationName；没有就用 agentType。 */
+  title: string;
+  state: AgentState;
+  stateStartedAt: number | null;
+  lastAssistantMessage: string | null;
+}
+
+/** 绑定、队列、在途记录、状态事件共用的目标。 */
+export type Target =
+  | { kind: "terminal"; worktreeId: string; paneKey: string; handle: string }
+  | { kind: "chat"; worktreeId: string; sessionId: string };
+
+/** 队列、在途记录、状态事件、提醒去重的键：终端是 paneKey，Chat 是 `chat:<sessionId>`。 */
+export function targetKey(target: Target): string {
+  return target.kind === "terminal" ? target.paneKey : `chat:${target.sessionId}`;
+}
+
+/** 状态事件里的一行：终端行或 Chat 行。 */
+export type TargetSummary = TerminalSummary | ChatSummary;
+
+/** 区分状态事件里的两种行：终端行有 paneKey。 */
+export function isTerminalSummary(summary: TargetSummary | null): summary is TerminalSummary {
+  return summary !== null && "paneKey" in summary;
+}
+
 // ───────── Orca 端口 ─────────
 // 只暴露本项目用到的操作。Orca 没有事件流：适配层轮询快照，把相邻两份的差异变成事件。
 
@@ -118,8 +150,10 @@ export interface OrcaPort {
   readTranscript(sessionId: string, limit: number): Promise<TranscriptEntry[]>;
 
   // ---- Chat 形态 ----
-  /** 用 `agentSession.agents`（无参、只读）探测 Chat 接口是否可用。 */
+  /** 用 `agentSession.agents`（无参、只读）探测 Chat 接口是否可用。每次调用都真连一次。 */
   chatAvailability(): Promise<ChatAvailability>;
+  /** 缓存的可用性：适配层每个成功轮询周期按需探测一次；同步读取。 */
+  chatAvailabilityCached(): ChatAvailability;
   /** history tail，limit 200，按上面的规则投影；会话不存在（recordMissing）时返回 null，其他失败抛错。 */
   readChatTurn(sessionId: string): Promise<ChatTurnView | null>;
   /** 往前翻一页；before 是上一次返回的 olderCursor。 */
@@ -156,10 +190,7 @@ export interface OrcaPort {
 
 export interface BindingScope {
   readonly generation: number;
-  readonly worktreeId: string;
-  /** 绑定终端的 paneKey：事件、队列、去重都以它为键。 */
-  readonly paneKey: string;
-  readonly handle: string;
+  readonly target: Target;
   readonly chatId: string;
 }
 
@@ -185,6 +216,8 @@ export interface ReplyView {
   incomplete: boolean;
   /** 快照里的当前工具。 */
   tool: { name: string; input: string | null } | null;
+  /** Chat 回复卡：本回合最近几个工具调用的名称与状态。 */
+  tools?: Array<{ name: string; status: string | null }>;
   /** 终端画面尾部；还没读过画面时为 null。 */
   screen: string[] | null;
 }
@@ -225,7 +258,7 @@ export interface HistoryMessage {
 export interface Binding {
   chatId: string;
   openId: string;
-  target: TerminalRef | null;
+  target: Target | null;
   /** 每次成功切换 +1，用于并发检查。 */
   bindingRevision: number;
   pickerMessageId: string | null;
@@ -249,7 +282,7 @@ export const RECORD_LIMIT = 500;
 
 /** 持久化的全部内容。不得包含 transcript、终端画面、密码、App Secret。 */
 export interface PersistedState {
-  version: 2;
+  version: 3;
   binding: Binding | null;
   /** messageId → 投递状态；有上限，超出时丢弃最旧的。 */
   deliveries: Record<string, { state: DeliveryState; at: number }>;
@@ -352,7 +385,7 @@ export const QUEUE_LIMIT_PER_TERMINAL = 20;
 
 export function emptyState(): PersistedState {
   return {
-    version: 2,
+    version: 3,
     binding: null,
     deliveries: {},
     notified: [],
@@ -416,6 +449,7 @@ export interface CardBuilders {
   overview(input: {
     workspaces: WorkspaceSummary[];
     currentPaneKey: string | null;
+    currentChatSessionId?: string | null;
     boundWorktreeId: string | null;
     boundChatId: string | null;
     status: StatusSnapshot;
@@ -433,18 +467,23 @@ export interface CardBuilders {
     connected: boolean;
     truncated: boolean;
   }): FeishuCard;
-  /** 第二层：某个 workspace 下的终端，带“新开终端”“启动 agent”两个按钮。 */
+  /** 第二层：某个 workspace 下的终端与 Chat，带“新开终端”“启动 agent”两个按钮。 */
   sessionPicker(input: {
     workspace: WorkspaceSummary;
     terminals: TerminalSummary[];
+    /** Chat 列在终端后面。 */
+    chats?: ChatSummary[];
     pickerRevision: number;
     currentPaneKey: string | null;
+    currentChatSessionId?: string | null;
     connected: boolean;
     truncated: boolean;
   }): FeishuCard;
   /** 点了“启动 agent”之后：在这个 workspace 里启动哪个 agent CLI。 */
   agentPicker(input: { workspace: WorkspaceSummary; agents: Array<{ id: string; name: string }>; pickerRevision: number }): FeishuCard;
   current(input: { terminal: TerminalSummary; workspace: WorkspaceSummary | null }): FeishuCard;
+  /** Chat 的当前会话卡：agent、标题、状态、可用性。 */
+  chatCurrent(input: { chat: ChatSummary; workspace: WorkspaceSummary | null; availability: ChatAvailability }): FeishuCard;
   /** 未绑定终端的短卡：轮次已结束，或者在等人操作，带“切到这个终端”按钮。 */
   terminalEvent(input: { workspace: Pick<WorkspaceSummary, "id" | "name">; terminal: TerminalSummary; ended: boolean }): FeishuCard;
   /**
@@ -465,6 +504,7 @@ export type CardAction =
   | { action: "shell_confirm"; id: string }
   | { action: "shell_cancel"; id: string }
   | { action: "select_terminal"; worktreeId: string; paneKey: string; pickerRevision: number }
+  | { action: "select_chat"; worktreeId: string; sessionId: string; pickerRevision: number }
   | { action: "refresh_agents"; pickerRevision: number }
   | { action: "page_agents"; page: number; pickerRevision: number }
   | { action: "send_key"; paneKey: string; stateStartedAt: number; key: TerminalKey }
@@ -510,8 +550,8 @@ export interface SessionController {
    */
   pumpQueue(): void;
   currentScope(): BindingScope | null;
-  /** 绑定终端的 paneKey，不看是否正在切换。通知用它判断一个终端是不是绑定的那个。 */
-  boundPaneKey(): string | null;
+  /** 绑定目标的 targetKey（终端是 paneKey，Chat 是 chat:<sessionId>），不看是否正在切换。通知用它判断一个目标是不是绑定的那个。 */
+  boundTargetKey(): string | null;
   /** 绑定所在的聊天；所有者还没跟机器人说过话时为 null。未绑定终端的提醒发到这里。 */
   boundChatId(): string | null;
   /** 通知幂等记录。返回 true 表示首次（应当发送），false 表示已处理过。 */

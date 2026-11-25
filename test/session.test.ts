@@ -2,19 +2,35 @@ import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CardAction, CardBuilders, FeishuCard, FeishuPort, IncomingText, PersistedState, SessionController, TerminalSummary } from "../server/contracts.js";
+import type { BindingScope, CardAction, CardBuilders, ChatTurnView, FeishuCard, FeishuPort, IncomingText, PersistedState, SessionController, Target, TerminalSummary } from "../server/contracts.js";
 import { emptyState } from "../server/contracts.js";
 import { createFileStore } from "../server/store.js";
 import { createSession } from "../server/session.js";
 import { registerNotifications } from "../server/notifications.js";
 import { fakeShell, type FakeShell } from "./fake-shell.js";
-import { HANDLE, PANE, REF, T0, WORKTREE, terminal, workspace, FakeOrca } from "./fake-orca.js";
+import { CHAT_SESSION, HANDLE, PANE, REF, T0, WORKTREE, chat, terminal, workspace, FakeOrca } from "./fake-orca.js";
 
 const OWNER = "ou_owner";
 const CHAT = "chat_p2p";
 const OTHER_PANE = "tab-2:leaf-2";
 const OTHER = terminal({ paneKey: OTHER_PANE, handle: "term_2" });
 const REF2 = { worktreeId: WORKTREE, paneKey: OTHER_PANE, handle: "term_2" };
+
+/** 绑定目标是不是终端时取 paneKey。 */
+function scopePane(scope: BindingScope | null): string | null {
+  return scope?.target.kind === "terminal" ? scope.target.paneKey : null;
+}
+function targetPaneKey(state: PersistedState): string | null {
+  const t = state.binding?.target;
+  return t?.kind === "terminal" ? t.paneKey : null;
+}
+function targetHandle(state: PersistedState): string | null {
+  const t = state.binding?.target;
+  return t?.kind === "terminal" ? t.handle : null;
+}
+function targetOf(state: PersistedState): Target | null {
+  return state.binding?.target ?? null;
+}
 
 class FakeFeishu implements FeishuPort {
   texts: Array<{ chatId: string; text: string }> = [];
@@ -48,6 +64,7 @@ const fakeCards: CardBuilders = {
   shellResult: (input) => ({ kind: "shellResult", ...input }),
   shellConfirm: (input) => ({ kind: "shellConfirm", ...input }),
   current: (input) => ({ kind: "current", paneKey: input.terminal.paneKey, ...input }),
+  chatCurrent: (input) => ({ kind: "chatCurrent", ...input }),
   attention: (input) => ({ kind: "attention", ...input }),
   agentPicker: (input) => ({ kind: "agentPicker", ...input }),
   terminalEvent: (input) => ({ kind: "terminalEvent", ...input }),
@@ -134,7 +151,7 @@ async function selectTerminal(fx: Fixture, paneKey = PANE): Promise<void> {
     messageId: picker.messageId, chatId: CHAT, action: { action: "select_terminal", worktreeId: WORKTREE, paneKey, pickerRevision: picker.revision },
   });
   expect(selected.toast.type).toBe("loading");
-  await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey ?? null).toBe(paneKey));
+  await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(paneKey));
   // 选择卡就地改成“当前终端”。
   await vi.waitFor(() => expect(fx.feishu.updates.at(-1)?.card.kind).toBe("current"));
 }
@@ -150,7 +167,7 @@ async function bound(over: Partial<TerminalSummary> = {}): Promise<Fixture> {
 function persisted(queue: string[] = []): PersistedState {
   const state = emptyState();
   state.binding = {
-    chatId: CHAT, openId: OWNER, target: REF, bindingRevision: 1, pickerMessageId: "m-old", pickerRevision: 3, pickerWorkspaceId: null,
+    chatId: CHAT, openId: OWNER, target: { kind: "terminal", ...REF }, bindingRevision: 1, pickerMessageId: "m-old", pickerRevision: 3, pickerWorkspaceId: null,
   };
   if (queue.length > 0) state.queue[PANE] = queue.map((q, i) => ({ id: `q-${i}`, text: q, at: 1 }));
   return state;
@@ -173,7 +190,7 @@ describe("session: 选择终端并发消息 (A2)", () => {
     const fx = await setup();
     await selectTerminal(fx);
     const st = await load(fx);
-    expect(st.binding?.target).toEqual(REF);
+    expect(st.binding?.target).toEqual({ kind: "terminal", ...REF });
     expect(fx.orca.listCalls).toEqual([WORKTREE]);
 
     await fx.session.handleText(text({ messageId: "m2", text: "继续检查 KCP 背压处理" }));
@@ -189,7 +206,8 @@ describe("session: 选择终端并发消息 (A2)", () => {
     const fx = await setup();
     fx.orca.terminals.set(WORKTREE, [terminal({ paneKey: PANE }), shell]);
     await selectTerminal(fx, shellPane);
-    expect(fx.session.currentScope()).toMatchObject({ worktreeId: WORKTREE, paneKey: shellPane, handle: "term_3", chatId: CHAT });
+    expect(fx.session.currentScope()?.target).toEqual({ kind: "terminal", worktreeId: WORKTREE, paneKey: shellPane, handle: "term_3" });
+    expect(fx.session.currentScope()?.chatId).toBe(CHAT);
     await fx.session.handleText(text({ messageId: "m-sh", text: "ls -la" }));
     expect(fx.orca.sends).toEqual([{ ref: { worktreeId: WORKTREE, paneKey: shellPane, handle: "term_3" }, text: "ls -la" }]);
   });
@@ -219,7 +237,7 @@ describe("session: 切换绑定", () => {
       messageId: cur.messageId, chatId: CHAT, action: { action: "select_workspace", workspaceId: WORKTREE, pickerRevision: cur.revision - 1 },
     });
     expect(stale.toast.content).toContain("卡片已过期");
-    expect(fx.session.currentScope()?.paneKey).toBe(PANE);
+    expect(scopePane(fx.session.currentScope())).toBe(PANE);
     expect(fx.orca.sends).toHaveLength(0);
   });
 
@@ -232,7 +250,7 @@ describe("session: 切换绑定", () => {
     });
     expect(res.toast.type).toBe("loading");
     await vi.waitFor(() => expect(sentTexts(fx).at(-1)).toContain("未切换：目标终端不存在"));
-    expect(fx.session.currentScope()?.paneKey).toBe(PANE);
+    expect(scopePane(fx.session.currentScope())).toBe(PANE);
   });
 
   it("切换核对期间的文本不转发", async () => {
@@ -250,7 +268,7 @@ describe("session: 切换绑定", () => {
     expect(fx.orca.sends).toHaveLength(0);
     expect(sentTexts(fx).at(-1)).toContain("请切换后重发");
     release();
-    await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey).toBe(OTHER_PANE));
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(OTHER_PANE));
   });
 
   it("updateCard 失败不回滚已保存的绑定", async () => {
@@ -261,9 +279,9 @@ describe("session: 切换绑定", () => {
     await vi.waitFor(() => expect(fx.orca.listCalls).toHaveLength(1));
     await new Promise((r) => setTimeout(r, 20));
     await fx.session.handleCardAction({ messageId: picker.messageId, chatId: CHAT, action: { action: "select_terminal", worktreeId: WORKTREE, paneKey: PANE, pickerRevision: picker.revision } });
-    await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey).toBe(PANE));
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(PANE));
     await vi.waitFor(() => expect(sentTexts(fx).at(-1)).toContain("卡片更新失败"));
-    expect((await load(fx)).binding?.target).toEqual(REF);
+    expect((await load(fx)).binding?.target).toEqual({ kind: "terminal", ...REF });
   });
 });
 
@@ -279,7 +297,7 @@ describe("session: 切换绑定", () => {
     await fx.session.handleCardAction({
       messageId: cur.messageId, chatId: CHAT, action: { action: "select_terminal", worktreeId: WORKTREE, paneKey: OTHER_PANE, pickerRevision: cur.revision },
     });
-    await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey).toBe(OTHER_PANE));
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(OTHER_PANE));
     release();
     await sending;
     expect(fx.orca.sends).toEqual([{ ref: REF, text: "snapshot me" }]);
@@ -302,7 +320,7 @@ describe("session: 切换绑定", () => {
     expect(first.toast.type).toBe("loading");
     expect(second.toast.type).toBe("loading");
     release();
-    await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey).toBe(OTHER_PANE));
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(OTHER_PANE));
     expect(fx.orca.freshCalls.length).toBe(before + 1);
   });
 
@@ -435,12 +453,12 @@ describe("session: 多终端管理 (A8)", () => {
     const fx = await setup();
     const picker = await expandedPicker(fx);
     expect((await onPicker(fx, picker, { action: "new_terminal", worktreeId: WORKTREE, pickerRevision: picker.revision })).toast.type).toBe("loading");
-    await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey ?? null).toBe(NEW.paneKey));
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(NEW.paneKey));
     expect(fx.orca.created).toEqual([WORKTREE]);
     await vi.waitFor(() => expect(lastUpdate<{ kind: string; paneKey: string }>(fx)).toMatchObject({ kind: "current", paneKey: NEW.paneKey }));
     expect(fx.feishu.updates.at(-1)?.messageId).toBe(picker.messageId);
     const st = await load(fx);
-    expect(st.binding?.target).toEqual(NEW);
+    expect(st.binding?.target).toEqual({ kind: "terminal", ...NEW });
     expect(st.binding?.pickerRevision).toBe(picker.revision + 1);
     // 这张卡上的其余按钮随 revision 作废：再点一次不会开第二个终端。
     expect((await onPicker(fx, picker, { action: "new_terminal", worktreeId: WORKTREE, pickerRevision: picker.revision })).toast.content).toContain("卡片已过期");
@@ -467,12 +485,12 @@ describe("session: 多终端管理 (A8)", () => {
     expect(fx.orca.launched).toHaveLength(0);
 
     expect((await onPicker(fx, picker, { action: "pick_agent_kind", worktreeId: WORKTREE, agent: "codex", pickerRevision: picker.revision })).toast.type).toBe("loading");
-    await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey ?? null).toBe(LAUNCHED.paneKey));
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(LAUNCHED.paneKey));
     expect(fx.orca.launched).toEqual([{ worktreeId: WORKTREE, agent: "codex" }]);
     await vi.waitFor(() => expect(lastUpdate<{ kind: string; terminal: TerminalSummary }>(fx)).toMatchObject({ kind: "current", terminal: { paneKey: LAUNCHED.paneKey, agent: "codex" } }));
     // agent 行还没进快照：卡片上说它在启动，不说它是普通终端。
     expect(lastUpdate<{ terminal: TerminalSummary }>(fx).terminal.state).toBeNull();
-    expect((await load(fx)).binding?.target).toEqual(LAUNCHED);
+    expect((await load(fx)).binding?.target).toEqual({ kind: "terminal", ...LAUNCHED });
   });
 
   it("agent 已经报到时，「当前终端」卡显示它的状态；启动失败则不切换", async () => {
@@ -515,7 +533,7 @@ describe("session: 多终端管理 (A8)", () => {
     await fx.session.handleText(text({ text: "/new demo3" }));
     expect(sentTexts(fx).at(-1)).toContain("not a git repository");
     expect(fx.orca.sends).toHaveLength(0);
-    expect(fx.session.currentScope()?.paneKey).toBe(PANE);
+    expect(scopePane(fx.session.currentScope())).toBe(PANE);
   });
 
   it("A8: /close 关闭当前终端：解除绑定、清掉它的队列并说明丢了哪几条", async () => {
@@ -547,7 +565,7 @@ describe("session: 多终端管理 (A8)", () => {
     const last = sentTexts(fx).at(-1)!;
     expect(last).toContain(expected);
     expect(last).toContain(detail);
-    expect(fx.session.currentScope()?.paneKey).toBe(PANE);
+    expect(scopePane(fx.session.currentScope())).toBe(PANE);
     expect((await load(fx)).queue[PANE]).toHaveLength(1);
   });
 
@@ -581,10 +599,10 @@ describe("session: 多终端管理 (A8)", () => {
     const messageId = `m-${fx.feishu.seq}`;
     const click = () => fx.session.handleCardAction({ messageId, chatId: CHAT, action: { action: "switch_terminal", worktreeId: WORKTREE, paneKey: OTHER_PANE } });
     expect((await click()).toast.type).toBe("loading");
-    await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey ?? null).toBe(OTHER_PANE));
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(OTHER_PANE));
     await vi.waitFor(() => expect(lastUpdate<{ kind: string; paneKey: string }>(fx)).toMatchObject({ kind: "current", paneKey: OTHER_PANE }));
     expect(fx.feishu.updates.at(-1)?.messageId).toBe(messageId);
-    expect((await load(fx)).binding?.target).toEqual(REF2);
+    expect((await load(fx)).binding?.target).toEqual({ kind: "terminal", ...REF2 });
     // 切到一个正在等人的终端：需要处理卡跟着到，可以直接按键。
     await vi.waitFor(() => expect(cardsOf(fx, "attention")).toHaveLength(1));
     expect(fx.orca.sends).toHaveLength(0);
@@ -604,11 +622,11 @@ describe("session: 多终端管理 (A8)", () => {
     fx.orca.freshScript.push(null);
     expect((await click()).toast.type).toBe("loading");
     await vi.waitFor(() => expect(sentTexts(fx).at(-1)).toContain("这个终端已经不在了"));
-    expect(fx.session.currentScope()?.paneKey).toBe(PANE);
+    expect(scopePane(fx.session.currentScope())).toBe(PANE);
     expect(fx.orca.freshCalls.at(-1)).toEqual({ worktreeId: WORKTREE, paneKey: OTHER_PANE, handle: "" });
 
     expect((await click()).toast.type).toBe("loading");
-    await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey ?? null).toBe(OTHER_PANE));
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(OTHER_PANE));
     await vi.waitFor(() => expect(lastUpdate<{ kind: string; paneKey: string }>(fx)).toMatchObject({ kind: "current", paneKey: OTHER_PANE }));
   });
 
@@ -620,7 +638,7 @@ describe("session: 多终端管理 (A8)", () => {
       messageId: "m-card", chatId: "chat_group", action: { action: "switch_terminal", worktreeId: WORKTREE, paneKey: OTHER_PANE },
     });
     expect(group.toast.content).toContain("无操作权限");
-    expect(fx.session.currentScope()?.paneKey).toBe(PANE);
+    expect(scopePane(fx.session.currentScope())).toBe(PANE);
 
     const picker = await openPicker(fx);
     const groupPicker = await fx.session.handleCardAction({
@@ -645,13 +663,13 @@ describe("session: 多终端管理 (A8)", () => {
     await fx.session.handleCardAction({
       messageId: cur.messageId, chatId: CHAT, action: { action: "select_terminal", worktreeId: WORKTREE, paneKey: OTHER_PANE, pickerRevision: cur.revision },
     });
-    await vi.waitFor(() => expect(fx.session.currentScope()?.paneKey).toBe(OTHER_PANE));
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(OTHER_PANE));
     release();
     await closing;
     // B 还是当前绑定，队列（属于 B）没被动。
-    expect(fx.session.currentScope()?.paneKey).toBe(OTHER_PANE);
-    expect((await load(fx)).binding?.target?.paneKey).toBe(OTHER_PANE);
-    expect(sentTexts(fx).at(-1)).toContain("当前已绑定别的终端");
+    expect(scopePane(fx.session.currentScope())).toBe(OTHER_PANE);
+    expect(targetPaneKey(await load(fx))).toBe(OTHER_PANE);
+    expect(sentTexts(fx).at(-1)).toContain("当前已绑定别的目标");
   });
 
   it("同一个 paneKey 换了新句柄：发送前刷新绑定，用新句柄发", async () => {
@@ -659,7 +677,7 @@ describe("session: 多终端管理 (A8)", () => {
     fx.orca.setRow(terminal({ paneKey: PANE, handle: "term_new" }));
     await fx.session.handleText(text({ messageId: "m1", text: "用新句柄" }));
     expect(fx.orca.sends).toEqual([{ ref: { worktreeId: WORKTREE, paneKey: PANE, handle: "term_new" }, text: "用新句柄" }]);
-    expect((await load(fx)).binding?.target?.handle).toBe("term_new");
+    expect(targetHandle(await load(fx))).toBe("term_new");
   });
 
   it("选择卡上重新点同一个终端、句柄却换了：切过去刷新句柄，不回“已是当前终端”", async () => {
@@ -671,7 +689,7 @@ describe("session: 多终端管理 (A8)", () => {
       action: { action: "select_terminal", worktreeId: WORKTREE, paneKey: PANE, pickerRevision: st.binding!.pickerRevision },
     });
     expect(res.toast.type).toBe("loading");
-    await vi.waitFor(async () => expect((await load(fx)).binding?.target?.handle).toBe("term_new"));
+    await vi.waitFor(async () => expect(targetHandle(await load(fx))).toBe("term_new"));
     // 句柄一致时才是幂等的。
     const st2 = await load(fx);
     const again = await fx.session.handleCardAction({
@@ -1170,7 +1188,7 @@ describe("session: /history、/overview、/shell (A6)", () => {
 describe("session: 启动、持久化与收尾", () => {
   it("重启后恢复绑定并继续转发", async () => {
     const fx = await setup([terminal({ paneKey: PANE })], persisted());
-    expect(fx.session.currentScope()?.paneKey).toBe(PANE);
+    expect(scopePane(fx.session.currentScope())).toBe(PANE);
     await fx.session.handleText(text({ messageId: "m-after", text: "after restart" }));
     expect(fx.orca.sends).toEqual([{ ref: REF, text: "after restart" }]);
   });
@@ -1277,5 +1295,67 @@ describe("session: 启动、持久化与收尾", () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(sentTexts(fx).filter((t) => t.includes("已完成"))).toHaveLength(1);
     expect(fx.session.liveReplies.isBusy(fx.session.currentScope())).toBe(false);
+  });
+});
+
+describe("session: Chat (C3)", () => {
+  const chatTarget: Target = { kind: "chat", worktreeId: WORKTREE, sessionId: CHAT_SESSION };
+  const runningTurn = (turnId = "t1"): ChatTurnView => ({ working: true, actionablePromptIds: [], turn: { turnId, state: "running" }, items: [] });
+  const doneTurn = (turnId = "t1", text = "回答"): ChatTurnView =>
+    ({ working: false, actionablePromptIds: [], turn: { turnId, state: "completed" }, items: [{ itemId: "a1", kind: "assistant", text }] });
+
+  /** 两层选择：展开 workspace，再点那个 Chat。 */
+  async function selectChat(fx: Fixture): Promise<void> {
+    fx.orca.workspaces[0]!.chats = [chat({ sessionId: CHAT_SESSION, title: "我的会话" })];
+    fx.orca.chatTurns = [runningTurn()];
+    const picker = await openPicker(fx);
+    await fx.session.handleCardAction({
+      messageId: picker.messageId, chatId: CHAT, action: { action: "select_workspace", workspaceId: WORKTREE, pickerRevision: picker.revision },
+    });
+    await vi.waitFor(() => expect(fx.feishu.updates.at(-1)?.card.kind).toBe("sessionPicker"));
+    expect(JSON.stringify(fx.feishu.updates.at(-1)?.card)).toContain("我的会话");
+    const selected = await fx.session.handleCardAction({
+      messageId: picker.messageId, chatId: CHAT, action: { action: "select_chat", worktreeId: WORKTREE, sessionId: CHAT_SESSION, pickerRevision: picker.revision },
+    });
+    expect(selected.toast.type).toBe("loading");
+    await vi.waitFor(() => expect(fx.session.currentScope()?.target).toEqual(chatTarget));
+    // 选择卡就地改成“当前 Chat”。
+    await vi.waitFor(() => expect(fx.feishu.updates.at(-1)?.card.kind).toBe("chatCurrent"));
+  }
+
+  it("C3: 选中 Chat → 文本走 sendChat；忙时第二条进队列，回合结束后自动发出", async () => {
+    const fx = await setup();
+    await selectChat(fx);
+    expect(targetOf(await load(fx))).toEqual(chatTarget);
+
+    // 第一条：空闲直发。
+    await fx.session.handleText(text({ messageId: "c1", text: "第一句" }));
+    await vi.waitFor(() => expect(fx.orca.sentChats).toEqual([{ sessionId: CHAT_SESSION, text: "第一句" }]));
+    expect(sentTexts(fx).at(-1)).toContain("已受理");
+
+    // 第二条：这一轮还在跑 → 进队列，不直发。
+    await fx.session.handleText(text({ messageId: "c2", text: "第二句" }));
+    await vi.waitFor(() => expect(sentTexts(fx).some((t) => t.includes("已排队"))).toBe(true));
+    expect(fx.orca.sentChats).toHaveLength(1);
+
+    // 回合结束：发完成提醒，并推进队列（第二条发出）。
+    fx.orca.chatTurns = [doneTurn("t1", "最终回答")];
+    fx.orca.emit();
+    await vi.waitFor(() => expect(fx.orca.sentChats).toEqual([
+      { sessionId: CHAT_SESSION, text: "第一句" },
+      { sessionId: CHAT_SESSION, text: "第二句" },
+    ]));
+    await vi.waitFor(() => expect(sentTexts(fx).some((t) => t.includes("已完成"))).toBe(true));
+    expect(JSON.stringify(fx.feishu.updates.at(-1)?.card)).toContain("最终回答");
+  });
+
+  it("C3: 会话不在了（readChatTurn 返回 null）→ 解绑并回选择卡", async () => {
+    const fx = await setup();
+    await selectChat(fx);
+    fx.orca.chatTurns = [null];
+    fx.orca.emit();
+    await vi.waitFor(async () => expect(targetOf(await load(fx))).toBeNull());
+    expect(sentTexts(fx).some((t) => t.includes("Chat 会话已不在"))).toBe(true);
+    expect(fx.feishu.cards.at(-1)?.card.kind).toBe("workspacePicker");
   });
 });

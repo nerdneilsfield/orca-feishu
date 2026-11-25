@@ -3,6 +3,8 @@ import { PHASE, TERMINAL_KEYS } from "./contracts.js";
 import type {
   AgentState,
   CardBuilders,
+  ChatAvailability,
+  ChatSummary,
   FeishuCard,
   HistoryMessage,
   PendingShellCommand,
@@ -171,6 +173,16 @@ function terminalLine(terminal: TerminalSummary): string {
   return `**${displayTitle(terminal.title, terminal.agent ?? "终端", OVERVIEW_TITLE_LIMIT)}**\n${terminalMeta(terminal)}`;
 }
 
+const CHAT_AVAIL: Record<ChatAvailability, string> = {
+  available: "Chat 接口可用",
+  unreachable: "⚠️ 暂时连不上 Orca 的 Chat 接口",
+  incompatible: "⚠️ 当前 Orca 版本的 Chat 接口与本程序不兼容",
+};
+
+function chatLine(chat: ChatSummary): string {
+  return `**${displayTitle(chat.title, chat.agent ?? "Chat", OVERVIEW_TITLE_LIMIT)}**\n${oneLine(chat.agent ?? "agent")} · ${STATE_TEXT[chat.state]} · Chat`;
+}
+
 /** 总览里的一行 agent：标题、种类、状态，必要时带上所属 workspace。 */
 function agentLine(workspace: WorkspaceSummary, agent: TerminalSummary, currentPaneKey: string | null, withWorkspace: boolean): string {
   const marks = [
@@ -193,11 +205,16 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       if (input.reason) elements.push(md(`原因：${input.reason}`));
       if (busy) {
         // 进行中没有可靠的正文：对话记录里最新的一条可能属于上一轮。给当前工具和画面。
-        if (input.tool) {
+        if (input.text) elements.push(md(input.text));
+        if (input.tools && input.tools.length > 0) {
+          elements.push(md(`工具：${input.tools.map((tool) => tool.status ? `${oneLine(tool.name)}（${oneLine(tool.status)}）` : oneLine(tool.name)).join("、")}`));
+        } else if (input.tool) {
           const inputText = input.tool.input ? ` · ${oneLine(input.tool.input).slice(0, 200)}` : "";
           elements.push(md(`工具：${oneLine(input.tool.name)}${inputText}`));
         }
-        elements.push(input.screen === null ? md("等待画面…") : screenBlock(input.screen, "等待画面…"));
+        if (input.screen !== null) elements.push(screenBlock(input.screen, "等待画面…"));
+        else if (input.tools !== undefined) { if (!input.text) elements.push(md("等待助手输出…")); }
+        else elements.push(md("等待画面…"));
         if (input.startedAt !== null) elements.push(md(`已用时间：${formatDuration(Math.max(0, now() - input.startedAt))}`));
       } else if (input.phase !== PHASE.ENDED) {
         elements.push(md(input.text || "暂无助手内容"));
@@ -266,8 +283,9 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         body: { elements },
       };
     },
-    overview({ workspaces, currentPaneKey, boundWorktreeId, boundChatId, status }) {
+    overview({ workspaces, currentPaneKey, currentChatSessionId, boundWorktreeId, boundChatId, status }) {
       const { orca, orcaError, host, pollOk, lastPollAt, truncated, processRssBytes } = status;
+      const currentChatId = currentChatSessionId ?? null;
       const elements: Array<Record<string, unknown>> = [];
 
       // ── Orca ──
@@ -297,11 +315,13 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       // ── 终端 ──
       // 快照里只有 agent 行；普通 shell 终端要打开选择卡才看得到。
       const agents = workspaces.flatMap((w) => w.agents);
+      const chats = workspaces.flatMap((w) => w.chats);
       const waiting = agents.filter((a) => needsUser(a.state));
       const running = agents.filter((a) => a.state === "working");
       elements.push(md("**终端**"));
       elements.push(md([
         `${agents.length} 个 agent`,
+        chats.length > 0 ? `${chats.length} 个 Chat` : null,
         waiting.length > 0 ? `**${waiting.length} 个待你处理**` : null,
         running.length > 0 ? `${running.length} 个运行中` : null,
       ].filter(Boolean).join(" · ")));
@@ -314,9 +334,16 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         const meta = [oneLine(w.projectName), oneLine(w.status), w.id === boundWorktreeId ? "**当前**" : null].filter(Boolean).join(" · ");
         elements.push(md(`**${oneLine(w.name)}** · ${meta}`));
         for (const a of rest) elements.push(md(agentLine(w, a, currentPaneKey, false)));
+        for (const c of w.chats) {
+          const marks = [
+            oneLine(c.agent ?? "agent"), STATE_TEXT[c.state], "Chat",
+            c.sessionId === currentChatId ? "**当前**" : null,
+          ].filter(Boolean).join(" · ");
+          elements.push(md(`**${displayTitle(c.title, c.agent ?? "Chat", OVERVIEW_TITLE_LIMIT)}** · ${marks}`));
+        }
       }
       if (workspaces.length === 0) elements.push(md("目前没有 workspace。"));
-      else if (agents.length === 0) elements.push(md("目前没有打开的 agent。"));
+      else if (agents.length === 0 && chats.length === 0) elements.push(md("目前没有打开的 agent。"));
       if (boundChatId === null) elements.push(md("尚未绑定终端；选择终端后才能发消息。"));
 
       elements.push(...actionRows([
@@ -389,13 +416,14 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       else if (workspaces.length === 0) elements.push(md("目前没有 workspace。请先在 Orca 里创建。"));
 
       for (const w of items) {
-        const running = w.agents.filter((a) => a.state === "working").length;
-        const pending = w.agents.filter((a) => needsUser(a.state)).length;
+        const running = [...w.agents, ...w.chats].filter((a) => a.state === "working").length;
+        const pending = [...w.agents, ...w.chats].filter((a) => needsUser(a.state)).length;
         // “当前”按绑定的 workspace 判断：绑定普通 shell 终端时，它不在 agent 行里。
         const meta = [
           w.projectName || null,
           oneLine(w.status),
           `${w.terminalCount} 个终端`,
+          w.chats.length > 0 ? `${w.chats.length} 个 Chat` : null,
           running > 0 ? `${running} 运行中` : null,
           pending > 0 ? `⚠️ ${pending} 待处理` : null,
           currentWorktreeId !== null && w.id === currentWorktreeId ? "**当前**" : null,
@@ -427,10 +455,12 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
 
     sessionPicker(input) {
       const { workspace, terminals, pickerRevision, currentPaneKey, connected, truncated } = input;
+      const chats = input.chats ?? [];
+      const currentChatSessionId = input.currentChatSessionId ?? null;
       const elements: Array<Record<string, unknown>> = [
-        md(`**${oneLine(workspace.name)}**${workspace.projectName ? ` · ${oneLine(workspace.projectName)}` : ""}\n${terminals.length} 个终端`),
+        md(`**${oneLine(workspace.name)}**${workspace.projectName ? ` · ${oneLine(workspace.projectName)}` : ""}\n${terminals.length} 个终端${chats.length > 0 ? ` · ${chats.length} 个 Chat` : ""}`),
       ];
-      if (terminals.length === 0) {
+      if (terminals.length === 0 && chats.length === 0) {
         elements.push(md("这个 workspace 下还没有终端。"));
       }
       for (const t of terminals) {
@@ -442,6 +472,13 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
             ? md("暂不可选")
             : button("切换", { action: "select_terminal", paneKey: t.paneKey, pickerRevision, worktreeId: workspace.id }, "primary");
         elements.push(splitRow(md(terminalLine(t)), action));
+      }
+      for (const c of chats) {
+        const isCurrent = c.sessionId === currentChatSessionId;
+        const action = isCurrent
+          ? md("当前")
+          : button("切换", { action: "select_chat", sessionId: c.sessionId, pickerRevision, worktreeId: workspace.id }, "primary");
+        elements.push(splitRow(md(chatLine(c)), action));
       }
       elements.push(...actionRows([
         button("新开终端", { action: "new_terminal", worktreeId: workspace.id, pickerRevision }),
@@ -502,6 +539,28 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
               workspace ? `workspace：${oneLine(workspace.name)} · \`${oneLine(workspace.directory)}\`` : null,
             ].filter(Boolean).join("\n")),
             md("后续消息将发送到此终端。"),
+            ...navigation("status"),
+          ],
+        },
+      };
+    },
+
+    chatCurrent({ chat, workspace, availability }) {
+      return {
+        schema: SCHEMA,
+        header: {
+          title: { tag: "plain_text", content: "Orca · 当前 Chat" },
+          template: availability === "available" ? "grey" : "orange",
+        },
+        body: {
+          elements: [
+            md([
+              `**${displayTitle(chat.title, "Chat")}**`,
+              `${oneLine(chat.agent ?? "agent")} · ${STATE_TEXT[chat.state]} · Chat`,
+              workspace ? `workspace：${oneLine(workspace.name)} · \`${oneLine(workspace.directory)}\`` : null,
+            ].filter(Boolean).join("\n")),
+            md(CHAT_AVAIL[availability]),
+            md("后续消息将发送到此 Chat。"),
             ...navigation("status"),
           ],
         },

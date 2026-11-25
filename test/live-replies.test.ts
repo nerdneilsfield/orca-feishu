@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLiveReplies } from "../server/live-replies.js";
 import { createCardBuilders } from "../server/cards.js";
 import type { Mock } from "vitest";
-import type { BindingScope, FeishuCard, TerminalSummary } from "../server/contracts.js";
-import { PANE, WORKTREE, FakeOrca, terminal, workspace } from "./fake-orca.js";
+import type { BindingScope, ChatItem, ChatTurnView, FeishuCard, TerminalSummary } from "../server/contracts.js";
+import { CHAT_SESSION, CHAT_TARGET, PANE, TARGET, WORKTREE, FakeOrca, chat, terminal, workspace } from "./fake-orca.js";
 
-const scope: BindingScope = { generation: 1, worktreeId: WORKTREE, paneKey: PANE, handle: "term_1", chatId: "c" };
+const scope: BindingScope = { generation: 1, target: TARGET, chatId: "c" };
 const TITLE = "title-tab-1:leaf-1";
 /** 假时钟的“现在”：10 秒。比它早的 stateStartedAt 是已经开始的事情，比它晚的是之后发生的。 */
 const NOW = 10_000;
@@ -31,13 +31,14 @@ function setup(row: TerminalSummary | null, feishuOver: Partial<MockFeishu> = {}
   };
   const settled = vi.fn();
   const left = vi.fn();
-  const live = createLiveReplies({ orca, feishu, cards: createCardBuilders(), onTurnSettled: settled, onAgentLeft: left });
+  const gone = vi.fn();
+  const live = createLiveReplies({ orca, feishu, cards: createCardBuilders(), onTurnSettled: settled, onAgentLeft: left, onChatGone: gone });
   live.bind(scope);
   // 真实装配里由通知模块把变化和轮询交给 live-replies。
   orca.onChange((change) => live.apply(change));
   orca.onPoll(() => { void live.poll(); });
   const lastCard = (): string => JSON.stringify(feishu.updateCard.mock.calls.at(-1)?.[1]);
-  return { live, orca, feishu, settled, left, lastCard };
+  return { live, orca, feishu, settled, left, gone, lastCard };
 }
 
 const working = (text: string | null = null) => terminal({ paneKey: PANE, state: "working", stateStartedAt: START, lastAssistantMessage: text });
@@ -197,7 +198,7 @@ describe("live replies: 回复卡与完成提醒 (A4)", () => {
     const t = setup(working());
     await flush();
     await cycle(t, done(null));
-    t.live.bind({ ...scope, generation: 2, paneKey: "tab-2:leaf-2" });
+    t.live.bind({ ...scope, generation: 2, target: { kind: "terminal", worktreeId: WORKTREE, paneKey: "tab-2:leaf-2", handle: "term_2" } });
     for (let i = 0; i < 3; i++) await cycle(t);
     expect(t.feishu.sendText).not.toHaveBeenCalled();
     expect(t.feishu.updateCard).not.toHaveBeenCalled();
@@ -396,5 +397,89 @@ describe("live replies: agent 离开", () => {
     await flush();
     expect(t.lastCard()).toContain("agent 已退出");
     t.live.close();
+  });
+});
+
+describe("live replies: Chat (C3)", () => {
+  const CHAT_SCOPE: BindingScope = { generation: 1, target: CHAT_TARGET, chatId: "c" };
+  const item = (text: string): ChatItem => ({ itemId: `m-${text}`, kind: "assistant", text });
+  const view = (turnId: string | null, state: string, items: ChatItem[] = [], working = state === "running"): ChatTurnView =>
+    ({ working, actionablePromptIds: [], turn: turnId ? { turnId, state } : null, items });
+
+  function setupChat(turns: Array<ChatTurnView | null | "throw">) {
+    const orca = new FakeOrca();
+    orca.workspaces = [workspace([], { chats: [chat({ sessionId: CHAT_SESSION, title: "My Chat", state: "working" })] })];
+    orca.chatTurns = turns;
+    const feishu: MockFeishu = {
+      sendText: vi.fn(async () => {}),
+      sendCard: vi.fn(async (_chatId: string, _card: FeishuCard) => "card-1"),
+      updateCard: vi.fn(async (_messageId: string, _card: FeishuCard) => {}),
+    };
+    const settled = vi.fn();
+    const gone = vi.fn();
+    const live = createLiveReplies({ orca, feishu, cards: createCardBuilders(), onTurnSettled: settled, onAgentLeft: vi.fn(), onChatGone: gone });
+    live.bind(CHAT_SCOPE);
+    orca.onChange((change) => live.apply(change));
+    orca.onPoll(() => { void live.poll(); });
+    const chatCycle = async (): Promise<void> => { orca.emit(); await flush(); await vi.advanceTimersByTimeAsync(1100); };
+    const cardText = (): string => JSON.stringify(feishu.updateCard.mock.calls.at(-1)?.[1] ?? feishu.sendCard.mock.calls.at(-1)?.[1]);
+    return { live, orca, feishu, settled, gone, chatCycle, cardText };
+  }
+
+  it("回合开始开卡；结束时更新成已完成、发提醒并推进队列", async () => {
+    const t = setupChat([view("t1", "running", [item("部分回答")])]);
+    await t.chatCycle();
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
+    const card = JSON.stringify(t.feishu.sendCard.mock.calls[0]![1]);
+    expect(card).toContain("My Chat");
+    expect(card).toContain("部分回答");
+    expect(t.settled).not.toHaveBeenCalled();
+
+    t.orca.chatTurns = [view("t1", "completed", [item("最终回答")])];
+    await t.chatCycle();
+    expect(t.cardText()).toContain("最终回答");
+    expect(t.feishu.sendText).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(t.feishu.sendText.mock.calls[0]![1])).toContain("已完成");
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    t.live.close();
+  });
+
+  it("两次轮询之间 turnId 换了：旧回合只收尾一次（正文取上一帧），新回合开新卡", async () => {
+    const t = setupChat([view("t1", "running", [item("旧的")])]);
+    await t.chatCycle();
+    t.orca.chatTurns = [view("t2", "running", [item("新的")])];
+    await t.chatCycle();
+    expect(t.feishu.sendText).toHaveBeenCalledTimes(1);
+    expect(t.settled).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(t.feishu.updateCard.mock.calls)).toContain("旧的");
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(2);
+    t.live.close();
+  });
+
+  it("/clear：封口为已清空，不发完成提醒、不推进队列", async () => {
+    const t = setupChat([view("t1", "running", [item("部分")])]);
+    await t.chatCycle();
+    t.orca.chatTurns = [view(null, "running", [], false)];
+    await t.chatCycle();
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
+    expect(t.settled).not.toHaveBeenCalled();
+    expect(t.cardText()).toContain("会话已清空");
+    t.live.close();
+  });
+
+  it("recordMissing → 交给 session 解绑；不可用时不读回合", async () => {
+    const t = setupChat([view("t1", "running")]);
+    await t.chatCycle();
+    t.orca.chatTurns = [null];
+    await t.chatCycle();
+    expect(t.gone).toHaveBeenCalledTimes(1);
+
+    const u = setupChat([view("t1", "running")]);
+    u.orca.chatAvailabilityState = "unreachable";
+    await u.chatCycle();
+    expect(u.orca.chatTurnCalls).toBe(0);
+    expect(u.feishu.sendCard).not.toHaveBeenCalled();
+    t.live.close();
+    u.live.close();
   });
 });

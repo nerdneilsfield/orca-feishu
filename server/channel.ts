@@ -47,6 +47,12 @@ const cardActionSchema = z.discriminatedUnion("action", [
     paneKey: z.string().min(1),
     pickerRevision: z.number().int(),
   }),
+  z.object({
+    action: z.literal("select_chat"),
+    worktreeId: z.string().min(1),
+    sessionId: z.string().min(1),
+    pickerRevision: z.number().int(),
+  }),
   z.object({ action: z.literal("refresh_agents"), pickerRevision: z.number().int() }),
   z.object({
     action: z.literal("page_agents"),

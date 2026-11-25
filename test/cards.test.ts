@@ -14,7 +14,7 @@ function terminal(over: Partial<TerminalSummary> & { paneKey: string }): Termina
 }
 
 function workspace(agents: TerminalSummary[] = [], over: Partial<WorkspaceSummary> = {}): WorkspaceSummary {
-  return { id: "r1::/tmp/proj", name: "master", projectName: "proj", repoId: "r1", directory: "/tmp/proj", status: "idle", terminalCount: agents.length, agents, ...over };
+  return { id: "r1::/tmp/proj", name: "master", projectName: "proj", repoId: "r1", directory: "/tmp/proj", status: "idle", terminalCount: agents.length, agents, chats: [], ...over };
 }
 
 function collectButtons(card: Record<string, unknown>): Array<Record<string, unknown>> {
@@ -440,5 +440,68 @@ describe("标题", () => {
     expect(displayTitle(null, "fb")).toBe("fb");
     expect(displayTitle("长".repeat(200), "fb")).toHaveLength(61);
     expect(displayTitle("a\nb   c", "fb")).toBe("a b c");
+  });
+});
+
+describe("Chat 卡片", () => {
+  const CHAT = { sessionId: "s1", worktreeId: "r1::/tmp/proj", agent: "claude", title: "My Chat", state: "done" as const, stateStartedAt: 1000, lastAssistantMessage: null };
+
+  test("第二层把 Chat 列在终端后面；切换按钮带 select_chat；当前的那个没有按钮", () => {
+    const card = builders.sessionPicker({
+      workspace: workspace([terminal({ paneKey: PANE })], { chats: [CHAT] }),
+      terminals: [terminal({ paneKey: PANE })],
+      chats: [CHAT],
+      pickerRevision: 4,
+      currentPaneKey: null,
+      currentChatSessionId: "s1",
+      connected: true,
+      truncated: false,
+    });
+    const text = collectMarkdown(card);
+    expect(text).toContain("1 个终端 · 1 个 Chat");
+    expect(text).toContain("**My Chat**");
+    expect(text).toContain("claude · 空闲 · Chat");
+    // 当前 Chat 不给切换按钮。
+    expect(collectButtons(card).map(callbackValue).filter((v) => v["action"] === "select_chat")).toEqual([]);
+
+    const other = builders.sessionPicker({
+      workspace: workspace(), terminals: [], chats: [CHAT], pickerRevision: 4,
+      currentPaneKey: null, currentChatSessionId: null, connected: true, truncated: false,
+    });
+    const picks = collectButtons(other).map(callbackValue).filter((v) => v["action"] === "select_chat");
+    expect(picks).toEqual([{ action: "select_chat", worktreeId: "r1::/tmp/proj", sessionId: "s1", pickerRevision: 4 }]);
+    // sessionId 落在 value 前 128 个字符里：同一张卡上的 Chat 靠它区分。
+    expect(JSON.stringify(picks[0]).slice(0, 128)).toContain("s1");
+  });
+
+  test("当前 Chat 卡显示 agent、标题、状态和可用性", () => {
+    const card = builders.chatCurrent({ chat: CHAT, workspace: workspace(), availability: "available" });
+    expect(collectMarkdown(card)).toContain("**My Chat**");
+    expect(collectMarkdown(card)).toContain("claude · 空闲 · Chat");
+    expect(collectMarkdown(card)).toContain("Chat 接口可用");
+    expect(header(card)).toEqual({ title: "Orca · 当前 Chat", template: "grey" });
+
+    const bad = builders.chatCurrent({ chat: CHAT, workspace: null, availability: "incompatible" });
+    expect(collectMarkdown(bad)).toContain("不兼容");
+    expect(header(bad)).toEqual({ title: "Orca · 当前 Chat", template: "orange" });
+  });
+
+  test("总览里统计 Chat，并把当前的那个标出来", () => {
+    const card = builders.overview({
+      workspaces: [workspace([terminal({ paneKey: PANE })], { chats: [CHAT] })],
+      currentPaneKey: null, currentChatSessionId: "s1", boundWorktreeId: "r1::/tmp/proj", boundChatId: "c",
+      status: status(),
+    });
+    const text = collectMarkdown(card);
+    expect(text).toContain("1 个 agent · 1 个 Chat");
+    expect(text).toContain("**My Chat** · claude · 空闲 · Chat · **当前**");
+  });
+
+  test("第一层 workspace 卡的计数含 Chat", () => {
+    const card = builders.workspacePicker({
+      workspaces: [workspace([terminal({ paneKey: PANE })], { chats: [CHAT] })],
+      page: 0, pickerRevision: 1, currentWorktreeId: null, connected: true, truncated: false,
+    });
+    expect(collectMarkdown(card)).toContain("1 个终端 · 1 个 Chat");
   });
 });

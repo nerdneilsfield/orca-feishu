@@ -20,7 +20,7 @@ function fakeFeishu(events: string[] = []): { port: FeishuPort; feishu: { sendTe
 
 function stateWithBinding() {
   const state = emptyState();
-  state.binding = { chatId: "c", openId: "owner", target: REF, bindingRevision: 1, pickerMessageId: null, pickerRevision: 0, pickerWorkspaceId: null };
+  state.binding = { chatId: "c", openId: "owner", target: { kind: "terminal", ...REF }, bindingRevision: 1, pickerMessageId: null, pickerRevision: 0, pickerWorkspaceId: null };
   return state;
 }
 

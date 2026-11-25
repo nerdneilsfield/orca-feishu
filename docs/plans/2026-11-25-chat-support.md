@@ -277,12 +277,37 @@ C1 各项 → 测试：
 
 ### T2：目标联合、状态迁移、Chat 的选择与对话
 
-Status: pending
+Status: done
 Depends on: T1
 Acceptance: C2、C3
 Targets: `server/contracts.ts`、`server/store.ts`、`server/session.ts`（含 `/status`、`/close`、`startup` 对 `Target` 的收窄；Chat 的 `/close`、`/history` 在本任务回“稍后支持”）、`server/live-replies.ts`、`server/notifications.ts`、`server/cards.ts`（选择卡两层、`current`、`overview`）、`server/channel.ts`（`select_chat`）、`server/history.ts`（对 `Target` 的收窄）、`server/orca.ts`（快照里的 Chat 行和事件）、对应测试
 
 Evidence:
+
+改了这些文件：`server/contracts.ts`（`Target`/`targetKey`/`TargetSummary`/`ChatSummary`/`isTerminalSummary`、`WorkspaceSummary.chats`、`StatusChange` 改用 `TargetSummary`、`Binding.target`、`BindingScope` 改为 `{generation, target, chatId}`、`ReplyView.tools`、版本号 3、`CardAction.select_chat`、`CardBuilders.sessionPicker.chats`/`chatCurrent`/`overview.currentChatSessionId`、`SessionController.boundTargetKey`、`OrcaPort.chatAvailabilityCached`）、`server/store.ts`（版本 3 schema + 版本 2 迁移）、`server/orca.ts`（快照保留 Chat 行并投影成 `chats`、事件键用 `targetKey`、可用性缓存），`server/live-replies.ts`（Chat 分支）、`server/session.ts`（目标化的绑定/队列/在途、`select_chat`、Chat 发送与排队、`/close`、`/history`、`startup` 的类型收窄、Chat 丢失解绑）、`server/cards.ts`（两层选择卡、`current`、`chatCurrent`、总览、回复卡的 Chat 内容）、`server/channel.ts`（`select_chat` 校验）、`server/notifications.ts`（`boundTargetKey`；未绑定 Chat 提醒留给 T4）、`index.server.ts`（日志字段），以及 `test/store.test.ts`、`test/orca.test.ts`、`test/live-replies.test.ts`、`test/session.test.ts`、`test/cards.test.ts`、`test/channel.test.ts`、`test/notifications.test.ts`、`test/fake-orca.ts`。
+
+C2（`test/store.test.ts`）：「migrates a version 2 file: target gains kind: terminal, queue kept, version becomes 3」（含绑定与队列、缺 `inFlight`，加载为版本 3，保存再加载不变）；「migrates a version 2 file with binding null or target null」（`binding` 为 null 的一份、`target` 为 null 的一份）；既有的「refuses a version 1 state file instead of migrating or overwriting it」。
+
+C3：
+- `test/live-replies.test.ts` · Chat (C3)：「回合开始开卡；结束时更新成已完成、发提醒并推进队列」；「两次轮询之间 turnId 换了：旧回合只收尾一次（正文取上一帧），新回合开新卡」；「/clear：封口为已清空，不发完成提醒、不推进队列」；「recordMissing → 交给 session 解绑；不可用时不读回合」。
+- `test/session.test.ts` · Chat (C3)：「选中 Chat → 文本走 sendChat；忙时第二条进队列，回合结束后自动发出」；「会话不在了（readChatTurn 返回 null）→ 解绑并回选择卡」。
+- `test/orca.test.ts` · Chat 快照：「保留 Chat 行：workspace.chats 是会话摘要；变化事件的 key 是 chat:<sessionId>」。
+- `test/cards.test.ts` · Chat 卡片：「第二层把 Chat 列在终端后面；切换按钮带 select_chat；当前的那个没有按钮」；「当前 Chat 卡显示 agent、标题、状态和可用性」；「总览里统计 Chat，并把当前的那个标出来」；「第一层 workspace 卡的计数含 Chat」。
+- `test/channel.test.ts`：「select_chat 的合法 value 也透传」，非法列表加了 `select_chat` 的三种坏 value（缺字段、`sessionId` 为空、`pickerRevision` 非整数）。
+- 终端原有测试全部通过（`test/session.test.ts`、`test/live-replies.test.ts`、`test/cards.test.ts`、`test/notifications.test.ts`）；改动只限测试里 `BindingScope`/`binding.target`/`boundTargetKey` 的形状。
+
+冒烟（脚本 `/tmp/orca-feishu-chat/t2-smoke/smoke.ts`，未进仓库）：真 `createOrcaPort` + 真 `session`，飞书是打印卡片的假端口。用 CLI 开一个带初始 prompt 的 Chat（进快照）→ 两级选择卡选中它（第一层计数含 Chat、第二层列在终端后面、选中后就地改成「当前 Chat」）→ 发一条消息，回复卡更新成完成、收到完成提醒 → 回合进行中再发一条，进队列并在回合结束后自动发出、收到回答 → 再开一个终端 agent 并用选择卡切回去，发一条消息，回复卡与完成提醒正常（终端路径无回归）→ `closeChat` 与 `closeTerminal` 收尾。全部 PASS；最后 `agent list --json` 与 `terminal list --worktree=id:<测试项目>` 都为空。
+
+与计划不一致或我做的决定：
+
+1. **缓存的可用性**：新增 `OrcaPort.chatAvailabilityCached()`（同步）。适配层在每个成功的轮询周期、当前缓存不是 `available` 时后台探测一次（`agentSession.agents`）并缓存；`available` 之后不再重探。计划写的是同步的 `chatAvailability()`，T1 把它做成了异步探测；为不破坏 T1，我保留异步探测并另加同步读取。`incompatible` 保持到 `runtimeId` 变化、以及从 `available` 降级，都留给 T4（C6）。
+2. **`ChatTurnView.items` 是本回合的条目**（T1 已定：`turnScope.turnItemId === latestTurn.itemId`）。因此“两次轮询之间旧回合结束”时，旧回合的正文从 live-replies 记住的**上一帧**视图里取；取不到就写“已结束，正文请看 /history”。
+3. **`interrupt` 对 Chat 按 queue 处理**（T3 做取消）；用户会看到“…（Chat 的打断稍后支持）”。
+4. **未绑定 Chat 的提醒不做**（notifications 跳过非终端行），留给 T4 的“提醒”。
+5. **Chat 的 `/close`、`/history` 回“稍后支持”**（T4）。`/status` 用 `cards.chatCurrent` 显示 agent/标题/状态/可用性。
+6. **行消失不解绑**：绑定的 Chat 忽略快照变化；只有 `readChatTurn` 返回 null（recordMissing）或写操作 `not_found`（= `gone`）才按“绑定丢失”处理（解绑 + 清队列 + 回选择卡）。可用性不是 `available` 时不做判定。
+7. `BindingScope` 改为 `{generation, target, chatId}`；`SessionController.boundPaneKey` 改名 `boundTargetKey`（返回 `targetKey`）。终端测试里 `currentScope()?.paneKey` 换成 `scopePane(...)` 辅助函数；`orca.send`/`sendKey`/`getTerminalFresh` 仍收纯 `TerminalRef`（不把 `kind` 传进去），终端断言不变。
+8. `sendChat` 返回 `not_found` 时按“会话不在了”解绑，而不是像终端那样只提示。
 
 ### T3：审批、提问、取消
 

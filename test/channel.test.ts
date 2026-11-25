@@ -74,7 +74,7 @@ function makeSession(over: Partial<SessionController> = {}): SessionController {
     startup: vi.fn().mockResolvedValue(undefined),
     pumpQueue() {},
     currentScope: (): BindingScope | null => null,
-    boundPaneKey: () => null,
+    boundTargetKey: () => null,
     boundChatId: () => null,
     markNotified: vi.fn().mockResolvedValue(true),
     close: vi.fn().mockResolvedValue(undefined),
@@ -305,6 +305,19 @@ describe("cardAction 监听", () => {
     await feishu.stop();
   });
 
+  test("select_chat 的合法 value 也透传（sessionId 非空、revision 是整数）", async () => {
+    const VALID_SELECT_CHAT = { action: "select_chat", worktreeId: "r1::/tmp/proj", sessionId: "sess-1", pickerRevision: 3 };
+    const { feishu, fake } = setup();
+    const session = makeSession({
+      handleCardAction: vi.fn().mockResolvedValue({ toast: { type: "success", content: "已绑定" } }),
+    });
+    await feishu.start(session);
+    const res = await fake.handlers["cardAction"]?.(cardEvt(VALID_SELECT_CHAT));
+    expect(res).toEqual({ toast: { type: "success", content: "已绑定" } });
+    expect(session.handleCardAction).toHaveBeenCalledWith(expect.objectContaining({ action: VALID_SELECT_CHAT }));
+    await feishu.stop();
+  });
+
   test("非法/旧格式 value 一律拒绝且不调用 session、不泄露信息", async () => {
     const { feishu, fake } = setup();
     const session = makeSession();
@@ -314,6 +327,9 @@ describe("cardAction 监听", () => {
       42,
       null,
       { action: "select_terminal" },
+      { action: "select_chat" },
+      { action: "select_chat", worktreeId: "r1::/tmp/proj", sessionId: "", pickerRevision: 1 },
+      { action: "select_chat", worktreeId: "r1::/tmp/proj", sessionId: "s", pickerRevision: 1.5 },
       { action: "select_agent", agentId: "a1", pickerRevision: 3 },
       { action: "approve_permission", agentId: "a", requestId: "" },
       { action: "nope", pickerRevision: 1 },

@@ -17,7 +17,7 @@ function binding(): NonNullable<PersistedState["binding"]> {
   return {
     chatId: "chat1",
     openId: "ou_1",
-    target: REF,
+    target: { kind: "terminal", ...REF },
     bindingRevision: 3,
     pickerMessageId: "mid-1",
     pickerRevision: 2,
@@ -53,11 +53,41 @@ describe("createFileStore", () => {
     expect(await store.load()).toEqual(s);
   });
 
-  it("loads a version 2 file that predates inFlight", async () => {
-    const p = await tmpFile("no-inflight.json");
-    const { inFlight: _omit, ...rest } = emptyState();
-    await fs.writeFile(p, JSON.stringify(rest), "utf8");
+  it("migrates a version 2 file: target gains kind: terminal, queue kept, version becomes 3", async () => {
+    const p = await tmpFile("v2.json");
+    const v2 = {
+      version: 2,
+      binding: {
+        chatId: "chat1", openId: "ou_1", target: { worktreeId: "r1::/tmp/proj", paneKey: "tab:leaf", handle: "term_1" },
+        bindingRevision: 3, pickerMessageId: "mid-1", pickerRevision: 2, pickerWorkspaceId: "w1",
+      },
+      queue: { "tab:leaf": [{ id: "q-0", text: "排队的一条", at: 9 }] },
+      sendBehavior: "steer",
+      shellJobs: [], shellPending: null, deliveries: {}, notified: [],
+    };
+    await fs.writeFile(p, JSON.stringify(v2), "utf8");
+    const loaded = await createFileStore(p).load();
+    expect(loaded.version).toBe(3);
+    expect(loaded.binding?.target).toEqual({ kind: "terminal", worktreeId: "r1::/tmp/proj", paneKey: "tab:leaf", handle: "term_1" });
+    expect(loaded.queue["tab:leaf"]).toHaveLength(1);
+    // 版本 2 没有 inFlight：缺省为空，不算损坏。
+    expect(loaded.inFlight).toEqual({});
+    // 保存再加载不变。
+    await createFileStore(p).save(loaded);
+    expect(await createFileStore(p).load()).toEqual(loaded);
+  });
+
+  it("migrates a version 2 file with binding null or target null", async () => {
+    const p = await tmpFile("v2-null.json");
+    const base = { version: 2, queue: {}, sendBehavior: "queue", shellJobs: [], shellPending: null, deliveries: {}, notified: [] };
+    await fs.writeFile(p, JSON.stringify({ ...base, binding: null }), "utf8");
     expect(await createFileStore(p).load()).toEqual(emptyState());
+
+    const p2 = await tmpFile("v2-target-null.json");
+    await fs.writeFile(p2, JSON.stringify({ ...base, binding: { chatId: "c", openId: "o", target: null, bindingRevision: 1, pickerMessageId: null, pickerRevision: 0, pickerWorkspaceId: null } }), "utf8");
+    const loaded = await createFileStore(p2).load();
+    expect(loaded.version).toBe(3);
+    expect(loaded.binding?.target).toBeNull();
   });
 
   it("throws StoreCorruptError on invalid JSON", async () => {

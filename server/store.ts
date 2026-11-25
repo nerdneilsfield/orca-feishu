@@ -10,10 +10,26 @@ const terminalRefSchema = z.object({
   handle: z.string(),
 });
 
-const bindingSchema = z.object({
+const targetSchema = z.discriminatedUnion("kind", [
+  terminalRefSchema.extend({ kind: z.literal("terminal") }),
+  z.object({ kind: z.literal("chat"), worktreeId: z.string(), sessionId: z.string() }),
+]);
+
+/** 版本 2 的 target 没有 kind；迁移时补上。 */
+const bindingV2Schema = z.object({
   chatId: z.string(),
   openId: z.string(),
   target: terminalRefSchema.nullable(),
+  bindingRevision: z.number().int().nonnegative(),
+  pickerMessageId: z.string().nullable(),
+  pickerRevision: z.number().int().nonnegative(),
+  pickerWorkspaceId: z.string().nullable(),
+});
+
+const bindingSchema = z.object({
+  chatId: z.string(),
+  openId: z.string(),
+  target: targetSchema.nullable(),
   bindingRevision: z.number().int().nonnegative(),
   pickerMessageId: z.string().nullable(),
   pickerRevision: z.number().int().nonnegative(),
@@ -54,9 +70,8 @@ const pendingShellSchema = z.object({
 });
 
 // 版本 1 的状态文件属于另一个宿主：绑定对象和状态文件路径都变了，不做迁移。
-const stateSchema = z.object({
-  version: z.literal(2),
-  binding: bindingSchema.nullable(),
+// 版本 2 → 3：binding.target 补上 kind: "terminal"（`migrateV2`）。
+const SHARED_STATE_FIELDS = {
   queue: z.record(z.string(), z.array(queuedSchema)),
   // 旧的状态文件没有这个字段；缺省就是空的，不算损坏。
   inFlight: z.record(z.string(), queuedSchema).default({}),
@@ -65,7 +80,26 @@ const stateSchema = z.object({
   shellPending: pendingShellSchema.nullable(),
   deliveries: z.record(z.string(), deliverySchema),
   notified: z.array(z.object({ key: z.string(), at: z.number() })),
+};
+
+const stateV3Schema = z.object({
+  version: z.literal(3),
+  binding: bindingSchema.nullable(),
+  ...SHARED_STATE_FIELDS,
 });
+
+const stateV2Schema = z.object({
+  version: z.literal(2),
+  binding: bindingV2Schema.nullable(),
+  ...SHARED_STATE_FIELDS,
+});
+
+function migrateV2(v2: z.output<typeof stateV2Schema>): PersistedState {
+  const binding = v2.binding
+    ? { ...v2.binding, target: v2.binding.target ? { kind: "terminal" as const, ...v2.binding.target } : null }
+    : null;
+  return { ...v2, version: 3, binding };
+}
 
 function takeNewestRecord<T>(
   rec: Record<string, T>,
@@ -75,7 +109,7 @@ function takeNewestRecord<T>(
 
 function trimState(state: PersistedState): PersistedState {
   return {
-    version: 2,
+    version: 3,
     binding: state.binding,
     queue: state.queue,
     inFlight: state.inFlight,
@@ -105,9 +139,11 @@ export function createFileStore(filePath: string): Store {
       } catch (err) {
         throw new StoreCorruptError(filePath, err);
       }
-      const checked = stateSchema.safeParse(parsed);
-      if (!checked.success) throw new StoreCorruptError(filePath, checked.error);
-      return checked.data;
+      const checked = stateV3Schema.safeParse(parsed);
+      if (checked.success) return checked.data;
+      const legacy = stateV2Schema.safeParse(parsed);
+      if (legacy.success) return migrateV2(legacy.data);
+      throw new StoreCorruptError(filePath, legacy.error);
     },
 
     async save(state: PersistedState): Promise<void> {

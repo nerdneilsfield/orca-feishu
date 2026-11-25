@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createCardBuilders } from "./server/cards";
 import { createFeishuChannel } from "./server/channel";
+import { targetKey } from "./server/contracts";
 import type { BridgeConfig, CardBuilders, FeishuChannel, OrcaPort, ShellPort, Store } from "./server/contracts";
 import { idHint, logError, logInfo } from "./server/log";
 import { registerNotifications } from "./server/notifications";
@@ -84,7 +85,8 @@ export async function startBridge(config: BridgeConfig, parts: BridgeParts): Pro
   await channel.start(session);
   // 飞书连上了才核对上次的绑定、推进队列：这两件事都要往聊天里发消息。
   await session.startup();
-  logInfo("startup.ready", { orcaReady: orca.isReady(), paneKey: idHint(session.currentScope()?.paneKey) });
+  const readyScope = session.currentScope();
+  logInfo("startup.ready", { orcaReady: orca.isReady(), target: readyScope ? idHint(targetKey(readyScope.target)) : undefined });
   let stopped = false;
   return async () => {
     if (stopped) return;

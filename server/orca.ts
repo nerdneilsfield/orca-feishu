@@ -525,16 +525,21 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     void probeChat().catch((err: unknown) => logError("orca.chat.availability.failed", err));
   }
 
-  /** 写操作得到 incompatible：这个运行时与本程序对不上。保持到 runtimeId 变化，期间不再重探。 */
-  function markChatIncompatible(): void {
+  /**
+   * 写操作得到 incompatible：这个运行时与本程序对不上。保持到 runtimeId 变化，期间不再重探。
+   * runtimeId 是请求发出时的那个运行时：旧运行时（orcad 重启前）发出的请求在新运行时才回来报错时，
+   * 不能拿它把健康的运行时锁成只读。
+   */
+  function markChatIncompatible(runtimeId: string | null): void {
+    if (runtimeId !== null && rpc.runtimeId() !== runtimeId) return;
     probeSeq += 1;
-    probedRuntimeId = rpc.runtimeId();
+    probedRuntimeId = runtimeId ?? rpc.runtimeId();
     chatAvailabilityCache = "incompatible";
   }
 
-  /** 写操作的失败结果：是 incompatible 就同时降级缓存，原样返回。 */
-  function noted<F extends Extract<ChatResult, { ok: false }>>(failure: F): F {
-    if (failure.reason === "incompatible") markChatIncompatible();
+  /** 写操作的失败结果：是 incompatible 就同时降级缓存，原样返回。runtimeId 取请求发出时的那个。 */
+  function noted<F extends Extract<ChatResult, { ok: false }>>(failure: F, runtimeId: string | null): F {
+    if (failure.reason === "incompatible") markChatIncompatible(runtimeId);
     return failure;
   }
 
@@ -543,8 +548,14 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
    * 读不到同样说明它与本程序不兼容，写操作的降级规则在这里也适用。
    */
   function readFailure(r: Extract<RpcResult, { ok: false }>): Error {
-    if (r.kind === "incompatible") markChatIncompatible();
+    if (r.kind === "incompatible") markChatIncompatible(r.runtimeId);
     return new Error(rpcErrorMessage(r));
+  }
+
+  /** 外层成功、结构却对不上：同样说明运行时与本程序不兼容（读方法要么重命名了、要么换了形状）。 */
+  function shapeFailure(message: string, runtimeId: string | null): Error {
+    markChatIncompatible(runtimeId);
+    return new Error(message);
   }
 
   function toSummary(row: z.output<typeof agentRowSchema>): TerminalSummary {
@@ -818,7 +829,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
         throw readFailure(r);
       }
       const parsed = chatHistorySchema.safeParse(r.result);
-      if (!parsed.success) throw new Error("agentSession.history returned an unexpected shape");
+      if (!parsed.success) throw shapeFailure("agentSession.history returned an unexpected shape", r.runtimeId);
       const page = parsed.data.page;
       return {
         working: page.working,
@@ -842,7 +853,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
         throw readFailure(r);
       }
       const parsed = chatHistorySchema.safeParse(r.result);
-      if (!parsed.success) throw new Error("agentSession.history returned an unexpected shape");
+      if (!parsed.success) throw shapeFailure("agentSession.history returned an unexpected shape", r.runtimeId);
       const page = parsed.data.page;
       const next = page.window?.nextCursor ?? null;
       return {
@@ -864,7 +875,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
           throw readFailure(r);
         }
         const parsed = chatRequestsPageSchema.safeParse(r.result);
-        if (!parsed.success) throw new Error("agentSession.currentRequests returned an unexpected shape");
+        if (!parsed.success) throw shapeFailure("agentSession.currentRequests returned an unexpected shape", r.runtimeId);
         const page = parsed.data;
         if (page.restart === true) {
           restarts += 1;
@@ -875,7 +886,13 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
           continue;
         }
         json += page.json ?? "";
-        if (page.nextCursor === null || page.nextCursor === undefined) return parseChatRequests(json, loggedUnreadable);
+        if (page.nextCursor === null || page.nextCursor === undefined) {
+          try {
+            return parseChatRequests(json, loggedUnreadable);
+          } catch (err) {
+            throw shapeFailure(err instanceof Error ? err.message : "agentSession.currentRequests returned an invalid payload", r.runtimeId);
+          }
+        }
         cursor = page.nextCursor;
       }
       throw new Error("agentSession.currentRequests did not finish");
@@ -889,31 +906,34 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
         fields: { body: { kind: "message", role: "user", blocks: [{ type: "text", text }] } },
       });
       const m = chatMutation(r, chatContentFailure);
-      return m.ok ? { ok: true } : sendFromFailure(noted(m));
+      return m.ok ? { ok: true } : sendFromFailure(noted(m, r.runtimeId));
     },
 
     async cancelChat(sessionId, turnId) {
-      const m = chatMutation(await rpc.mutate({ method: "agentSession.cancel", sessionId, fields: { turnId } }));
-      if (!m.ok) return noted(m);
+      const r = await rpc.mutate({ method: "agentSession.cancel", sessionId, fields: { turnId } });
+      const m = chatMutation(r);
+      if (!m.ok) return noted(m, r.runtimeId);
       const value = cancelledSchema.safeParse(m.value);
       return { ok: true, cancelled: value.success && value.data.cancelled === true };
     },
 
     async respondApproval(sessionId, itemId, revision, optionId) {
       // RPC 名与指纹域名不同：指纹用 `agentSession.respondTo:approval`。
-      const m = chatMutation(await rpc.mutate({
+      const r = await rpc.mutate({
         method: "agentSession.respondToApproval", fingerprintMethod: "agentSession.respondTo:approval", sessionId,
         fields: { itemId, expectedRevision: revision, optionId },
-      }), chatContentFailure);
-      return m.ok ? { ok: true } : noted(m);
+      });
+      const m = chatMutation(r, chatContentFailure);
+      return m.ok ? { ok: true } : noted(m, r.runtimeId);
     },
 
     async respondQuestion(sessionId, itemId, revision, questionId, optionId) {
-      const m = chatMutation(await rpc.mutate({
+      const r = await rpc.mutate({
         method: "agentSession.respondToQuestion", fingerprintMethod: "agentSession.respondTo:question", sessionId,
         fields: { itemId, expectedRevision: revision, answers: [{ questionId, optionIds: [optionId] }] },
-      }), chatContentFailure);
-      return m.ok ? { ok: true } : noted(m);
+      });
+      const m = chatMutation(r, chatContentFailure);
+      return m.ok ? { ok: true } : noted(m, r.runtimeId);
     },
 
     async launchChat(worktreeId, agent) {
@@ -933,7 +953,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     async closeChat(sessionId) {
       // close 参数严格为 { sessionId }，不带 envelope。
       const r = await rpc.call("agentSession.close", { sessionId });
-      return r.ok ? { ok: true } : noted(chatFailure(r));
+      return r.ok ? { ok: true } : noted(chatFailure(r), r.runtimeId);
     },
 
     onChange(handler) {

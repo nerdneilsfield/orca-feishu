@@ -425,6 +425,15 @@ describe("Chat：readChatTurn 投影", () => {
     expect(view!.items).toEqual([{ itemId: "a", kind: "assistant", text: "new" }]);
   });
 
+  it("两轮之间（history-between-turns）：working 为真，latestTurn 还是已结束的旧回合", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: chatFixture("history-between-turns").result });
+    const view = await port.readChatTurn("s");
+    // 上一条消息刚发出、新回合还没开：working 为真，但 latestTurn 仍是已结束的 A。
+    expect(view!.working).toBe(true);
+    expect(view!.turn!.state).not.toBe("running");
+  });
+
   it("会话不存在（recordMissing）返回 null；其他失败抛错", async () => {
     const { port, relay } = await chatPort();
     relay.enqueue(errorReply("agent_session_identity_required"));
@@ -758,11 +767,54 @@ describe("Chat：可用性的保持与重探 (C6)", () => {
     await port.start();
     await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
     await settle();
+    // 用户内容问题：只拒绝这一次，可用性不变。
+    for (const reply of [errorReply("invalid_argument"), errorReply("request_too_large")]) {
+      relay.enqueue(reply);
+      expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "rejected" });
+    }
+    expect(port.chatAvailabilityCached()).toBe("available");
+    // 协议层对不上：incompatible，并降级。
     for (const reply of [errorReply("method_not_found"), errorReply("unauthorized"), { kind: "result" as const, result: writeResult("p1/invalid-send-op-id-format") }]) {
       relay.enqueue(reply);
       expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "incompatible" });
     }
     expect(port.chatAvailabilityCached()).toBe("incompatible");
+    await port.close();
+  });
+
+  it("读方法外层成功但结构变了（zod 解析失败）：报错的同时降级为 incompatible，同一个运行时不重探", async () => {
+    const { port, relay } = await chatPort(psExec);
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await port.start();
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
+    await settle();
+    // working 应该是 boolean，这里给个字符串：形状对不上。
+    relay.enqueue({ kind: "result", result: { page: { working: "not-a-boolean", actionablePromptIds: [], latestTurn: null } } });
+    await expect(port.readChatTurn("s")).rejects.toThrow(/unexpected shape/);
+    expect(port.chatAvailabilityCached()).toBe("incompatible");
+    await poll(port);
+    await settle();
+    expect(probes(relay)).toBe(1);
+    await port.close();
+  });
+
+  it("旧运行时发出的请求在新运行时才回来报错：不把健康的运行时降级（只有当前运行时的失败才算）", async () => {
+    const { port, relay } = await chatPort(psExec);
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await port.start();
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
+    await settle();
+    // 请求在 runtime-1 上发出，响应被按住；期间 orcad 重启成 runtime-2。
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    relay.enqueue({ kind: "gated", gate, reply: errorReply("method_not_found") });
+    const pending = port.readChatTurn("s");
+    await vi.waitFor(() => expect(relay.requests.some((r) => r.method === "agentSession.history")).toBe(true));
+    restartRuntime(relay, "runtime-2");
+    release();
+    await expect(pending).rejects.toThrow(/method_not_found/);
+    // 旧运行时的失败不影响新运行时：缓存仍是 available，也不锁成只读。
+    expect(port.chatAvailabilityCached()).toBe("available");
     await port.close();
   });
 

@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BindingScope, CardAction, CardBuilders, ChatItem, ChatTurnView, FeishuCard, FeishuPort, IncomingText, PersistedState, SessionController, Target, TerminalSummary } from "../server/contracts.js";
+import type { BindingScope, CardAction, CardBuilders, ChatItem, ChatTurnView, FeishuCard, FeishuPort, IncomingText, PersistedState, SessionController, Store, Target, TerminalSummary } from "../server/contracts.js";
 import { emptyState } from "../server/contracts.js";
 import { createFileStore } from "../server/store.js";
 import { createSession } from "../server/session.js";
@@ -89,6 +89,8 @@ interface Fixture {
   sessions: SessionController[];
   /** 每个_session 的通知订阅，收尾时取消。 */
   stops: Array<() => void>;
+  /** 测试钩子：每次落盘前调用（可以 await），用来把一次写盘按在“等待中”。 */
+  beforeSave: (() => Promise<void> | void) | null;
   reopen(): Promise<SessionController>;
 }
 
@@ -108,9 +110,18 @@ async function setup(
   configure?.(orca);
   const feishu = new FakeFeishu();
   const shell = fakeShell();
+  const fx: Fixture = { session: null as unknown as SessionController, orca, feishu, shell, storePath, sessions: [], stops: [], beforeSave: null, reopen: null as unknown as Fixture["reopen"] };
+  const realStore = createFileStore(storePath);
+  const store: Store = {
+    load: () => realStore.load(),
+    save: async (s) => {
+      if (fx.beforeSave) await fx.beforeSave();
+      await realStore.save(s);
+    },
+  };
   const make = async (): Promise<SessionController> => {
     const session = await createSession({
-      ownerOpenId: OWNER, store: createFileStore(storePath), orca, feishu, cards: fakeCards, shell, defaultCwd: "/tmp", shellPollMs: 5,
+      ownerOpenId: OWNER, store, orca, feishu, cards: fakeCards, shell, defaultCwd: "/tmp", shellPollMs: 5,
     });
     // 真实装配里由通知模块把 Orca 的变化和轮询交给 session；飞书连上之后才调用 startup()。
     fx.stops.push(registerNotifications(orca, { session: () => session, feishu, cards: fakeCards }));
@@ -118,7 +129,7 @@ async function setup(
     fx.sessions.push(session);
     return session;
   };
-  const fx: Fixture = { session: null as unknown as SessionController, orca, feishu, shell, storePath, sessions: [], stops: [], reopen: make };
+  fx.reopen = make;
   fixtures.push(fx);
   fx.session = await make();
   return fx;
@@ -1249,7 +1260,7 @@ describe("session: 启动、持久化与收尾", () => {
     const session = await createSession({
       ownerOpenId: OWNER, store: createFileStore(storePath), orca, feishu, cards: fakeCards, shell: fakeShell(), defaultCwd: "/tmp",
     });
-    const fx: Fixture = { session, orca, feishu, shell: fakeShell(), storePath, sessions: [session], stops: [], reopen: async () => session };
+    const fx: Fixture = { session, orca, feishu, shell: fakeShell(), storePath, sessions: [session], stops: [], beforeSave: null, reopen: async () => session };
     fixtures.push(fx);
     // 真实装配里由通知模块在每个轮询周期重试 startup()。
     fx.stops.push(registerNotifications(orca, { session: () => session, feishu, cards: fakeCards }));
@@ -1371,13 +1382,21 @@ async function chatBusyInterrupt(): Promise<Fixture> {
 describe("session: Chat (C3)", () => {
   it("C3: 选中 Chat → 文本走 sendChat；忙时第二条进队列，回合结束后自动发出", async () => {
     const fx = await setup();
-    await selectChat(fx);
+    await selectChat(fx, finishedChat());
+    // 选中之后先让一次轮询读到基线（空闲）：绑定后第一次读取之前忙闲未知，消息会先进队列。
+    fx.orca.emit();
+    await settlePoll();
     expect(targetOf(await load(fx))).toEqual(chatTarget);
 
     // 第一条：空闲直发。
     await fx.session.handleText(text({ messageId: "c1", text: "第一句" }));
     await vi.waitFor(() => expect(fx.orca.sentChats).toEqual([{ sessionId: CHAT_SESSION, text: "第一句" }]));
     expect(sentTexts(fx).at(-1)).toContain("已受理");
+
+    // 这一轮被观察到在跑：开了回复卡。
+    fx.orca.chatTurns = [runningTurn("t1")];
+    fx.orca.emit();
+    await vi.waitFor(() => expect(cardsOf(fx, "reply")).toHaveLength(1));
 
     // 第二条：这一轮还在跑 → 进队列，不直发。
     await fx.session.handleText(text({ messageId: "c2", text: "第二句" }));
@@ -1392,7 +1411,7 @@ describe("session: Chat (C3)", () => {
       { sessionId: CHAT_SESSION, text: "第二句" },
     ]));
     await vi.waitFor(() => expect(sentTexts(fx).some((t) => t.includes("已完成"))).toBe(true));
-    expect(JSON.stringify(fx.feishu.updates.at(-1)?.card)).toContain("最终回答");
+    expect(JSON.stringify(fx.feishu.updates.map((u) => u.card))).toContain("最终回答");
   });
 
   it("C3: 会话不在了（readChatTurn 返回 null）→ 解绑并回选择卡", async () => {
@@ -1885,13 +1904,16 @@ describe("session: Chat 可用性 (C6)", () => {
     expect(sentTexts(fx)).toContain(`上次绑定的 Chat 现在只读：${expected}。仍可以选中它、看 /history；发消息、审批、取消、关闭现在都用不了。`);
     expect(fx.orca.sentChats).toHaveLength(0);
     expect((await load(fx)).queue[CHAT_KEY]).toHaveLength(1);
-    // 启动时没能确认它空闲（读不到回合）：不推进队列，留给之后的轮询。
+    // 忙闲未知（读不到回合，接口也不可用）：不推进队列，也不反复提示（只有真正尝试出队时才提示）。
     expect(sentTexts(fx).some((t) => t.includes("仍保留在队列中"))).toBe(false);
     fx.orca.emit();
-    await vi.waitFor(() => expect(sentTexts(fx).at(-1)).toBe(`排队的消息还没发出：${expected}。仍保留在队列中，稍后自动再试；/queue 可查看或清空。`));
-    expect(fx.orca.sentChats).toHaveLength(0);
     await settlePoll();
+    expect(fx.orca.sentChats).toHaveLength(0);
+    expect((await load(fx)).queue[CHAT_KEY]).toHaveLength(1);
+    // 恢复后：第一次可用轮询建立基线，之后的轮询推进队列。
     fx.orca.chatAvailabilityState = "available";
+    fx.orca.emit();
+    await settlePoll();
     fx.orca.emit();
     await vi.waitFor(() => expect(fx.orca.sentChats).toEqual([{ sessionId: CHAT_SESSION, text: "排队的一条" }]));
     await vi.waitFor(async () => expect((await load(fx)).queue).toEqual({}));
@@ -1930,18 +1952,25 @@ describe("session: Chat 绑定基线与重启（审阅修复）", () => {
     expect(JSON.stringify(fx.feishu.updates.map((u) => u.card))).toContain("新回答");
   });
 
-  it("选中后立刻连发两条（第一次读取之前）：旧的已完成回合不被当成刚完成，队列也不会因此提前发出", async () => {
+  it("选中后立刻连发两条（第一次读取之前）：忙闲未知，两条都进队列；基线读到旧回合也只作基线", async () => {
     const fx = await setup();
     await selectChat(fx, finishedChat("旧回答"));
     await fx.session.handleText(text({ messageId: "m1", text: "第一条" }));
     await fx.session.handleText(text({ messageId: "m2", text: "第二条" }));
-    expect(fx.orca.sentChats).toEqual([{ sessionId: CHAT_SESSION, text: "第一条" }]);
-    expect((await load(fx)).queue[CHAT_KEY]?.map((q) => q.text)).toEqual(["第二条"]);
-    // 第一次读取读到的还是发送前的那一轮（已完成）。
+    // 绑定后的第一次读取还没回来：忙闲未知，两条都不直发。
+    expect(fx.orca.sentChats).toEqual([]);
+    expect((await load(fx)).queue[CHAT_KEY]?.map((q) => q.text)).toEqual(["第一条", "第二条"]);
+    expect(sentTexts(fx).at(-1)).toBe("正在读取会话状态，消息已排队，读取完成后本轮结束后发送。");
+    // 第一次读取读到的还是发送前的那一轮（已完成）：只作基线，不提醒。
     fx.orca.emit();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(fx.orca.sentChats).toHaveLength(1);
+    await settlePoll();
+    expect(fx.orca.sentChats).toEqual([]);
     expect(settledTexts(fx)).toEqual([]);
+    expect(cardsOf(fx, "reply")).toEqual([]);
+
+    // 基线是空闲：下个周期推进队列，第一条发出，第二条还留在队列里。
+    fx.orca.emit();
+    await vi.waitFor(() => expect(fx.orca.sentChats).toEqual([{ sessionId: CHAT_SESSION, text: "第一条" }]));
     expect((await load(fx)).queue[CHAT_KEY]?.map((q) => q.text)).toEqual(["第二条"]);
 
     // 新回合开始、结束：只提醒这一次，然后才发第二条。
@@ -1951,6 +1980,27 @@ describe("session: Chat 绑定基线与重启（审阅修复）", () => {
     fx.orca.chatTurns = [doneTurn("t2", "新回答")];
     fx.orca.emit();
     await vi.waitFor(() => expect(fx.orca.sentChats.map((s) => s.text)).toEqual(["第一条", "第二条"]));
+    expect(settledTexts(fx)).toEqual(["我的会话 · 已完成"]);
+  });
+
+  it("选中一个正在跑的 Chat 后立刻发消息：忙闲未知，进队列、不注入当前回合；这一轮结束后才发出", async () => {
+    const fx = await setup();
+    await selectChat(fx, runningTurn("t1"));
+    await fx.session.handleText(text({ messageId: "m1", text: "别插队" }));
+    // 修复前：绑定后第一次读取之前被当成空闲，这条会直接发进正在跑的 t1。
+    expect(fx.orca.sentChats).toEqual([]);
+    expect(sentTexts(fx).at(-1)).toBe("正在读取会话状态，消息已排队，读取完成后本轮结束后发送。");
+    expect((await load(fx)).queue[CHAT_KEY]?.map((q) => q.text)).toEqual(["别插队"]);
+    // 第一次读取读到的是绑定前就在跑的 t1：只作基线，不开卡、不提醒、也不出队。
+    fx.orca.emit();
+    await settlePoll();
+    expect(fx.orca.sentChats).toEqual([]);
+    expect(cardsOf(fx, "reply")).toEqual([]);
+    expect(settledTexts(fx)).toEqual([]);
+    // 这一轮结束：提醒一次，然后才发出排队的消息。
+    fx.orca.chatTurns = [doneTurn("t1", "旧回合完成")];
+    fx.orca.emit();
+    await vi.waitFor(() => expect(fx.orca.sentChats).toEqual([{ sessionId: CHAT_SESSION, text: "别插队" }]));
     expect(settledTexts(fx)).toEqual(["我的会话 · 已完成"]);
   });
 
@@ -2006,6 +2056,9 @@ describe("session: Chat 发送结果不兼容（审阅修复）", () => {
   it("直发时接口不兼容：回不兼容的固定文案（消息未发送），不说“Orca 拒绝了这条消息”", async () => {
     const fx = await setup();
     await selectChat(fx, finishedChat());
+    // 先读到基线（空闲），这条才会直发；忙闲未知时是进队列的。
+    fx.orca.emit();
+    await settlePoll();
     fx.orca.chatSendResults.push({ ok: false, reason: "incompatible", detail: "method_not_found: Unknown method" });
     await fx.session.handleText(text({ messageId: "m1", text: "发一条" }));
     expect(fx.orca.sentChats).toEqual([{ sessionId: CHAT_SESSION, text: "发一条" }]);
@@ -2029,11 +2082,14 @@ describe("session: Chat interrupt 等待（审阅修复）", () => {
     expect((await load(fx)).queue[CHAT_KEY]?.map((q) => q.text)).toEqual(["别插队"]);
   });
 
-  it("A 已结束、只是 working 还没落下（latestTurn 仍是 A）：照常发送", async () => {
+  it("A 已结束、只是 working 还没落下（latestTurn 仍是 A、working 为真）：不当成已停下，入队并提示", async () => {
     const fx = await chatBusyInterrupt();
     fx.orca.chatTurns = [{ working: true, actionablePromptIds: [], turn: { turnId: "t1", state: "interrupted" }, items: [] }];
     await fx.session.handleText(text({ messageId: "i6", text: "接着说" }));
-    expect(fx.orca.sentChats).toEqual([{ sessionId: CHAT_SESSION, text: "接着说" }]);
+    expect(fx.orca.cancels).toEqual([{ sessionId: CHAT_SESSION, turnId: "t1" }]);
+    expect(fx.orca.sentChats).toEqual([]);
+    expect(sentTexts(fx).at(-1)).toBe("打断没有生效，已排队，本轮结束后发送。");
+    expect((await load(fx)).queue[CHAT_KEY]?.map((q) => q.text)).toEqual(["接着说"]);
   });
 
   it("绑定到一个回合正在跑的 Chat（按规则不开回复卡）：忙时 interrupt 仍然能取消这一轮，等它结束再发", async () => {
@@ -2131,6 +2187,48 @@ describe("session: Chat /close 进行中（审阅修复）", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(fx.orca.sentChats).toEqual([]);
     expect(targetOf(await load(fx))).toBeNull();
+  });
+
+  it("/close 等待写盘期间切到别的目标：关闭的是受理时的 Chat，不是切换后的目标", async () => {
+    const fx = await busyChat([terminal({ paneKey: PANE }), OTHER]);
+    // 受理 /close 之后的第一次落盘（consume）被按住。
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let armed = true;
+    fx.beforeSave = () => { if (!armed) return; armed = false; return gate; };
+    const closing = fx.session.handleText(text({ messageId: "c1", text: "/close" }));
+    await vi.waitFor(() => expect(armed).toBe(false));
+    // 关闭还在等写盘，用户从短卡切到了别的终端（切绑定本身不需要落盘）。
+    await fx.session.handleCardAction({ messageId: "m-x", chatId: CHAT, action: { action: "switch_terminal", worktreeId: WORKTREE, paneKey: OTHER_PANE } });
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(OTHER_PANE));
+    release();
+    await closing;
+    // 修复前：handleClose 会再读一次绑定，把切换后的终端关掉。
+    expect(fx.orca.closedChats).toEqual([CHAT_SESSION]);
+    expect(fx.orca.closed).toEqual([]);
+    expect(scopePane(fx.session.currentScope())).toBe(OTHER_PANE);
+  });
+
+  it("steer 下消息受理后在落盘处被按住、期间绑定切走：这条不再发进原来的会话", async () => {
+    const fx = await busyChat([terminal({ paneKey: PANE }), OTHER]);
+    await fx.session.handleText(text({ messageId: "beh", text: "/behavior steer" }));
+    // 第一条直发并完成（发送位空出来）。
+    await fx.session.handleText(text({ messageId: "m1", text: "第一条" }));
+    await vi.waitFor(() => expect(fx.orca.sentChats).toEqual([{ sessionId: CHAT_SESSION, text: "第一条" }]));
+    // 第二条受理后在落盘处被按住。
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((r) => { releaseSave = r; });
+    let armed = true;
+    fx.beforeSave = () => { if (!armed) return; armed = false; return saveGate; };
+    const second = fx.session.handleText(text({ messageId: "m2", text: "第二条" }));
+    await vi.waitFor(() => expect(armed).toBe(false));
+    // 期间切到别的终端。
+    await fx.session.handleCardAction({ messageId: "m-x", chatId: CHAT, action: { action: "switch_terminal", worktreeId: WORKTREE, paneKey: OTHER_PANE } });
+    await vi.waitFor(() => expect(scopePane(fx.session.currentScope())).toBe(OTHER_PANE));
+    releaseSave();
+    await second;
+    // 修复前：第二条不复查绑定，直接 sendChat 到原会话。
+    expect(fx.orca.sentChats.map((s) => s.text)).toEqual(["第一条"]);
   });
 });
 

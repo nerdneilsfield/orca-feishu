@@ -25,7 +25,7 @@ describe("RPC 传输", () => {
     const r = await relay();
     r.enqueue({ kind: "result", result: { agents: [] } });
     const rpc = createOrcaRpc({ userDataPath: r.userDataPath });
-    expect(await rpc.call("agentSession.agents", {})).toEqual({ ok: true, result: { agents: [] } });
+    expect(await rpc.call("agentSession.agents", {})).toEqual({ ok: true, result: { agents: [] }, runtimeId: RUNTIME_ID });
     expect(r.requests).toHaveLength(1);
     const sent = r.requests[0]!;
     expect(sent.method).toBe("agentSession.agents");
@@ -49,7 +49,7 @@ describe("RPC 传输", () => {
     const r = await relay();
     r.enqueue({ kind: "keepalive" }, { kind: "foreign" }, { kind: "keepalive" }, { kind: "result", result: { value: 7 } });
     const rpc = createOrcaRpc({ userDataPath: r.userDataPath });
-    expect(await rpc.call("agentSession.agents", {})).toEqual({ ok: true, result: { value: 7 } });
+    expect(await rpc.call("agentSession.agents", {})).toEqual({ ok: true, result: { value: 7 }, runtimeId: RUNTIME_ID });
   });
 
   it("没等到响应 -> unreachable/timeout，且已经写出（可能已生效）", async () => {
@@ -91,7 +91,7 @@ describe("RPC 传输", () => {
     writeFileSync(join(r.userDataPath, "orca-runtime.json"), JSON.stringify({ authToken: "SECRET-TOKEN-XYZZY", runtimeId: "r", transports: "nope" }));
     const rpc = createOrcaRpc({ userDataPath: r.userDataPath });
     const missing = await rpc.call("agentSession.agents", {});
-    expect(missing).toEqual({ ok: false, kind: "unreachable", code: "metadata", message: "Orca 运行时元数据不可读" });
+    expect(missing).toEqual({ ok: false, kind: "unreachable", code: "metadata", message: "Orca 运行时元数据不可读", runtimeId: null });
     // 非法 JSON 也一样。
     writeFileSync(join(r.userDataPath, "orca-runtime.json"), `{ "authToken": "SECRET-TOKEN-XYZZY", broken`);
     expect(await rpc.call("agentSession.agents", {})).toMatchObject({ ok: false, code: "metadata" });

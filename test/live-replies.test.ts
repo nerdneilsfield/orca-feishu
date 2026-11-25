@@ -407,7 +407,7 @@ const view = (turnId: string | null, state: string, items: ChatItem[] = [], work
 /** 还没有回合的 Chat（刚建出来或 /clear 之后）：这些用例用它当绑定后的基线，回合都是之后才开始的。 */
 const noTurn = (): ChatTurnView => view(null, "running", [], false);
 
-function setupChat(turns: Array<ChatTurnView | null | "throw">, initial?: { working: boolean; actionable: string[] }) {
+function setupChat(turns: Array<ChatTurnView | null | "throw">, initial?: { view: ChatTurnView }) {
   const orca = new FakeOrca();
   orca.workspaces = [workspace([], { chats: [chat({ sessionId: CHAT_SESSION, title: "My Chat", state: "working" })] })];
   orca.chatTurns = turns;
@@ -845,15 +845,25 @@ describe("live replies: Chat 审阅修复（第二轮）", () => {
     t.live.close();
   });
 
-  it("启动核对给的初始忙闲：working 或有待处理请求时算忙，直到之后的读取说空闲", async () => {
-    const busy = setupChat([idle()], { working: true, actionable: [] });
+  it("启动核对给的初始回合视图：working 或有待处理请求时算忙，直到之后的读取说空闲", async () => {
+    const busy = setupChat([idle()], { view: view("t1", "running") });
     expect(busy.live.isBusy(CHAT_SCOPE)).toBe(true);
-    const prompt = setupChat([idle()], { working: false, actionable: ["p1"] });
+    const prompt = setupChat([idle()], { view: waiting(["p1"]) });
     expect(prompt.live.isBusy(CHAT_SCOPE)).toBe(true);
     await prompt.chatCycle();
     expect(prompt.live.isBusy(CHAT_SCOPE)).toBe(false);
     busy.live.close();
     prompt.live.close();
+  });
+
+  it("没有初始视图时忙闲未知，按忙处理：第一次读取回来之前算忙，读完之后照它算", async () => {
+    const t = setupChat([idle()]);
+    expect(t.live.chatStateUnknown(CHAT_SCOPE)).toBe(true);
+    expect(t.live.isBusy(CHAT_SCOPE)).toBe(true);
+    await t.chatCycle();
+    expect(t.live.chatStateUnknown(CHAT_SCOPE)).toBe(false);
+    expect(t.live.isBusy(CHAT_SCOPE)).toBe(false);
+    t.live.close();
   });
 
   it("pollChat 防重入：上一轮的读取还没返回时跳过这一次，两次读取不会倒序回来盖住新的一帧", async () => {

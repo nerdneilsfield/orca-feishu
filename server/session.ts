@@ -137,8 +137,24 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   /**
    * 正在关闭的 Chat（/close 已受理、结果还没回）。T0：对已关闭的会话 send 会把它重新拉起，
    * 所以从开始关闭到结果返回，这个会话的直发、steer、interrupt、出队一律不发。
+   * 键是 `chat:<sessionId>`（targetKey），不是当前绑定。
    */
   const closingChats = new Set<string>();
+  /**
+   * 按 Chat 会话串行化写操作（直发、出队、关闭）：同一个 sessionId 的 RPC 不并发，
+   * 也不会在 closeChat 之后才落地。promise 链，键是 sessionId，与当前绑定无关。
+   */
+  const chatWrites = new Map<string, Promise<unknown>>();
+  function serializeChatWrite<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
+    const prev = chatWrites.get(sessionId) ?? Promise.resolve();
+    const run = prev.then(work, work);
+    const tail = run.then(() => undefined, () => undefined);
+    chatWrites.set(sessionId, tail);
+    void tail.finally(() => {
+      if (chatWrites.get(sessionId) === tail) chatWrites.delete(sessionId);
+    });
+    return run;
+  }
   /** 等下一个轮询周期的 Promise，close() 时全部结束，不能永远挂起。 */
   const pollWaiters = new Set<() => void>();
   /** 队首因为 not_connected 留在队里时，提示只发一次，避免每个轮询周期都发。 */
@@ -927,21 +943,47 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         await enqueueSave().catch((err) => logErr("save queue restore", err));
         return;
       }
-      // 登记在发送之前：发送返回前会先轮询一次，回来再登记就晚了。
-      liveReplies.markSent(live);
       let result: SendResult;
+      let deferred = false;
       try {
         if (live.target.kind === "terminal") {
+          // 登记在发送之前：发送返回前会先轮询一次，回来再登记就晚了。
+          liveReplies.markSent(live);
           const ref = await refreshHandle(live, fresh);
           result = await orca.send(ref, next.text);
         } else {
-          result = await orca.sendChat(live.target.sessionId, next.text);
+          // 与直发、关闭共用同一把按会话的锁：closeChat 之后不再往这个会话发。
+          const sessionId = live.target.sessionId;
+          const write = await serializeChatWrite<{ kind: "sent"; result: SendResult } | { kind: "deferred" }>(sessionId, async () => {
+            const cur = currentScope();
+            if (closingChats.has(key) || !cur || scopeKey(cur) !== key || cur.target.kind !== "chat" || cur.target.sessionId !== sessionId) {
+              return { kind: "deferred" };
+            }
+            // 登记在发送之前：发送返回前会先轮询一次，回来再登记就晚了。
+            liveReplies.markSent(cur);
+            try {
+              return { kind: "sent", result: await orca.sendChat(sessionId, next.text) };
+            } catch (err) {
+              logErr("queue flush send", err, [next.text]);
+              return { kind: "sent", result: { ok: false, reason: "unknown" } };
+            }
+          });
+          if (write.kind === "deferred") {
+            deferred = true;
+            result = { ok: false, reason: "unknown" };
+          } else result = write.result;
         }
       } catch (err) {
         logErr("queue flush send", err, [next.text]);
         result = { ok: false, reason: "unknown" };
       }
       delete state.inFlight[key];
+      if (deferred) {
+        // 会话在关闭中，或者绑定已经切走：队首放回去，下一轮空闲再发（关闭成功时会连队列一起丢掉）。
+        restoreInFlight(key, next);
+        await enqueueSave().catch((err) => logErr("save queue restore", err));
+        return;
+      }
       // ok、unknown 都留着 markSent：unknown 可能已经送达，等快照或兜底收尾；其余确定没开新轮次，撤销。
       if (!result.ok && result.reason !== "unknown") liveReplies.unmarkSent(live);
 
@@ -1123,15 +1165,21 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       if (ok) {
         if (view === null) return "gone";
         const latest = view.turn;
-        if (latest && latest.turnId === turnId) {
-          // latestTurn 仍是 A：结束了就算打断成功（哪怕 working 还没落下），还在跑就继续等。
-          if (latest.state !== "running") return "interrupted";
-        } else if (latest && latest.state === "running") {
+        const running = latest?.state === "running";
+        // working 为真、或者 A 还在跑：两轮之间 working 还没落下（latestTurn 仍是已结束的 A），
+        // 不能当成“已经停下可以发送”——那会把消息发进马上要开始的下一轮。继续等。
+        if (!running && !view.working) {
+          // 没有回合在跑、working 也为假：会话确实空下来了（A 已结束，也没有别的回合）。
+          return "interrupted";
+        }
+        if (!running && view.working) {
+          // 两轮之间：latestTurn 仍是已结束的 A，working 却为真（下一轮正在开始）。
+          // 不能当成已停下可以发送。
+          return "working";
+        }
+        if (running && latest.turnId !== turnId) {
           // 另一个回合已经在跑。
           return "working";
-        } else if (!view.working) {
-          // A 已不是最新回合，也没有回合在跑。
-          return "interrupted";
         }
       }
       if (i < INTERRUPT_WAIT_POLLS - 1) await nextPoll();
@@ -1209,7 +1257,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
     if (first === "/close") {
       // 关的是 Chat 时，从这一刻起它就进入“正在关闭”：后面的消息不能再发给它（同步置位，早于下面任何 await）。
-      const closingKey = cmd === "/close" && state.binding?.target?.kind === "chat" ? targetKey(state.binding.target) : null;
+      // 要关的目标在受理时就定下来：consume() 期间用户可能已经切走，handleClose 不能再去读当前绑定。
+      const closingTarget = cmd === "/close" ? state.binding?.target ?? null : null;
+      const closingKey = closingTarget?.kind === "chat" ? targetKey(closingTarget) : null;
       if (closingKey !== null && closingChats.has(closingKey)) {
         // 上一个 /close 还在等结果。
         await consume();
@@ -1220,7 +1270,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       try {
         await consume();
         if (cmd !== "/close") await safeSendText(msg.chatId, "用法：/close");
-        else await handleClose(msg.chatId);
+        else await handleClose(msg.chatId, closingTarget);
       } finally {
         if (closingKey !== null) closingChats.delete(closingKey);
       }
@@ -1275,7 +1325,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
       const target = targetScope.target;
       if (target.kind === "chat") {
-        // Chat：可用性是硬前提；忙时按用户选的行为：queue 进本进程队列，steer 直接发（Orca 会注入当前回合），
+        // Chat：可用性是硬前提；忙时的处置：queue 进本进程队列，steer 直接发（Orca 会注入当前回合），
         // interrupt 先取消当前回合并等它进入终态，再发。
         const availability = orca.chatAvailabilityCached();
         if (availability !== "available") {
@@ -1283,41 +1333,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           await safeSendText(targetChatId, `${CHAT_UNAVAILABLE_TEXT[availability]}。`);
           return;
         }
-        const busy = liveReplies.isBusy(targetScope) || !claimedSend;
+        const sessionId = target.sessionId;
+        // 忙闲还未知（绑定后第一次读取之前）：按忙处理，queue/steer/interrupt 都进队列，不打断、不直发。
+        const unknown = liveReplies.chatStateUnknown(targetScope);
         const behavior = state.sendBehavior;
+        const busy = liveReplies.isBusy(targetScope) || !claimedSend;
         // 另一条消息还在发送（包括它自己的 interrupt 等待）时，这条只按忙处理：不再并发第二次打断。
-        const interrupting = busy && behavior === "interrupt" && claimedSend;
-        let result: SendResult | null = null;
-        let queueInstead = busy && (behavior === "queue" || (behavior === "interrupt" && !claimedSend));
-        let queueNote: string | null = null;
-        if (interrupting) {
-          const interrupted = await waitChatInterrupt(targetScope, target.sessionId);
-          if (!isCurrentScope(targetScope)) {
-            await reject();
-            if (!closed) await safeSendText(targetChatId, "切换中：此消息未发送，请切换后重发。");
-            return;
-          }
-          if (interrupted === "gone") {
-            // 会话已经不在：不把消息排进去，按绑定丢失处理。
-            await reject();
-            await safeSendText(targetChatId, "这个 Chat 会话已不在，消息未发送。");
-            await loseBinding("这个 Chat 会话已不在", target);
-            return;
-          }
-          if (interrupted === "interrupted") {
-            liveReplies.markSent(targetScope);
-            try {
-              result = await orca.sendChat(target.sessionId, body);
-            } catch (err) {
-              logErr(`sendChat to ${short(key)}`, err, [body]);
-              result = { ok: false, reason: "unknown" };
-            }
-          } else {
-            queueInstead = true;
-            // 接口不兼容不是“这一轮没停下”：说明原因，消息留着等运行时恢复。
-            if (interrupted === "incompatible") queueNote = `打断没有生效，已排队：${CHAT_UNAVAILABLE_TEXT.incompatible}。接口恢复且本轮结束后发送。`;
-          }
-        }
+        const interrupting = !unknown && busy && behavior === "interrupt" && claimedSend;
+        const queueInstead = unknown || (busy && (behavior === "queue" || (behavior === "interrupt" && !claimedSend)));
         if (queueInstead) {
           const queued = await enqueueMessage(key, body);
           if (!queued.ok) {
@@ -1329,21 +1352,78 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           await enqueueSave().catch((err) => logErr("save queued delivery", err));
           logInfo("session.forward.queued", { messageId: msg.messageId, key: short(key), depth: queued.depth });
           if (isCurrentScope(targetScope)) {
-            await safeSendText(targetChatId, queueNote ?? (interrupting
-              ? "打断没有生效，已排队，本轮结束后发送。"
-              : `已排队（第 ${queued.depth} 条），本轮结束后发送。发 /queue 可查看。`));
+            await safeSendText(targetChatId, unknown
+              ? "正在读取会话状态，消息已排队，读取完成后本轮结束后发送。"
+              : interrupting
+                ? "打断没有生效，已排队，本轮结束后发送。"
+                : `已排队（第 ${queued.depth} 条），本轮结束后发送。发 /queue 可查看。`);
           }
           return;
         }
-        if (result === null) {
+        // 直发（steer，或 interrupt 已成功打断）：与出队、关闭共用同一把按会话的锁，
+        // 并且在所有 await 之后复查：这个会话不在关闭中、绑定仍是它。
+        type ChatWriteResult =
+          | { kind: "sent"; result: SendResult }
+          | { kind: "closing" } | { kind: "stale" } | { kind: "gone" }
+          | { kind: "notInterrupted"; note: string | null };
+        const write = await serializeChatWrite<ChatWriteResult>(sessionId, async () => {
+          if (closingChats.has(key)) return { kind: "closing" };
+          if (!isCurrentScope(targetScope)) return { kind: "stale" };
+          let sent: SendResult | null = null;
+          if (interrupting) {
+            const interrupted = await waitChatInterrupt(targetScope, sessionId);
+            if (closingChats.has(key)) return { kind: "closing" };
+            if (!isCurrentScope(targetScope)) return { kind: "stale" };
+            if (interrupted === "gone") return { kind: "gone" };
+            if (interrupted !== "interrupted") {
+              // 打断没生效（含接口不兼容）：消息留着，本轮结束后或运行时恢复后再发。
+              return { kind: "notInterrupted", note: interrupted === "incompatible"
+                ? `打断没有生效，已排队：${CHAT_UNAVAILABLE_TEXT.incompatible}。接口恢复且本轮结束后发送。`
+                : null };
+            }
+          }
           liveReplies.markSent(targetScope);
           try {
-            result = await orca.sendChat(target.sessionId, body);
+            sent = await orca.sendChat(sessionId, body);
           } catch (err) {
             logErr(`sendChat to ${short(key)}`, err, [body]);
-            result = { ok: false, reason: "unknown" };
+            sent = { ok: false, reason: "unknown" };
           }
+          return { kind: "sent", result: sent };
+        });
+        if (write.kind === "closing") {
+          await reject();
+          await safeSendText(targetChatId, CHAT_CLOSING_TEXT);
+          return;
         }
+        if (write.kind === "stale") {
+          await reject();
+          if (!closed) await safeSendText(targetChatId, "切换中：此消息未发送，请切换后重发。");
+          return;
+        }
+        if (write.kind === "gone") {
+          // 会话已经不在：不把消息排进去，按绑定丢失处理。
+          await reject();
+          await safeSendText(targetChatId, "这个 Chat 会话已不在，消息未发送。");
+          await loseBinding("这个 Chat 会话已不在", target);
+          return;
+        }
+        if (write.kind === "notInterrupted") {
+          const queued = await enqueueMessage(key, body);
+          if (!queued.ok) {
+            await reject();
+            await safeSendText(targetChatId, `队列已满（上限 ${QUEUE_LIMIT_PER_TERMINAL} 条），本条未加入。先发 /queue 查看或清空。`);
+            return;
+          }
+          state.deliveries[msg.messageId] = { state: "accepted", at: now() };
+          await enqueueSave().catch((err) => logErr("save queued delivery", err));
+          logInfo("session.forward.queued", { messageId: msg.messageId, key: short(key), depth: queued.depth });
+          if (isCurrentScope(targetScope)) {
+            await safeSendText(targetChatId, write.note ?? "打断没有生效，已排队，本轮结束后发送。");
+          }
+          return;
+        }
+        const result = write.result;
         // ok、unknown 都留着 markSent：unknown 可能已经送达，等快照或兜底收尾；其余确定没开新轮次，撤销。
         if (!result.ok && result.reason !== "unknown") liveReplies.unmarkSent(targetScope);
         const outcome = recordDelivery(msg.messageId, result);
@@ -1497,7 +1577,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
    * 落盘只影响崩溃恢复，不影响当前内存路由。
    * pickerMessageId 非空表示是从选择卡切过去的：这张卡就地改成“当前目标”，卡上其余按钮随 revision 作废。
    */
-  function adoptTarget(chatId: string, target: Target, pickerMessageId: string | null): void {
+  function adoptTarget(chatId: string, target: Target, pickerMessageId: string | null, initialChat: ChatTurnView | null = null): void {
     const binding = state.binding;
     state.binding = {
       chatId: binding?.chatId ?? chatId,
@@ -1509,7 +1589,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       pickerWorkspaceId: binding?.pickerWorkspaceId ?? null,
     };
     switching = false;
-    liveReplies.bind(currentScope());
+    // 切换时读到的完整视图（如果有）交给 live-replies 当基线，忙闲不再是未知。
+    liveReplies.bind(currentScope(), initialChat ? { view: initialChat } : undefined);
   }
 
   function adoptTerminal(chatId: string, target: TerminalRef, summary: TerminalSummary, pickerMessageId: string | null): void {
@@ -1622,14 +1703,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
   /**
    * 这个 Chat 还在不在：快照里有这一行就够了；不在快照里也不当成消失（刚建还没用过、隐藏都会这样），
-   * 可用时再读一次回合核对。读不到（recordMissing）才是不在。
+   * 可用时再读一次回合核对。读到了回合就把完整视图一并返回，交给 live-replies 当绑定基线。
    */
-  async function chatStillThere(target: Extract<Target, { kind: "chat" }>): Promise<ChatSummary | null> {
+  async function chatStillThere(target: Extract<Target, { kind: "chat" }>): Promise<{ summary: ChatSummary; view: ChatTurnView | null } | null> {
     const summary = chatSummaryOf(orca, target.sessionId);
-    if (summary || orca.chatAvailabilityCached() !== "available") return summary;
+    if (summary || orca.chatAvailabilityCached() !== "available") return summary ? { summary, view: null } : null;
     try {
       const view = await orca.readChatTurn(target.sessionId);
-      return view === null ? null : startingChat(target, null, view.working ? "working" : "done");
+      return view === null ? null : { summary: startingChat(target, null, view.working ? "working" : "done"), view };
     } catch (err) {
       logErr(`verify chat ${short(target.sessionId)}`, err);
       return null;
@@ -1639,9 +1720,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   /** 核对一个 Chat 还在就把绑定切过去，并把点的那张卡改成“当前 Chat”。核对要走 RPC，放在后台跑。 */
   async function switchToChat(chatId: string, worktreeId: string, sessionId: string, cardMessageId: string, expectedGeneration: number): Promise<void> {
     const target: Target = { kind: "chat", worktreeId, sessionId };
-    const summary = await chatStillThere(target);
+    const found = await chatStillThere(target);
     if (closed || generation !== expectedGeneration) return;
-    if (!summary) {
+    if (!found) {
       switching = false;
       await safeSendText(chatId, !orca.isReady()
         ? "未切换：Orca 未连接，保留原绑定。"
@@ -1650,9 +1731,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           : "未切换：Chat 接口不可用，核对不了这个会话，保留原绑定。");
       return;
     }
-    adoptTarget(chatId, target, cardMessageId);
+    adoptTarget(chatId, target, cardMessageId, found.view);
     await settleSwitch(cardMessageId, expectedGeneration, (scope) => cards.chatCurrent({
-      chat: summary, workspace: workspaceOf(scope), availability: orca.chatAvailabilityCached(),
+      chat: found.summary, workspace: workspaceOf(scope), availability: orca.chatAvailabilityCached(),
     }));
   }
 
@@ -1874,9 +1955,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return toast("loading", "正在切换终端…");
   }
 
-  /** /close：关闭当前绑定的终端或 Chat。关的是用户自己选的，不做二次确认。 */
-  async function handleClose(chatId: string): Promise<void> {
-    const target = state.binding?.target;
+  /**
+   * /close：关闭当前绑定的终端或 Chat。关的是用户自己选的，不做二次确认。
+   * bound 是受理 /close 时定下的目标：consume() 期间可能已经切走，不能再读当前绑定。
+   */
+  async function handleClose(chatId: string, bound: Target | null = state.binding?.target ?? null): Promise<void> {
+    const target = bound;
     if (!target) {
       await safeSendText(chatId, "当前未绑定终端，没有可关闭的终端。");
       return;
@@ -1939,7 +2023,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     try {
       let result: ChatResult;
       try {
-        result = await orca.closeChat(target.sessionId);
+        // 与直发、出队共用按会话的锁：不会和其它写操作/concurrent close 交错。
+        result = await serializeChatWrite(target.sessionId, () => orca.closeChat(target.sessionId));
       } catch (err) {
         logErr("closeChat", err);
         result = { ok: false, reason: "unknown", detail: "closeChat 没有返回" };
@@ -2240,8 +2325,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (startupState !== "pending" || closed || !orca.isReady()) return;
     startupState = "running";
     const binding = state.binding;
-    /** 启动核对读到的 Chat 忙闲：交给 live-replies 当初始状态，第一次轮询之前也按它算。 */
-    let chatInitial: { working: boolean; actionable: string[] } | null = null;
+    /** 启动核对读到的 Chat 回合视图：交给 live-replies 当绑定基线；没读到（接口不可用）时为 null。 */
+    let chatInitial: ChatTurnView | null = null;
     try {
       if (binding?.target) {
         const target = binding.target;
@@ -2275,7 +2360,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
               return;
             }
             if (view === null) await loseBinding("上次绑定的 Chat 会话已不在", target);
-            else chatInitial = { working: view.working, actionable: view.actionablePromptIds };
+            else chatInitial = view;
           }
         } else {
           let fresh: TerminalSummary | null = null;
@@ -2307,11 +2392,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       return;
     }
     startupState = "done";
-    liveReplies.bind(currentScope(), chatInitial ?? undefined);
+    liveReplies.bind(currentScope(), chatInitial ? { view: chatInitial } : undefined);
     const scope = currentScope();
-    // 上次进程留下的队列：只在绑定目标确认空闲时推进一次；忙的等轮次收尾，
-    // 没核对过忙闲的 Chat（接口不可用）和其余情况靠每个成功轮询的 pumpQueue。
-    if (scope && !(scope.target.kind === "chat" && chatInitial === null) && !liveReplies.isBusy(scope)) {
+    // 上次进程留下的队列：只在绑定目标确认空闲时推进一次；忙的、忙闲还未知的（接口不可用）
+    // 都等轮次收尾或之后每个成功轮询的 pumpQueue。
+    if (scope && !liveReplies.isBusy(scope)) {
       flushQueue(scopeKey(scope));
     }
   }

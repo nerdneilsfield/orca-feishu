@@ -104,6 +104,11 @@ interface ChatBranch {
   baselineTurnId: string | null;
   working: boolean;
   actionable: string[];
+  /**
+   * 绑定后还没读到过回合视图（没有初始视图、第一次 pollChat 也还没回来）：忙闲未知。
+   * 未知按忙处理：不能把队列或手发消息放进一个可能正在跑的回合。
+   */
+  pendingBaseline: boolean;
   /** 上一轮 pollChat 还没结束（读回合、读请求、发卡都算）。 */
   reading: boolean;
 }
@@ -811,6 +816,8 @@ export function createLiveReplies(deps: {
       const afterSend = branch.sentAt !== null && (view.working || running);
       branch.working = view.working;
       branch.actionable = view.actionablePromptIds;
+      // 读到视图了：忙闲不再未知（下面的基线判断在本同步块内完成）。
+      branch.pendingBaseline = false;
 
       // 已发出、未观察到：看到 working，或 turnId 与发送前的基线不同，就算观察到了。
       if (branch.sentAt !== null) {
@@ -937,7 +944,22 @@ export function createLiveReplies(deps: {
 
   // ---- 对外 ----
 
-  function bind(next: BindingScope | null, initial?: { working: boolean; actionable: string[] }): void {
+  /**
+   * 用一个已经读到的回合视图建立绑定基线：已结束的回合计入 ended、正在跑的只当基线、忙闲照它设。
+   * 绑定时的初始视图和 pollChat 的第一次读取是同一件事。
+   */
+  function seedChatBaseline(branch: ChatBranch, view: ChatTurnView): void {
+    const turnId = view.turn?.turnId ?? null;
+    const running = view.turn?.state === "running";
+    branch.lastView = view;
+    branch.working = view.working;
+    branch.actionable = view.actionablePromptIds;
+    if (turnId !== null && !running) branch.ended.add(turnId);
+    branch.baselineTurnId = running ? turnId : null;
+    branch.pendingBaseline = false;
+  }
+
+  function bind(next: BindingScope | null, initial?: { view: ChatTurnView }): void {
     expireAttention();
     ++version;
     cancelTimer();
@@ -959,12 +981,14 @@ export function createLiveReplies(deps: {
     chatCancelToken = null;
     if (!next) return;
     if (next.target.kind === "chat") {
-      chat = {
+      const branch: ChatBranch = {
         sessionId: next.target.sessionId, worktreeId: next.target.worktreeId, turn: null,
         sentAt: null, sentBaseline: null, unobserved: 0, ended: new Set(), lastView: null, baselineTurnId: null,
-        // 启动核对已经读到的忙闲：第一次轮询之前也按它算。
-        working: initial?.working ?? false, actionable: initial?.actionable ?? [], reading: false,
+        working: false, actionable: [], pendingBaseline: initial === undefined, reading: false,
       };
+      // 绑定前已经读到过视图（启动核对，或切换时读过）：把它当基线，不再是“未知”。
+      if (initial) seedChatBaseline(branch, initial.view);
+      chat = branch;
       return;
     }
     row = currentRow(next.target.paneKey);
@@ -982,10 +1006,15 @@ export function createLiveReplies(deps: {
     isBusy(s) {
       if (closed || !s || !scope || targetKey(scope.target) !== targetKey(s.target)) return false;
       if (s.target.kind === "chat") {
-        return chat !== null && (chat.working || chat.actionable.length > 0 || chat.sentAt !== null);
+        return chat !== null && (chat.pendingBaseline || chat.working || chat.actionable.length > 0 || chat.sentAt !== null);
       }
       // row 只在终端有 agent 行时非空：普通 shell 终端永远不忙。
       return row !== null && (row.state === "working" || sentAt !== null);
+    },
+
+    chatStateUnknown(s) {
+      if (closed || !s || !scope || targetKey(scope.target) !== targetKey(s.target)) return false;
+      return s.target.kind === "chat" && chat !== null && chat.pendingBaseline;
     },
 
     markSent(s) {

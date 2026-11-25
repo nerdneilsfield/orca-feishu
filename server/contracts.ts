@@ -246,12 +246,17 @@ export interface ReplyView {
  */
 export interface LiveReplies {
   /**
-   * 开始（或停止）跟进一个绑定。initial 是启动核对时已经读到的忙闲（只有 Chat 绑定、且核对过才有）：
-   * 在第一次轮询读到之前，忙的 Chat 不能被当成空闲把队列发出去。
+   * 开始（或停止）跟进一个绑定。initial 是绑定前已经读到的完整回合视图（只有 Chat 绑定、且核对过才有）：
+   * 交给它当基线，第一次轮询之前就按它判断忙闲；没有它时 Chat 的忙闲是“未知”，未知按忙处理。
    */
-  bind(scope: BindingScope | null, initial?: { working: boolean; actionable: string[] }): void;
+  bind(scope: BindingScope | null, initial?: { view: ChatTurnView }): void;
   /** 终端有 agent，且正在 working，或本进程刚发出、快照还没观察到。waiting、blocked 不算忙。 */
   isBusy(scope: BindingScope | null): boolean;
+  /**
+   * 绑定的 Chat 忙闲还未知（绑定后第一次 readChatTurn 返回之前）：未知按忙处理，
+   * 所有处置方式的消息都进队列、不推进队列、不打断。
+   */
+  chatStateUnknown(scope: BindingScope | null): boolean;
   /** 调用 CLI 发送**之前**登记这条消息：orca.send 返回前会先轮询一次，回来再登记就晚了。 */
   markSent(scope: BindingScope): void;
   /** 撤销 markSent：这次发送确定没送达（含 prompt_blocked），不会开新轮次。unknown 不撤销。 */

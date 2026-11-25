@@ -66,7 +66,7 @@ function makeFakeSdk(): FakeSdk {
 }
 
 function makeSession(over: Partial<SessionController> = {}): SessionController {
-  const liveReplies: LiveReplies = { bind() {}, isBusy: () => false, markSent() {}, unmarkSent() {}, apply() {}, poll: async () => {}, rotateKeys() {}, refreshAttention: async () => {}, chatTurnId: () => null, respondChatRequest: async () => ({ toast: { type: "success", content: "ok" } }), respondChatCancel: async () => ({ toast: { type: "success", content: "ok" } }), close() {} };
+  const liveReplies: LiveReplies = { bind() {}, isBusy: () => false, chatStateUnknown: () => false, markSent() {}, unmarkSent() {}, apply() {}, poll: async () => {}, rotateKeys() {}, refreshAttention: async () => {}, chatTurnId: () => null, respondChatRequest: async () => ({ toast: { type: "success", content: "ok" } }), respondChatCancel: async () => ({ toast: { type: "success", content: "ok" } }), close() {} };
   return {
     liveReplies,
     handleText: vi.fn().mockResolvedValue(undefined),

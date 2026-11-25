@@ -41,6 +41,8 @@ Selecting a Chat does not replay anything. The turn that had already ended is no
 
 If you send a message while the agent is still on the previous turn, `/behavior` decides what happens. Send `/behavior` to see the setting, and `/behavior queue`, `/behavior steer` or `/behavior interrupt` to change it. The setting applies to every target and survives a restart.
 
+A Chat that was just bound but whose turn state has not been read yet also counts as busy: whichever setting is active, the message is queued and the bot answers "正在读取会话状态，消息已排队，读取完成后本轮结束后发送。".
+
 - `queue` (default): the message waits and is sent when the turn ends. The bot answers "已排队（第 n 条），本轮结束后发送。发 /queue 可查看。".
 - `steer`: the message goes to the agent at once. Orca merges it into the running Chat turn; in a terminal it is typed into the running terminal.
 - `interrupt`: the running turn is stopped first, then the message is sent. In terminal mode the bot sends Esc; in Chat mode it cancels the current turn and sends only once that turn has ended and no other turn is running. If the stop does not take effect, or another turn has started in the meantime, the message is queued instead and the bot answers "打断没有生效，已排队，本轮结束后发送。". If the Chat interface turns out to be incompatible at that point, the message is queued as well and the bot answers "打断没有生效，已排队：当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。接口恢复且本轮结束后发送。".

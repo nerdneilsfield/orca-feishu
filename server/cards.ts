@@ -23,6 +23,8 @@ const SCHEMA = "2.0";
 const PAGE_SIZE = 5;
 /** 总览里的标题上限：一行同时要有状态、agent 和 workspace。 */
 const OVERVIEW_TITLE_LIMIT = 28;
+/** Chat 审批卡里 detail 的展示上限；Orca 自己已经截到 4000 字符。 */
+const CHAT_DETAIL_LIMIT = 2000;
 
 const STATE_TEXT: Record<AgentState, string> = {
   working: "运行中",
@@ -216,6 +218,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         else if (input.tools !== undefined) { if (!input.text) elements.push(md("等待助手输出…")); }
         else elements.push(md("等待画面…"));
         if (input.startedAt !== null) elements.push(md(`已用时间：${formatDuration(Math.max(0, now() - input.startedAt))}`));
+        if (input.cancelToken) elements.push(...actionRows([button("取消", { action: "chat_cancel", t: input.cancelToken })]));
       } else if (input.phase !== PHASE.ENDED) {
         elements.push(md(input.text || "暂无助手内容"));
         if (input.incomplete) elements.push(md("回答不完整（只有终端画面的尾部），请到 Orca 查看完整内容。"));
@@ -606,6 +609,49 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
             ...actionRows([button("切到这个终端", { action: "switch_terminal", paneKey: terminal.paneKey, worktreeId: workspace.id }, "primary")]),
           ],
         },
+      };
+    },
+
+    chatApproval({ title, toolName, description, detail, buttons, note }) {
+      const elements: Array<Record<string, unknown>> = [
+        md(`**${displayTitle(title, "Chat")}**`),
+        md(`**审批：${oneLine(toolName)}**\n${oneLine(description)}`),
+      ];
+      if (detail.trim() !== "") elements.push(md(`\`\`\`\n${excerpt(detail, CHAT_DETAIL_LIMIT)}\n\`\`\``));
+      if (note !== null) elements.push(md(note));
+      if (buttons.length > 0) {
+        elements.push(md("选择一项，Orca 会按它继续："));
+        // 选项序号放在最前面：SDK 按 value 前 128 个字符区分同一张卡上的不同按钮。
+        elements.push(...actionRows(buttons.map((b, index) => button(b.label, { o: index, t: b.token, action: "chat_option" }, index === 0 ? "primary" : "default"))));
+      }
+      return {
+        schema: SCHEMA,
+        header: {
+          title: { tag: "plain_text", content: buttons.length > 0 ? "Orca · 等待审批" : "Orca · 已处理" },
+          template: buttons.length > 0 ? "orange" : "grey",
+        },
+        body: { elements },
+      };
+    },
+
+    chatQuestion({ title, question, buttons, note, hint }) {
+      const elements: Array<Record<string, unknown>> = [
+        md(`**${displayTitle(title, "Chat")}**`),
+        md(question),
+      ];
+      if (hint !== null) elements.push(md(hint));
+      if (note !== null) elements.push(md(note));
+      if (buttons.length > 0) {
+        elements.push(md("选一个答案："));
+        elements.push(...actionRows(buttons.map((b, index) => button(b.label, { o: index, t: b.token, action: "chat_option" }))));
+      }
+      return {
+        schema: SCHEMA,
+        header: {
+          title: { tag: "plain_text", content: buttons.length > 0 ? "Orca · 等待回答" : "Orca · 提问" },
+          template: buttons.length > 0 ? "orange" : "grey",
+        },
+        body: { elements },
       };
     },
   };

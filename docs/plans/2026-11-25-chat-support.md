@@ -311,12 +311,34 @@ C3：
 
 ### T3：审批、提问、取消
 
-Status: pending
+Status: done
 Depends on: T2
 Acceptance: C4、C5、C7（对话、审批、提问、取消）
 Targets: `server/session.ts`、`server/live-replies.ts`、`server/cards.ts`、`server/channel.ts`（`chat_option`、`chat_cancel`）、`server/contracts.ts`、对应测试
 
 Evidence:
+
+改了这些文件：`server/contracts.ts`（`CardAction.chat_option`/`chat_cancel`、`ReplyView.cancelToken`、`CardBuilders.chatApproval`/`chatQuestion`、`LiveReplies.chatTurnId`/`respondChatRequest`/`respondChatCancel`）、`server/cards.ts`（审批卡、提问卡、回复卡的“取消”按钮）、`server/channel.ts`（`chat_option`/`chat_cancel` 的 zod 校验）、`server/live-replies.ts`（审批/提问卡的内存跟踪、token、复检与写回；回复卡的取消 token；interrupt 用到的 `chatTurnId`）、`server/session.ts`（`waitChatInterrupt` + 忙时 interrupt 处置 + 两个卡片动作路由），以及 `test/live-replies.test.ts`、`test/session.test.ts`、`test/cards.test.ts`、`test/channel.test.ts`、`test/fake-orca.ts`。
+
+C4（`test/live-replies.test.ts` · Chat 审批与提问）：「审批 item 发卡：按钮是选项 label；点击后写回已允许，settled 不被后续周期覆盖」；「revision 变了换卡并把旧卡置为过期；列表里没了置为已在别处处理；旧 token 失效」；「未知 token 被拒；stale 与 resolved 各自的提示」；「提问：单个单选给按钮；多问题 / 多选只显示内容并提示去 Orca」。
+C4（`test/session.test.ts` · Chat 审批）：「审批卡经 session 点击 → respondApproval；别的聊天点击被拒」（来源校验：`evt.chatId` 与绑定不符时只回 info、不写）。
+C4（`test/cards.test.ts`）：「审批卡与提问卡：token 在按钮 value 里；闭卡没有按钮」（含 value 前 128 字符能区分同一张卡的不同按钮）；「Chat 回复卡的取消按钮：value 是 chat_cancel + token」。
+C4（`test/channel.test.ts`）：「chat_option / chat_cancel 的合法 value 透传」；非法列表加了 7 种坏 value（token 太短/大写/非 hex、序号为负/小数/过大、缺 token）。
+
+C5（`test/live-replies.test.ts` · Chat 取消）：「回复卡带取消按钮；点击带上当前回合的 turnId；cancelled:false 回“这一轮已经结束了”」；「回合换了之后，旧卡的取消 token 不会取消新回合」；「回合结束时清掉取消 token：之后的点击回“这一轮已经结束了”」。
+C5（`test/session.test.ts` · Chat interrupt）：「Chat 忙时 interrupt：取消当前回合、等它进终态再发」；「Chat 忙时 interrupt：cancel 没生效就入队并提示」。
+终端原有测试全部通过。
+
+冒烟（脚本 `/tmp/orca-feishu-chat/t3-smoke/smoke.ts`，未进仓库）：真 `createOrcaPort` + 真 session，飞书是打印卡片的假端口。用 CLI 开一个带初始 prompt 的 Chat、RPC `agentSession.setOption permissionMode=ask`、经选择卡选中；让它跑 `touch t3-probe.txt` → 收到审批卡 → 经 session 点“允许” → 卡片写成“已允许”、回合继续到结束；让它用 AskUserQuestion 问单选 → 收到提问卡 → 点选项 → 回答送达、回合结束；切回 full-access 后让它跑一个等旗标文件的 until 循环 → 回复卡出现“取消”按钮 → 点它 → 回合变 `interrupted`、提醒写成“已取消”；`/behavior interrupt` 后连发两条 → 第二条打断第一条、被发出并回答。全部 PASS；结束时 `agentSession.close` 关掉 Chat，`agent list`/`terminal list` 都为空。
+
+与计划不一致或我做的决定：
+
+1. **按钮 value 的键序**：计划写 `{ action, o, t }` 又说“选项序号放在最前面”，我按后者把 `o` 放在最前（`{ o, t, action }`）。整条 value 远小于 128 字符，两种写法都能区分；按计划的原话选。
+2. **提问卡的 hint 条件**：只有“一个问题且单选”给按钮，其余（多问题、多选、可自由文本）不给按钮，提示“请到 Orca 里回答”。
+3. **int64 之外的取消标记**：`ChatTurnView.turn` 只有 `{turnId, state}`（T1 定），拿不到 `outcome`；用 `state === "interrupted"` 判定并把回复卡标成“已取消”，提醒文案也相应用“已取消”。
+4. **interrupt 先等“看到回合”**：忙可能来自“已发出、未观察到”（`sentAt`），此时还没有 turnId 可取消；`waitChatInterrupt` 先最多等 3 个成功周期看到回合，再取消并等它进终态。没看到回合 / 被拒 / `cancelled:false` / 超时都退回入队并提示“打断没有生效，已排队，本轮结束后发送。”。这也意味着：第一条消息发出后、回合还没被观察到的两三秒内再发一条 interrupt，仍会排队（不是稳定打断）。
+5. **点击结果与卡片**：`resolved` 回“这个请求已经处理过了”并把卡置为已处理；`stale` 回“请求已更新，请看最新的卡”；`gone` 触发绑定丢失（与 T2 一致）；成功时审批卡写“已允许 / 已拒绝”、提问卡写“已回答：<选项>”。
+6. **卡片跟踪与过期**：审批/提问卡只在内存里按 `itemId` 跟踪；绑定切换 / 会话丢失时把还开着的卡置为过期并清空表；建卡失败则删掉记录、下一个周期重发（token 一并换新）。
 
 ### T4：启动、关闭、历史、提醒、可用性
 

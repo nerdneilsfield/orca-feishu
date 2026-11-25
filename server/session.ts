@@ -1036,6 +1036,49 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return { kind: "working" };
   }
 
+  /**
+   * Chat 的忙时 interrupt：先等看到当前回合（刚发出的消息可能还没被观察到），
+   * 再取消它并等这个 turnId 进入终态（各最多 3 个成功周期）。
+   * 返回 true 表示确实打断了；false 表示没打断（还没看到回合、被拒、cancelled=false、读不到、或超时）。
+   */
+  async function waitChatInterrupt(scope: BindingScope, sessionId: string): Promise<boolean> {
+    let turnId: string | null = null;
+    for (let i = 0; i < INTERRUPT_WAIT_POLLS; i++) {
+      if (!isCurrentScope(scope)) return false;
+      turnId = liveReplies.chatTurnId(scope);
+      if (turnId !== null) break;
+      if (i < INTERRUPT_WAIT_POLLS - 1) await nextPoll();
+    }
+    if (turnId === null) return false;
+
+    let cancelled: Awaited<ReturnType<OrcaPort["cancelChat"]>>;
+    try {
+      cancelled = await orca.cancelChat(sessionId, turnId);
+    } catch (err) {
+      logErr("interrupt chat", err);
+      return false;
+    }
+    logInfo("session.interrupt.chat.cancelled", { turnId: short(turnId), cancelled: cancelled.ok ? cancelled.cancelled ?? null : null });
+    if (!cancelled.ok) return false;
+    if (cancelled.cancelled === false) return false;
+    for (let i = 0; i < INTERRUPT_WAIT_POLLS; i++) {
+      let view: ChatTurnView | null = null;
+      let ok = true;
+      try {
+        view = await orca.readChatTurn(sessionId);
+      } catch (err) {
+        logErr("verify chat interrupt", err);
+        ok = false;
+      }
+      if (ok) {
+        if (view === null) return false;
+        if (view.turn?.turnId !== turnId || view.turn.state !== "running") return true;
+      }
+      if (i < INTERRUPT_WAIT_POLLS - 1) await nextPoll();
+    }
+    return false;
+  }
+
   async function handleText(msg: IncomingText): Promise<void> {
     try {
       await routeText(msg);
@@ -1153,8 +1196,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
 
       const target = targetScope.target;
       if (target.kind === "chat") {
-        // Chat：可用性是硬前提；忙时 queue 进本进程队列，steer 直接发（Orca 会注入当前回合）。
-        // interrupt 在 T3 实现，这里按 queue 处理。
+        // Chat：可用性是硬前提；忙时按用户选的行为：queue 进本进程队列，steer 直接发（Orca 会注入当前回合），
+        // interrupt 先取消当前回合并等它进入终态，再发。
         if (orca.chatAvailabilityCached() !== "available") {
           await reject();
           await safeSendText(targetChatId, orca.chatAvailabilityCached() === "incompatible"
@@ -1163,7 +1206,30 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           return;
         }
         const busy = liveReplies.isBusy(targetScope) || !claimedSend;
-        if (busy && state.sendBehavior !== "steer") {
+        const behavior = state.sendBehavior;
+        const interrupting = busy && behavior === "interrupt";
+        let result: SendResult | null = null;
+        let queueInstead = busy && behavior === "queue";
+        if (interrupting) {
+          const interrupted = await waitChatInterrupt(targetScope, target.sessionId);
+          if (!isCurrentScope(targetScope)) {
+            await reject();
+            if (!closed) await safeSendText(targetChatId, "切换中：此消息未发送，请切换后重发。");
+            return;
+          }
+          if (interrupted) {
+            liveReplies.markSent(targetScope);
+            try {
+              result = await orca.sendChat(target.sessionId, body);
+            } catch (err) {
+              logErr(`sendChat to ${short(key)}`, err, [body]);
+              result = { ok: false, reason: "unknown" };
+            }
+          } else {
+            queueInstead = true;
+          }
+        }
+        if (queueInstead) {
           const queued = await enqueueMessage(key, body);
           if (!queued.ok) {
             await reject();
@@ -1174,19 +1240,20 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           await enqueueSave().catch((err) => logErr("save queued delivery", err));
           logInfo("session.forward.queued", { messageId: msg.messageId, key: short(key), depth: queued.depth });
           if (isCurrentScope(targetScope)) {
-            await safeSendText(targetChatId, state.sendBehavior === "interrupt"
-              ? `已排队（第 ${queued.depth} 条），本轮结束后发送（Chat 的打断稍后支持）。发 /queue 可查看。`
+            await safeSendText(targetChatId, interrupting
+              ? "打断没有生效，已排队，本轮结束后发送。"
               : `已排队（第 ${queued.depth} 条），本轮结束后发送。发 /queue 可查看。`);
           }
           return;
         }
-        liveReplies.markSent(targetScope);
-        let result: SendResult;
-        try {
-          result = await orca.sendChat(target.sessionId, body);
-        } catch (err) {
-          logErr(`sendChat to ${short(key)}`, err, [body]);
-          result = { ok: false, reason: "unknown" };
+        if (result === null) {
+          liveReplies.markSent(targetScope);
+          try {
+            result = await orca.sendChat(target.sessionId, body);
+          } catch (err) {
+            logErr(`sendChat to ${short(key)}`, err, [body]);
+            result = { ok: false, reason: "unknown" };
+          }
         }
         // ok、unknown 都留着 markSent：unknown 可能已经送达，等快照或兜底收尾；其余确定没开新轮次，撤销。
         if (!result.ok && result.reason !== "unknown") liveReplies.unmarkSent(targetScope);
@@ -1879,6 +1946,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return handlePickAgentKind(evt, action);
       case "switch_terminal":
         return handleSwitchTerminal(evt, action);
+      case "chat_option": {
+        const scope = currentScope();
+        if (!scope || scope.target.kind !== "chat" || scope.chatId !== evt.chatId) return toast("info", "这个会话已不是当前绑定");
+        return liveReplies.respondChatRequest(scope, action.t);
+      }
+      case "chat_cancel": {
+        const scope = currentScope();
+        if (!scope || scope.target.kind !== "chat" || scope.chatId !== evt.chatId) return toast("info", "这个会话已不是当前绑定");
+        return liveReplies.respondChatCancel(scope, action.t);
+      }
       case "send_key": {
         // 一收到点击就给这张卡的按钮换 value：SDK 按 value 去重，不换的话同一个键只能按一次。
         const scope = currentScope();

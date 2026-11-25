@@ -66,7 +66,7 @@ function makeFakeSdk(): FakeSdk {
 }
 
 function makeSession(over: Partial<SessionController> = {}): SessionController {
-  const liveReplies: LiveReplies = { bind() {}, isBusy: () => false, markSent() {}, unmarkSent() {}, apply() {}, poll: async () => {}, rotateKeys() {}, refreshAttention: async () => {}, close() {} };
+  const liveReplies: LiveReplies = { bind() {}, isBusy: () => false, markSent() {}, unmarkSent() {}, apply() {}, poll: async () => {}, rotateKeys() {}, refreshAttention: async () => {}, chatTurnId: () => null, respondChatRequest: async () => ({ toast: { type: "success", content: "ok" } }), respondChatCancel: async () => ({ toast: { type: "success", content: "ok" } }), close() {} };
   return {
     liveReplies,
     handleText: vi.fn().mockResolvedValue(undefined),
@@ -318,6 +318,23 @@ describe("cardAction 监听", () => {
     await feishu.stop();
   });
 
+  test("chat_option / chat_cancel 的合法 value 透传（token 16 位十六进制、序号是小整数）", async () => {
+    const { feishu, fake } = setup();
+    const session = makeSession({
+      handleCardAction: vi.fn().mockResolvedValue({ toast: { type: "success", content: "ok" } }),
+    });
+    await feishu.start(session);
+    for (const value of [
+      { action: "chat_option", o: 1, t: "a".repeat(16) },
+      { action: "chat_cancel", t: "0f".repeat(8) },
+    ]) {
+      const res = await fake.handlers["cardAction"]?.(cardEvt(value));
+      expect(res).toEqual({ toast: { type: "success", content: "ok" } });
+      expect(session.handleCardAction).toHaveBeenCalledWith(expect.objectContaining({ action: value }));
+    }
+    await feishu.stop();
+  });
+
   test("非法/旧格式 value 一律拒绝且不调用 session、不泄露信息", async () => {
     const { feishu, fake } = setup();
     const session = makeSession();
@@ -330,6 +347,14 @@ describe("cardAction 监听", () => {
       { action: "select_chat" },
       { action: "select_chat", worktreeId: "r1::/tmp/proj", sessionId: "", pickerRevision: 1 },
       { action: "select_chat", worktreeId: "r1::/tmp/proj", sessionId: "s", pickerRevision: 1.5 },
+      // Chat 卡的 token 是固定长度十六进制，选项序号是小整数。
+      { action: "chat_option", o: 1, t: "short" },
+      { action: "chat_option", o: 1, t: "A".repeat(16) },
+      { action: "chat_option", o: -1, t: "a".repeat(16) },
+      { action: "chat_option", o: 1.5, t: "a".repeat(16) },
+      { action: "chat_option", o: 999, t: "a".repeat(16) },
+      { action: "chat_cancel", t: "zz" },
+      { action: "chat_cancel" },
       { action: "select_agent", agentId: "a1", pickerRevision: 3 },
       { action: "approve_permission", agentId: "a", requestId: "" },
       { action: "nope", pickerRevision: 1 },

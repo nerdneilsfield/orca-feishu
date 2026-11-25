@@ -1,8 +1,12 @@
+import { randomBytes } from "node:crypto";
 import type {
   AgentState,
   BindingScope,
   CardBuilders,
+  CardResponse,
   ChatItem,
+  ChatRequest,
+  ChatResult,
   ChatSummary,
   ChatTurnView,
   FeishuPort,
@@ -12,6 +16,7 @@ import type {
   StatusChange,
   TargetSummary,
   TerminalSummary,
+  ToastType,
 } from "./contracts.js";
 import { isTerminalSummary, PHASE, targetKey } from "./contracts.js";
 import { excerpt } from "./history.js";
@@ -95,6 +100,26 @@ interface ChatBranch {
   actionable: string[];
 }
 
+/** 一张审批/提问卡。按钮的 token 只在这个进程里有意义。 */
+interface ChatOption { token: string; label: string; optionId: string; questionId: string | null }
+interface ChatRequestCard {
+  sessionId: string;
+  itemId: string;
+  revision: number;
+  kind: "approval" | "question";
+  /** 建卡在途时为 null。 */
+  messageId: string | null;
+  state: "open" | "settled" | "expired";
+  title: string;
+  toolName: string;
+  description: string;
+  detail: string;
+  question: string;
+  options: ChatOption[];
+  /** 多问题 / 多选 / 自由文本：只显示内容，提示去 Orca 回答。 */
+  hint: string | null;
+}
+
 /**
  * 只跟进当前绑定的目标（终端或 Chat）。Orca 没有事件流：忙闲、轮次开始与结束、
  * 最终正文的规则都在这里，session 和 notifications 只问它。
@@ -160,6 +185,10 @@ export function createLiveReplies(deps: {
 
   // ---- Chat 状态 ----
   let chat: ChatBranch | null = null;
+  /** 绑定的 Chat 的审批/提问卡，键为 itemId；只在内存里。 */
+  const chatRequests = new Map<string, ChatRequestCard>();
+  /** 当前回合“取消”按钮的 token；回合收尾时清掉。 */
+  let chatCancelToken: string | null = null;
 
   const valid = (v: number): boolean => !closed && v === version;
   const activeTurn = (): CardTurn | null => turn ?? chat?.turn ?? null;
@@ -473,11 +502,13 @@ export function createLiveReplies(deps: {
       tool: null,
       tools: chatTools(view),
       screen: null,
+      ...(chatCancelToken ? { cancelToken: chatCancelToken } : {}),
     };
   }
 
   function startChatTurn(branch: ChatBranch, view: ChatTurnView): void {
     const startedAt = chatRow(branch.sessionId)?.stateStartedAt ?? now();
+    chatCancelToken = newToken();
     const t: ChatTurn = {
       turnId: view.turn!.turnId, startedAt, sealed: false, messageId: null, write: Promise.resolve(),
       writing: false, pending: null, creationFailed: false,
@@ -490,11 +521,13 @@ export function createLiveReplies(deps: {
   /** 一轮结束：封住卡、写最终正文、发完成提醒，最后推进队列。 */
   function finishChatTurn(branch: ChatBranch, t: ChatTurn | null, view: ChatTurnView | null): void {
     const s = scope!;
-    const reminder = `${chatTitle(branch)} · ${PHASE.DONE}`;
+    const cancelled = view?.turn?.state === "interrupted";
+    const reminder = `${chatTitle(branch)} · ${cancelled ? "已取消" : PHASE.DONE}`;
     const text = chatAssistantText(view);
     const view2: ReplyView = {
       title: chatTitle(branch),
       phase: PHASE.DONE,
+      ...(cancelled ? { reason: "已取消" } : {}),
       updatedAt: now(),
       startedAt: t?.startedAt ?? null,
       text: excerpt(text, FINAL_TEXT_LIMIT) || "已结束，正文请看 /history。",
@@ -503,6 +536,7 @@ export function createLiveReplies(deps: {
       tools: [],
       screen: null,
     };
+    chatCancelToken = null;
     if (t) {
       t.sealed = true;
       t.pending = null;
@@ -516,6 +550,167 @@ export function createLiveReplies(deps: {
         deps.onTurnSettled(s);
       }
     })();
+  }
+
+  // ---- Chat 审批与提问 ----
+
+  function newToken(): string { return randomBytes(8).toString("hex"); }
+  function toast(type: ToastType, content: string): CardResponse { return { toast: { type, content } }; }
+
+  /** 这个 scope 还是当前绑定的那个 Chat。 */
+  function isCurrentChat(s: BindingScope): boolean {
+    return !closed && scope !== null && scope.target.kind === "chat" && s.target.kind === "chat"
+      && s.chatId === scope.chatId && targetKey(s.target) === targetKey(scope.target);
+  }
+
+  /** 一个待处理请求 → 一张卡的记录（含每个选项的短 token）。 */
+  function requestCardOf(request: ChatRequest, title: string, sessionId: string): ChatRequestCard {
+    const base = {
+      sessionId, itemId: request.itemId, revision: request.revision, messageId: null, state: "open" as const,
+      title, toolName: "", description: "", detail: "", question: "", options: [] as ChatOption[], hint: null as string | null,
+    };
+    if (request.kind === "approval") {
+      return {
+        ...base, kind: "approval", toolName: request.toolName, description: request.description, detail: request.detail,
+        options: request.options.map((o) => ({ token: newToken(), label: o.label, optionId: o.id, questionId: null })),
+      };
+    }
+    const single = request.questions.length === 1 && request.questions[0]!.multiSelect === false;
+    const q = request.questions[0];
+    return {
+      ...base, kind: "question",
+      question: single && q ? q.question : request.questions.map((item) => item.question).join("\n"),
+      options: single && q ? q.options.map((o) => ({ token: newToken(), label: o.label, optionId: o.id, questionId: q.id })) : [],
+      hint: single ? null : "这个问题不是单个单选（多问题、多选或可自由文本），请到 Orca 里回答。",
+    };
+  }
+
+  function renderRequestCard(card: ChatRequestCard, note: string | null): ReturnType<CardBuilders["chatApproval"]> {
+    const buttons = card.state === "open" ? card.options.map((o) => ({ label: o.label, token: o.token })) : [];
+    return card.kind === "approval"
+      ? cards.chatApproval({ title: card.title, toolName: card.toolName, description: card.description, detail: card.detail, buttons, note })
+      : cards.chatQuestion({ title: card.title, question: card.question, buttons, note, hint: card.hint });
+  }
+
+  async function sendRequestCard(branch: ChatBranch, request: ChatRequest): Promise<void> {
+    const s = scope;
+    if (!s) return;
+    const card = requestCardOf(request, chatTitle(branch), branch.sessionId);
+    chatRequests.set(card.itemId, card);
+    try {
+      card.messageId = await feishu.sendCard(s.chatId, renderRequestCard(card, null));
+    } catch (err) {
+      // 建卡失败：删掉记录，下一个周期按新卡重试（token 也会重发）。
+      chatRequests.delete(card.itemId);
+      logError("live.chat.request.failed", err, { itemId: idHint(card.itemId) });
+    }
+  }
+
+  async function writeRequestCard(card: ChatRequestCard, note: string | null): Promise<void> {
+    if (card.messageId === null) return;
+    try {
+      await bounded(feishu.updateCard(card.messageId, renderRequestCard(card, note)));
+    } catch (err) {
+      logError("live.chat.request.update.failed", err, { messageId: card.messageId });
+    }
+  }
+
+  /** 置为过期并写回（去按钮 + 说明）；只有还开着的卡才动。 */
+  function expireRequestCard(card: ChatRequestCard, note: string): void {
+    if (card.state !== "open") return;
+    card.state = "expired";
+    void writeRequestCard(card, note);
+  }
+
+  function expireChatRequests(note: string): void {
+    for (const card of chatRequests.values()) expireRequestCard(card, note);
+  }
+
+  /**
+   * 读一次完整待处理列表，和处理过的卡对齐：新 item 发卡、revision 变了换卡、
+   * open 的 item 不在列表里了置为“已在别处处理”。列表里出现过、但本进程点过的卡不重发。
+   */
+  async function reconcileChatRequests(branch: ChatBranch, v: number): Promise<void> {
+    let requests: ChatRequest[];
+    try {
+      requests = await orca.pendingChatRequests(branch.sessionId);
+    } catch (err) {
+      logError("live.chat.requests.failed", err, { sessionId: idHint(branch.sessionId) });
+      return;
+    }
+    if (!valid(v) || chat !== branch) return;
+    const current = new Map(requests.map((r) => [r.itemId, r]));
+    for (const card of [...chatRequests.values()]) {
+      if (card.state !== "open") continue;
+      const request = current.get(card.itemId);
+      if (!request) expireRequestCard(card, "这个请求已经在别处处理了。");
+      else if (request.revision !== card.revision) expireRequestCard(card, "请求已更新，请看最新的卡。");
+    }
+    for (const request of requests) {
+      const existing = chatRequests.get(request.itemId);
+      if (existing?.state === "settled") continue;
+      if (existing?.state === "open" && existing.revision === request.revision) continue;
+      if (existing?.state === "expired" && existing.revision === request.revision) continue;
+      await sendRequestCard(branch, request);
+    }
+  }
+
+  async function respondChatRequest(s: BindingScope, token: string): Promise<CardResponse> {
+    const branch = chat;
+    if (closed || !branch || !isCurrentChat(s)) return toast("info", "这个会话已不是当前绑定");
+    let found: { card: ChatRequestCard; option: ChatOption } | null = null;
+    for (const card of chatRequests.values()) {
+      const option = card.options.find((o) => o.token === token);
+      if (option) { found = { card, option }; break; }
+    }
+    if (!found || found.card.state !== "open") return toast("warning", "卡片已过期，请看最新的卡");
+    const { card, option } = found;
+    // 复检通过、写之前再确认一次绑定。
+    if (!isCurrentChat(s)) return toast("info", "这个会话已不是当前绑定");
+    let result: ChatResult;
+    try {
+      result = card.kind === "approval"
+        ? await orca.respondApproval(branch.sessionId, card.itemId, card.revision, option.optionId)
+        : await orca.respondQuestion(branch.sessionId, card.itemId, card.revision, option.questionId ?? "", option.optionId);
+    } catch (err) {
+      logError("live.chat.request.respond.failed", err, { itemId: idHint(card.itemId) });
+      return toast("error", "发送失败，请稍后重试");
+    }
+    if (!isCurrentChat(s) || chat !== branch) return toast("info", "这个会话已不是当前绑定");
+    if (result.ok) {
+      card.state = "settled";
+      const note = card.kind === "approval" ? (/deny/i.test(option.optionId) ? "已拒绝" : "已允许") : `已回答：${option.label}`;
+      await writeRequestCard(card, note);
+      return toast("success", note);
+    }
+    if (result.reason === "resolved") {
+      card.state = "settled";
+      await writeRequestCard(card, "这个请求已经处理过了。");
+      return toast("info", "这个请求已经处理过了");
+    }
+    if (result.reason === "stale") return toast("warning", "请求已更新，请看最新的卡");
+    if (result.reason === "gone") { deps.onChatGone(s); return toast("error", "这个 Chat 会话已不在"); }
+    if (result.reason === "incompatible") return toast("error", "当前 Orca 版本的 Chat 接口不兼容");
+    return toast("error", "处理失败，请稍后重试");
+  }
+
+  async function respondChatCancel(s: BindingScope, token: string): Promise<CardResponse> {
+    const branch = chat;
+    if (closed || !branch || !isCurrentChat(s)) return toast("info", "这个会话已不是当前绑定");
+    const t = branch.turn;
+    if (!t || t.sealed || chatCancelToken !== token) return toast("info", "这一轮已经结束了");
+    if (!isCurrentChat(s)) return toast("info", "这个会话已不是当前绑定");
+    let result: ChatResult & { cancelled?: boolean };
+    try {
+      result = await orca.cancelChat(branch.sessionId, t.turnId);
+    } catch (err) {
+      logError("live.chat.cancel.failed", err, { sessionId: idHint(branch.sessionId) });
+      return toast("error", "取消失败，请稍后重试");
+    }
+    if (!isCurrentChat(s) || chat !== branch) return toast("info", "这个会话已不是当前绑定");
+    if (!result.ok) return toast("error", "取消失败，请稍后重试");
+    if (result.cancelled === false) return toast("info", "这一轮已经结束了");
+    return toast("success", "已取消这一轮");
   }
 
   /** 每个成功轮询周期读一次绑定的 Chat；回合开始/结束、忙闲、可用性判定都在这里。 */
@@ -537,6 +732,7 @@ export function createLiveReplies(deps: {
     if (view === null) {
       // recordMissing：会话已经不在，交给 session 解绑。
       logInfo("live.chat.gone", { sessionId: idHint(branch.sessionId) });
+      expireChatRequests("Chat 会话已不在。");
       deps.onChatGone(s);
       return;
     }
@@ -576,6 +772,7 @@ export function createLiveReplies(deps: {
         tracked.sealed = true;
         tracked.pending = null;
         branch.turn = null;
+        chatCancelToken = null;
         void writeFinalCard(s, tracked, {
           title: chatTitle(branch), phase: PHASE.ENDED, reason: "会话已清空", updatedAt: now(), startedAt: tracked.startedAt,
           text: "", incomplete: false, tool: null, tools: [], screen: null,
@@ -594,6 +791,11 @@ export function createLiveReplies(deps: {
         branch.ended.add(view.turn.turnId);
         finishChatTurn(branch, null, view);
       }
+    }
+
+    // 审批与提问：有提示、或者还有开着的卡时才读一次完整列表。
+    if (view.actionablePromptIds.length > 0 || [...chatRequests.values()].some((card) => card.state === "open")) {
+      await reconcileChatRequests(branch, v);
     }
   }
 
@@ -662,6 +864,11 @@ export function createLiveReplies(deps: {
     turn = null;
     reading = false;
     chat = null;
+    if (chatRequests.size > 0) {
+      expireChatRequests("会话已切换。");
+      chatRequests.clear();
+    }
+    chatCancelToken = null;
     if (!next) return;
     if (next.target.kind === "chat") {
       chat = {
@@ -812,6 +1019,15 @@ export function createLiveReplies(deps: {
       card.seq += 1;
       await writeAttention(card);
     },
+
+    chatTurnId(s) {
+      if (closed || !s || s.target.kind !== "chat" || !chat || !isCurrentChat(s)) return null;
+      return chat.turn && !chat.turn.sealed ? chat.turn.turnId : null;
+    },
+
+    respondChatRequest,
+
+    respondChatCancel,
 
     close() {
       closed = true;

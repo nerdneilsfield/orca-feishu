@@ -504,4 +504,37 @@ describe("Chat 卡片", () => {
     });
     expect(collectMarkdown(card)).toContain("1 个终端 · 1 个 Chat");
   });
+
+  test("审批卡与提问卡：token 在按钮 value 里；闭卡没有按钮", () => {
+    const approval = builders.chatApproval({ title: "My Chat", toolName: "Bash", description: "Create file", detail: "{ \"a\": 1 }", buttons: [{ label: "Allow", token: "a".repeat(16) }, { label: "Deny", token: "b".repeat(16) }], note: null });
+    expect(collectMarkdown(approval)).toContain("**审批：Bash**");
+    expect(collectMarkdown(approval)).toContain('"a": 1');
+    expect(labels(approval)).toEqual(["Allow", "Deny"]);
+    expect(collectButtons(approval).map(callbackValue)).toEqual([
+      { o: 0, t: "a".repeat(16), action: "chat_option" },
+      { o: 1, t: "b".repeat(16), action: "chat_option" },
+    ]);
+    expect(header(approval)).toEqual({ title: "Orca · 等待审批", template: "orange" });
+    // 选项序号在 value 最前面：同一张卡上的不同按钮靠它区分。
+    expect(new Set(collectButtons(approval).map((b) => JSON.stringify(callbackValue(b)).slice(0, 128))).size).toBe(2);
+
+    const settled = builders.chatApproval({ title: "My Chat", toolName: "Bash", description: "Create file", detail: "", buttons: [], note: "已允许" });
+    expect(collectButtons(settled)).toEqual([]);
+    expect(collectMarkdown(settled)).toContain("已允许");
+    expect(header(settled)).toEqual({ title: "Orca · 已处理", template: "grey" });
+
+    const question = builders.chatQuestion({ title: "My Chat", question: "Which?", buttons: [{ label: "red", token: "c".repeat(16) }], note: null, hint: null });
+    expect(collectButtons(question).map(callbackValue)).toEqual([{ o: 0, t: "c".repeat(16), action: "chat_option" }]);
+
+    const noButtons = builders.chatQuestion({ title: "My Chat", question: "A?\nB?", buttons: [], note: null, hint: "请到 Orca 里回答。" });
+    expect(collectButtons(noButtons)).toEqual([]);
+    expect(collectMarkdown(noButtons)).toContain("请到 Orca 里回答");
+  });
+
+  test("Chat 回复卡的取消按钮：value 是 chat_cancel + token", () => {
+    const card = builders.reply({ title: "My Chat", phase: "处理中", updatedAt: 1000, startedAt: 0, text: "部分", incomplete: false, tool: null, tools: [{ name: "Bash", status: "running" }], screen: null, cancelToken: "d".repeat(16) });
+    expect(collectButtons(card).map(callbackValue).find((v) => v["action"] === "chat_cancel")).toEqual({ action: "chat_cancel", t: "d".repeat(16) });
+    expect(collectMarkdown(card)).toContain("工具：Bash（running）");
+    expect(collectMarkdown(card)).toContain("部分");
+  });
 });

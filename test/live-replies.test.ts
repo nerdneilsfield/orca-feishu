@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLiveReplies } from "../server/live-replies.js";
 import { createCardBuilders } from "../server/cards.js";
 import type { Mock } from "vitest";
-import type { BindingScope, ChatItem, ChatTurnView, FeishuCard, TerminalSummary } from "../server/contracts.js";
+import type { BindingScope, ChatItem, ChatRequest, ChatTurnView, FeishuCard, TerminalSummary } from "../server/contracts.js";
 import { CHAT_SESSION, CHAT_TARGET, PANE, TARGET, WORKTREE, FakeOrca, chat, terminal, workspace } from "./fake-orca.js";
 
 const scope: BindingScope = { generation: 1, target: TARGET, chatId: "c" };
@@ -400,31 +400,79 @@ describe("live replies: agent 离开", () => {
   });
 });
 
-describe("live replies: Chat (C3)", () => {
-  const CHAT_SCOPE: BindingScope = { generation: 1, target: CHAT_TARGET, chatId: "c" };
-  const item = (text: string): ChatItem => ({ itemId: `m-${text}`, kind: "assistant", text });
-  const view = (turnId: string | null, state: string, items: ChatItem[] = [], working = state === "running"): ChatTurnView =>
-    ({ working, actionablePromptIds: [], turn: turnId ? { turnId, state } : null, items });
+const CHAT_SCOPE: BindingScope = { generation: 1, target: CHAT_TARGET, chatId: "c" };
+const item = (text: string): ChatItem => ({ itemId: `m-${text}`, kind: "assistant", text });
+const view = (turnId: string | null, state: string, items: ChatItem[] = [], working = state === "running"): ChatTurnView =>
+  ({ working, actionablePromptIds: [], turn: turnId ? { turnId, state } : null, items });
 
-  function setupChat(turns: Array<ChatTurnView | null | "throw">) {
-    const orca = new FakeOrca();
-    orca.workspaces = [workspace([], { chats: [chat({ sessionId: CHAT_SESSION, title: "My Chat", state: "working" })] })];
-    orca.chatTurns = turns;
-    const feishu: MockFeishu = {
-      sendText: vi.fn(async () => {}),
-      sendCard: vi.fn(async (_chatId: string, _card: FeishuCard) => "card-1"),
-      updateCard: vi.fn(async (_messageId: string, _card: FeishuCard) => {}),
-    };
-    const settled = vi.fn();
-    const gone = vi.fn();
-    const live = createLiveReplies({ orca, feishu, cards: createCardBuilders(), onTurnSettled: settled, onAgentLeft: vi.fn(), onChatGone: gone });
-    live.bind(CHAT_SCOPE);
-    orca.onChange((change) => live.apply(change));
-    orca.onPoll(() => { void live.poll(); });
-    const chatCycle = async (): Promise<void> => { orca.emit(); await flush(); await vi.advanceTimersByTimeAsync(1100); };
-    const cardText = (): string => JSON.stringify(feishu.updateCard.mock.calls.at(-1)?.[1] ?? feishu.sendCard.mock.calls.at(-1)?.[1]);
-    return { live, orca, feishu, settled, gone, chatCycle, cardText };
-  }
+function setupChat(turns: Array<ChatTurnView | null | "throw">) {
+  const orca = new FakeOrca();
+  orca.workspaces = [workspace([], { chats: [chat({ sessionId: CHAT_SESSION, title: "My Chat", state: "working" })] })];
+  orca.chatTurns = turns;
+  let cardSeq = 0;
+  const feishu: MockFeishu = {
+    sendText: vi.fn(async () => {}),
+    sendCard: vi.fn(async (_chatId: string, _card: FeishuCard) => `card-${++cardSeq}`),
+    updateCard: vi.fn(async (_messageId: string, _card: FeishuCard) => {}),
+  };
+  const settled = vi.fn();
+  const gone = vi.fn();
+  const live = createLiveReplies({ orca, feishu, cards: createCardBuilders(), onTurnSettled: settled, onAgentLeft: vi.fn(), onChatGone: gone });
+  live.bind(CHAT_SCOPE);
+  orca.onChange((change) => live.apply(change));
+  orca.onPoll(() => { void live.poll(); });
+  const chatCycle = async (): Promise<void> => { orca.emit(); await flush(); await vi.advanceTimersByTimeAsync(1100); };
+  const cardText = (): string => JSON.stringify(feishu.updateCard.mock.calls.at(-1)?.[1] ?? feishu.sendCard.mock.calls.at(-1)?.[1]);
+  return { live, orca, feishu, settled, gone, chatCycle, cardText };
+}
+
+/** 卡片里 chat_option 按钮：选项序号 + token + label。 */
+function optionButtons(card: Record<string, unknown>): Array<{ o: number; t: string; label: string }> {
+  const out: Array<{ o: number; t: string; label: string }> = [];
+  const walk = (nodes: Array<Record<string, unknown>>): void => {
+    for (const n of nodes ?? []) {
+      if (n["tag"] === "button") {
+        const value = ((n["behaviors"] as Array<Record<string, unknown>>)?.[0]?.["value"] ?? {}) as Record<string, unknown>;
+        if (value["action"] === "chat_option") out.push({ o: value["o"] as number, t: value["t"] as string, label: (n["text"] as { content: string }).content });
+      } else if (n["tag"] === "column_set") for (const c of n["columns"] as Array<Record<string, unknown>>) walk(c["elements"] as Array<Record<string, unknown>>);
+    }
+  };
+  walk(((card["body"] as { elements: Array<Record<string, unknown>> })?.elements) ?? []);
+  return out;
+}
+function cancelButtons(card: Record<string, unknown>): Array<{ t: string; label: string }> {
+  const out: Array<{ t: string; label: string }> = [];
+  const walk = (nodes: Array<Record<string, unknown>>): void => {
+    for (const n of nodes ?? []) {
+      if (n["tag"] === "button") {
+        const value = ((n["behaviors"] as Array<Record<string, unknown>>)?.[0]?.["value"] ?? {}) as Record<string, unknown>;
+        if (value["action"] === "chat_cancel") out.push({ t: value["t"] as string, label: (n["text"] as { content: string }).content });
+      } else if (n["tag"] === "column_set") for (const c of n["columns"] as Array<Record<string, unknown>>) walk(c["elements"] as Array<Record<string, unknown>>);
+    }
+  };
+  walk(((card["body"] as { elements: Array<Record<string, unknown>> })?.elements) ?? []);
+  return out;
+}
+/** 按文档顺序收集卡片里的文字。 */
+function markdown(card: Record<string, unknown>): string {
+  const out: string[] = [];
+  const walk = (nodes: Array<Record<string, unknown>>): void => {
+    for (const n of nodes ?? []) {
+      if (n["tag"] === "markdown") out.push(n["content"] as string);
+      else if (n["tag"] === "column_set") for (const c of n["columns"] as Array<Record<string, unknown>>) walk(c["elements"] as Array<Record<string, unknown>>);
+    }
+  };
+  walk(((card["body"] as { elements: Array<Record<string, unknown>> })?.elements) ?? []);
+  return out.join("\n");
+}
+const lastSentCard = (t: ReturnType<typeof setupChat>): Record<string, unknown> => t.feishu.sendCard.mock.calls.at(-1)![1] as unknown as Record<string, unknown>;
+const sentCards = (t: ReturnType<typeof setupChat>): Record<string, unknown>[] => t.feishu.sendCard.mock.calls.map((c) => c[1] as unknown as Record<string, unknown>);
+const updatedCards = (t: ReturnType<typeof setupChat>): Record<string, unknown>[] => t.feishu.updateCard.mock.calls.map((c) => c[1] as unknown as Record<string, unknown>);
+/** 某张审批卡的文字（发出去的和更新过的都算）。 */
+const approvalText = (t: ReturnType<typeof setupChat>): string =>
+  [...sentCards(t), ...updatedCards(t)].map(markdown).filter((text) => text.includes("审批：Bash")).join("\n");
+
+describe("live replies: Chat (C3)", () => {
 
   it("回合开始开卡；结束时更新成已完成、发提醒并推进队列", async () => {
     const t = setupChat([view("t1", "running", [item("部分回答")])]);
@@ -481,5 +529,135 @@ describe("live replies: Chat (C3)", () => {
     expect(u.feishu.sendCard).not.toHaveBeenCalled();
     t.live.close();
     u.live.close();
+  });
+});
+
+describe("live replies: Chat 审批与提问 (C4)", () => {
+  const waiting = (ids: string[]): ChatTurnView => ({ working: true, actionablePromptIds: ids, turn: { turnId: "t1", state: "running" }, items: [] });
+  const approval = (itemId = "ap-1", revision = 1): ChatRequest => ({
+    itemId, revision, kind: "approval", toolName: "Bash", description: "Create file",
+    detail: "{ \"command\": \"touch x\" }",
+    options: [{ id: "allow", label: "Allow" }, { id: "deny", label: "Deny" }],
+  });
+  const question = (over: Partial<Extract<ChatRequest, { kind: "question" }>> = {}): ChatRequest => ({
+    itemId: "q-1", revision: 1, kind: "question",
+    questions: [{ id: "q1", question: "Which colour?", multiSelect: false, options: [{ id: "q1:red", label: "red" }, { id: "q1:blue", label: "blue" }] }],
+    ...over,
+  });
+
+  it("审批 item 发卡：按钮是选项 label；点击后写回已允许，settled 不被后续周期覆盖", async () => {
+    const t = setupChat([waiting(["p1"])]);
+    t.orca.chatRequestScripts = [[approval()]];
+    await t.chatCycle();
+    const card = lastSentCard(t);
+    expect(markdown(card)).toContain("**审批：Bash**");
+    expect(markdown(card)).toContain("touch x");
+    const buttons = optionButtons(card);
+    expect(buttons.map((b) => b.label)).toEqual(["Allow", "Deny"]);
+    expect(buttons.map((b) => b.o)).toEqual([0, 1]);
+
+    const res = await t.live.respondChatRequest(CHAT_SCOPE, buttons[0]!.t);
+    expect(res.toast).toEqual({ type: "success", content: "已允许" });
+    expect(t.orca.approvals).toEqual([{ sessionId: CHAT_SESSION, itemId: "ap-1", revision: 1, optionId: "allow" }]);
+    expect(approvalText(t)).toContain("已允许");
+    const settled = [...sentCards(t), ...updatedCards(t)].reverse().find((c) => markdown(c).includes("已允许"))!;
+    expect(optionButtons(settled)).toEqual([]);
+
+    // 再轮询一次：settled 的卡不会被覆盖成“已在别处处理”。
+    await t.chatCycle();
+    expect(approvalText(t)).toContain("已允许");
+    expect(approvalText(t)).not.toContain("别处");
+  });
+
+  it("revision 变了换卡并把旧卡置为过期；列表里没了置为已在别处处理；旧 token 失效", async () => {
+    const t = setupChat([waiting(["p1"])]);
+    t.orca.chatRequestScripts = [[approval()]];
+    await t.chatCycle();
+    const oldToken = optionButtons(lastSentCard(t))[0]!.t;
+
+    t.orca.chatRequestScripts = [[approval("ap-1", 2)]];
+    await t.chatCycle();
+    expect(approvalText(t)).toContain("请求已更新");
+    expect(sentCards(t).filter((c) => markdown(c).includes("审批：Bash"))).toHaveLength(2);
+
+    t.orca.chatRequestScripts = [[]];
+    await t.chatCycle();
+    expect(approvalText(t)).toContain("别处处理");
+
+    expect((await t.live.respondChatRequest(CHAT_SCOPE, oldToken)).toast.type).toBe("warning");
+  });
+
+  it("未知 token 被拒；stale 与 resolved 各自的提示", async () => {
+    const t = setupChat([waiting(["p1"])]);
+    t.orca.chatRequestScripts = [[approval()]];
+    await t.chatCycle();
+    const token = optionButtons(lastSentCard(t))[0]!.t;
+
+    expect((await t.live.respondChatRequest(CHAT_SCOPE, "0".repeat(16))).toast).toMatchObject({ type: "warning" });
+
+    t.orca.approvalResults = [{ ok: false, reason: "stale" }];
+    expect((await t.live.respondChatRequest(CHAT_SCOPE, token)).toast.content).toContain("请求已更新");
+    expect(t.orca.approvals).toHaveLength(1);
+
+    t.orca.approvalResults = [{ ok: false, reason: "resolved" }];
+    expect((await t.live.respondChatRequest(CHAT_SCOPE, token)).toast.content).toContain("已经处理过");
+    expect(approvalText(t)).toContain("已经处理过");
+  });
+
+  it("提问：单个单选给按钮；多问题 / 多选只显示内容并提示去 Orca", async () => {
+    const single = setupChat([waiting(["p1"])]);
+    single.orca.chatRequestScripts = [[question()]];
+    await single.chatCycle();
+    const buttons = optionButtons(lastSentCard(single));
+    expect(buttons.map((b) => b.label)).toEqual(["red", "blue"]);
+    const ans = await single.live.respondChatRequest(CHAT_SCOPE, buttons[1]!.t);
+    expect(ans.toast).toEqual({ type: "success", content: "已回答：blue" });
+    expect(single.orca.questions).toEqual([{ sessionId: CHAT_SESSION, itemId: "q-1", revision: 1, questionId: "q1", optionId: "q1:blue" }]);
+
+    const multi = setupChat([waiting(["p1"])]);
+    multi.orca.chatRequestScripts = [[question({ questions: [
+      { id: "q1", question: "A?", multiSelect: true, options: [{ id: "a", label: "a" }] },
+      { id: "q2", question: "B?", multiSelect: false, options: [{ id: "b", label: "b" }] },
+    ] })]];
+    await multi.chatCycle();
+    expect(optionButtons(lastSentCard(multi))).toEqual([]);
+    expect(markdown(lastSentCard(multi))).toContain("请到 Orca 里回答");
+  });
+});
+
+describe("live replies: Chat 取消 (C5)", () => {
+  it("回复卡带取消按钮；点击带上当前回合的 turnId；cancelled:false 回“这一轮已经结束了”", async () => {
+    const t = setupChat([view("t1", "running", [item("部分")])]);
+    await t.chatCycle();
+    const cancel = cancelButtons(lastSentCard(t));
+    expect(cancel.map((c) => c.label)).toEqual(["取消"]);
+
+    expect((await t.live.respondChatCancel(CHAT_SCOPE, cancel[0]!.t)).toast.type).toBe("success");
+    expect(t.orca.cancels).toEqual([{ sessionId: CHAT_SESSION, turnId: "t1" }]);
+
+    t.orca.cancelResults = [{ ok: true, cancelled: false }];
+    expect((await t.live.respondChatCancel(CHAT_SCOPE, cancel[0]!.t)).toast.content).toContain("这一轮已经结束了");
+  });
+
+  it("回合换了之后，旧卡的取消 token 不会取消新回合", async () => {
+    const t = setupChat([view("t1", "running", [item("旧的")])]);
+    await t.chatCycle();
+    const oldToken = cancelButtons(lastSentCard(t))[0]!.t;
+
+    t.orca.chatTurns = [view("t2", "running", [item("新的")])];
+    await t.chatCycle();
+    const before = t.orca.cancels.length;
+    expect((await t.live.respondChatCancel(CHAT_SCOPE, oldToken)).toast.content).toContain("这一轮已经结束了");
+    expect(t.orca.cancels).toHaveLength(before);
+  });
+
+  it("回合结束时清掉取消 token：之后的点击回“这一轮已经结束了”", async () => {
+    const t = setupChat([view("t1", "running", [item("旧的")])]);
+    await t.chatCycle();
+    const token = cancelButtons(lastSentCard(t))[0]!.t;
+    t.orca.chatTurns = [view("t1", "completed", [item("最终")])];
+    await t.chatCycle();
+    expect((await t.live.respondChatCancel(CHAT_SCOPE, token)).toast.content).toContain("这一轮已经结束了");
+    expect(t.orca.cancels).toHaveLength(0);
   });
 });

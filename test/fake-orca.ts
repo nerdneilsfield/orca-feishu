@@ -221,9 +221,20 @@ export class FakeOrca implements OrcaPort {
   async readChatHistory(_sessionId: string, _before: string | null, _limit: number): Promise<{ items: ChatItem[]; olderCursor: string | null }> {
     return { items: [], olderCursor: null };
   }
+  /** pendingChatRequests 的脚本：按先后取用，最后一批会一直返回。 */
+  chatRequestScripts: ChatRequest[][] = [];
+  chatRequestCalls = 0;
   async pendingChatRequests(_sessionId: string): Promise<ChatRequest[]> {
-    return [];
+    this.chatRequestCalls++;
+    if (this.chatRequestScripts.length > 1) return this.chatRequestScripts.shift()!;
+    return this.chatRequestScripts[0] ?? [];
   }
+  approvals: Array<{ sessionId: string; itemId: string; revision: number; optionId: string }> = [];
+  approvalResults: ChatResult[] = [];
+  questions: Array<{ sessionId: string; itemId: string; revision: number; questionId: string; optionId: string }> = [];
+  questionResults: ChatResult[] = [];
+  cancels: Array<{ sessionId: string; turnId: string }> = [];
+  cancelResults: Array<ChatResult & { cancelled?: boolean }> = [];
   async sendChat(sessionId: string, text: string): Promise<SendResult> {
     this.sentChats.push({ sessionId, text });
     if (this.chatSendGate) await this.chatSendGate;
@@ -231,14 +242,17 @@ export class FakeOrca implements OrcaPort {
     this.emit();
     return result;
   }
-  async cancelChat(_sessionId: string, _turnId: string): Promise<ChatResult & { cancelled?: boolean }> {
-    return { ok: true };
+  async cancelChat(sessionId: string, turnId: string): Promise<ChatResult & { cancelled?: boolean }> {
+    this.cancels.push({ sessionId, turnId });
+    return this.cancelResults.shift() ?? { ok: true, cancelled: true };
   }
-  async respondApproval(_sessionId: string, _itemId: string, _revision: number, _optionId: string): Promise<ChatResult> {
-    return { ok: true };
+  async respondApproval(sessionId: string, itemId: string, revision: number, optionId: string): Promise<ChatResult> {
+    this.approvals.push({ sessionId, itemId, revision, optionId });
+    return this.approvalResults.shift() ?? { ok: true };
   }
-  async respondQuestion(_sessionId: string, _itemId: string, _revision: number, _questionId: string, _optionId: string): Promise<ChatResult> {
-    return { ok: true };
+  async respondQuestion(sessionId: string, itemId: string, revision: number, questionId: string, optionId: string): Promise<ChatResult> {
+    this.questions.push({ sessionId, itemId, revision, questionId, optionId });
+    return this.questionResults.shift() ?? { ok: true };
   }
   async launchChat(worktreeId: string, _agent: string): Promise<
     { ok: true; target: { kind: "chat"; worktreeId: string; sessionId: string } } | { ok: false; reason: "unsupported" | "failed"; detail: string }

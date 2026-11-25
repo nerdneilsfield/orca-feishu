@@ -68,6 +68,8 @@ const fakeCards: CardBuilders = {
   attention: (input) => ({ kind: "attention", ...input }),
   agentPicker: (input) => ({ kind: "agentPicker", ...input }),
   terminalEvent: (input) => ({ kind: "terminalEvent", ...input }),
+  chatApproval: (input) => ({ kind: "chatApproval", ...input }),
+  chatQuestion: (input) => ({ kind: "chatQuestion", ...input }),
 };
 
 function text(over: Partial<IncomingText> = {}): IncomingText {
@@ -1298,31 +1300,42 @@ describe("session: 启动、持久化与收尾", () => {
   });
 });
 
+const chatTarget: Target = { kind: "chat", worktreeId: WORKTREE, sessionId: CHAT_SESSION };
+const runningTurn = (turnId = "t1"): ChatTurnView => ({ working: true, actionablePromptIds: [], turn: { turnId, state: "running" }, items: [] });
+const doneTurn = (turnId = "t1", text = "回答"): ChatTurnView =>
+  ({ working: false, actionablePromptIds: [], turn: { turnId, state: "completed" }, items: [{ itemId: "a1", kind: "assistant", text }] });
+
+/** 两层选择：展开 workspace，再点那个 Chat。 */
+async function selectChat(fx: Fixture): Promise<void> {
+  fx.orca.workspaces[0]!.chats = [chat({ sessionId: CHAT_SESSION, title: "我的会话" })];
+  fx.orca.chatTurns = [runningTurn()];
+  const picker = await openPicker(fx);
+  await fx.session.handleCardAction({
+    messageId: picker.messageId, chatId: CHAT, action: { action: "select_workspace", workspaceId: WORKTREE, pickerRevision: picker.revision },
+  });
+  await vi.waitFor(() => expect(fx.feishu.updates.at(-1)?.card.kind).toBe("sessionPicker"));
+  expect(JSON.stringify(fx.feishu.updates.at(-1)?.card)).toContain("我的会话");
+  const selected = await fx.session.handleCardAction({
+    messageId: picker.messageId, chatId: CHAT, action: { action: "select_chat", worktreeId: WORKTREE, sessionId: CHAT_SESSION, pickerRevision: picker.revision },
+  });
+  expect(selected.toast.type).toBe("loading");
+  await vi.waitFor(() => expect(fx.session.currentScope()?.target).toEqual(chatTarget));
+  // 选择卡就地改成“当前 Chat”。
+  await vi.waitFor(() => expect(fx.feishu.updates.at(-1)?.card.kind).toBe("chatCurrent"));
+}
+
+/** 选中 Chat 并等 live-replies 看到这一轮在跑（忙）。 */
+async function chatBusyInterrupt(): Promise<Fixture> {
+  const st = emptyState();
+  st.sendBehavior = "interrupt";
+  const fx = await setup([terminal({ paneKey: PANE })], st);
+  await selectChat(fx);
+  fx.orca.emit();
+  await vi.waitFor(() => expect(fx.session.liveReplies.isBusy(fx.session.currentScope())).toBe(true));
+  return fx;
+}
+
 describe("session: Chat (C3)", () => {
-  const chatTarget: Target = { kind: "chat", worktreeId: WORKTREE, sessionId: CHAT_SESSION };
-  const runningTurn = (turnId = "t1"): ChatTurnView => ({ working: true, actionablePromptIds: [], turn: { turnId, state: "running" }, items: [] });
-  const doneTurn = (turnId = "t1", text = "回答"): ChatTurnView =>
-    ({ working: false, actionablePromptIds: [], turn: { turnId, state: "completed" }, items: [{ itemId: "a1", kind: "assistant", text }] });
-
-  /** 两层选择：展开 workspace，再点那个 Chat。 */
-  async function selectChat(fx: Fixture): Promise<void> {
-    fx.orca.workspaces[0]!.chats = [chat({ sessionId: CHAT_SESSION, title: "我的会话" })];
-    fx.orca.chatTurns = [runningTurn()];
-    const picker = await openPicker(fx);
-    await fx.session.handleCardAction({
-      messageId: picker.messageId, chatId: CHAT, action: { action: "select_workspace", workspaceId: WORKTREE, pickerRevision: picker.revision },
-    });
-    await vi.waitFor(() => expect(fx.feishu.updates.at(-1)?.card.kind).toBe("sessionPicker"));
-    expect(JSON.stringify(fx.feishu.updates.at(-1)?.card)).toContain("我的会话");
-    const selected = await fx.session.handleCardAction({
-      messageId: picker.messageId, chatId: CHAT, action: { action: "select_chat", worktreeId: WORKTREE, sessionId: CHAT_SESSION, pickerRevision: picker.revision },
-    });
-    expect(selected.toast.type).toBe("loading");
-    await vi.waitFor(() => expect(fx.session.currentScope()?.target).toEqual(chatTarget));
-    // 选择卡就地改成“当前 Chat”。
-    await vi.waitFor(() => expect(fx.feishu.updates.at(-1)?.card.kind).toBe("chatCurrent"));
-  }
-
   it("C3: 选中 Chat → 文本走 sendChat；忙时第二条进队列，回合结束后自动发出", async () => {
     const fx = await setup();
     await selectChat(fx);
@@ -1357,5 +1370,53 @@ describe("session: Chat (C3)", () => {
     await vi.waitFor(async () => expect(targetOf(await load(fx))).toBeNull());
     expect(sentTexts(fx).some((t) => t.includes("Chat 会话已不在"))).toBe(true);
     expect(fx.feishu.cards.at(-1)?.card.kind).toBe("workspacePicker");
+  });
+});
+
+describe("session: Chat interrupt (C5)", () => {
+  const interruptedTurn = (turnId: string): ChatTurnView => ({ working: false, actionablePromptIds: [], turn: { turnId, state: "interrupted" }, items: [] });
+
+  it("C5: Chat 忙时 interrupt：取消当前回合、等它进终态再发", async () => {
+    const fx = await chatBusyInterrupt();
+    fx.orca.chatTurns = [interruptedTurn("t1")];
+    await fx.session.handleText(text({ messageId: "i1", text: "打断它" }));
+    expect(fx.orca.cancels).toEqual([{ sessionId: CHAT_SESSION, turnId: "t1" }]);
+    await vi.waitFor(() => expect(fx.orca.sentChats).toEqual([{ sessionId: CHAT_SESSION, text: "打断它" }]));
+    expect(sentTexts(fx).some((t) => t.includes("已受理"))).toBe(true);
+  });
+
+  it("C5: Chat 忙时 interrupt：cancel 没生效就入队并提示", async () => {
+    const fx = await chatBusyInterrupt();
+    fx.orca.cancelResults = [{ ok: true, cancelled: false }];
+    await fx.session.handleText(text({ messageId: "i2", text: "打断不了" }));
+    await vi.waitFor(() => expect(sentTexts(fx).some((t) => t.includes("打断没有生效，已排队"))).toBe(true));
+    expect(fx.orca.sentChats).toHaveLength(0);
+    expect(fx.orca.cancels).toHaveLength(1);
+  });
+});
+
+describe("session: Chat 审批 (C4)", () => {
+  it("C4: 审批卡经 session 点击 → respondApproval；别的聊天点击被拒", async () => {
+    const fx = await setup();
+    await selectChat(fx);
+    fx.orca.chatTurns = [{ working: true, actionablePromptIds: ["p1"], turn: { turnId: "t1", state: "running" }, items: [] }];
+    fx.orca.chatRequestScripts = [[{
+      itemId: "ap-1", revision: 1, kind: "approval", toolName: "Bash", description: "Create file", detail: "{}",
+      options: [{ id: "allow", label: "Allow" }, { id: "deny", label: "Deny" }],
+    }]];
+    fx.orca.emit();
+    await vi.waitFor(() => expect(fx.feishu.cards.some((c) => c.card.kind === "chatApproval")).toBe(true));
+    const card = fx.feishu.cards.find((c) => c.card.kind === "chatApproval")!;
+    const buttons = (card.card as unknown as { buttons: Array<{ token: string; label: string }> }).buttons;
+    expect(buttons.map((b) => b.label)).toEqual(["Allow", "Deny"]);
+
+    // 来源校验：别的聊天点不动。
+    const denied = await fx.session.handleCardAction({ messageId: "x", chatId: "other-chat", action: { action: "chat_option", o: 0, t: buttons[0]!.token } });
+    expect(denied.toast.type).toBe("info");
+    expect(fx.orca.approvals).toHaveLength(0);
+
+    const res = await fx.session.handleCardAction({ messageId: "x", chatId: CHAT, action: { action: "chat_option", o: 1, t: buttons[1]!.token } });
+    expect(res.toast).toEqual({ type: "success", content: "已拒绝" });
+    expect(fx.orca.approvals).toEqual([{ sessionId: CHAT_SESSION, itemId: "ap-1", revision: 1, optionId: "deny" }]);
   });
 });

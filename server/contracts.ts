@@ -218,6 +218,8 @@ export interface ReplyView {
   tool: { name: string; input: string | null } | null;
   /** Chat 回复卡：本回合最近几个工具调用的名称与状态。 */
   tools?: Array<{ name: string; status: string | null }>;
+  /** Chat 回合进行中时“取消”按钮的短 token；终端回复卡没有。 */
+  cancelToken?: string;
   /** 终端画面尾部；还没读过画面时为 null。 */
   screen: string[] | null;
 }
@@ -245,6 +247,12 @@ export interface LiveReplies {
    * （或超时/过期/被换掉时）完成。session 在卡片回调里 await 它。
    */
   refreshAttention(scope: BindingScope): Promise<void>;
+  /** 绑定的 Chat 当前回合的 turnId；没有进行中的回合时 null。忙时 interrupt 用它。 */
+  chatTurnId(scope: BindingScope | null): string | null;
+  /** Chat 审批/提问卡上的一个按钮：校验 token、复检绑定、写回，返回给用户的 toast。 */
+  respondChatRequest(scope: BindingScope, token: string): Promise<CardResponse>;
+  /** Chat 回复卡上的“取消”按钮。 */
+  respondChatCancel(scope: BindingScope, token: string): Promise<CardResponse>;
   close(): void;
 }
 
@@ -487,6 +495,24 @@ export interface CardBuilders {
   /** 未绑定终端的短卡：轮次已结束，或者在等人操作，带“切到这个终端”按钮。 */
   terminalEvent(input: { workspace: Pick<WorkspaceSummary, "id" | "name">; terminal: TerminalSummary; ended: boolean }): FeishuCard;
   /**
+   * Chat 的审批卡：工具名、描述、detail（截断）；buttons 非空时给选项按钮（value 用短 token）。
+   * note 非空时显示一句结论（已允许/已拒绝/已在别处处理等）且没有按钮。
+   */
+  chatApproval(input: {
+    title: string; toolName: string; description: string; detail: string;
+    buttons: Array<{ label: string; token: string }>;
+    note: string | null;
+  }): FeishuCard;
+  /**
+   * Chat 的提问卡：只有单个单选问题给按钮；hint 非空时只显示内容并提示去 Orca 回答。
+   */
+  chatQuestion(input: {
+    title: string; question: string;
+    buttons: Array<{ label: string; token: string }>;
+    note: string | null;
+    hint: string | null;
+  }): FeishuCard;
+  /**
    * 需要处理卡：终端画面加按键按钮；expired 为 true 时去掉按钮。
    * seq 进到每个按钮的 value 里：SDK 按 value 的前 128 个字符去重，seq 不变的话同一个键在这张卡上只能按一次。
    */
@@ -511,7 +537,9 @@ export type CardAction =
   | { action: "new_terminal"; worktreeId: string; pickerRevision: number }
   | { action: "launch_agent"; worktreeId: string; pickerRevision: number }
   | { action: "pick_agent_kind"; worktreeId: string; agent: string; pickerRevision: number }
-  | { action: "switch_terminal"; worktreeId: string; paneKey: string };
+  | { action: "switch_terminal"; worktreeId: string; paneKey: string }
+  | { action: "chat_option"; o: number; t: string }
+  | { action: "chat_cancel"; t: string };
 
 /** channel 已完成鉴权、私聊及消息类型校验。 */
 export interface IncomingText {

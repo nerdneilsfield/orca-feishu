@@ -1,0 +1,275 @@
+{
+  "id": "65f2ccc3-14c5-4294-b537-3a45ed1f1217",
+  "ok": true,
+  "result": {
+    "ok": true,
+    "page": {
+      "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+      "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+      "direction": "tail",
+      "items": [
+        {
+          "itemId": "orca:1795596019982-55c3b2048aaadffa6613b126ed8d66ab",
+          "revision": 0,
+          "sequence": 2,
+          "observedAt": 1795596020336,
+          "body": {
+            "kind": "message",
+            "role": "user",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Reply with exactly the word PONG1 and nothing else."
+              }
+            ],
+            "typedBy": {
+              "by": "agent"
+            }
+          },
+          "turnScope": {
+            "kind": "thread"
+          }
+        },
+        {
+          "itemId": "legacy:claude:e3ef2db4-4b78-406e-bc2a-a3bf6821552d:turn-lifecycle%3A18a32c3f-90ba-4d65-871a-a8e6194a9c0f",
+          "revision": 4,
+          "body": {
+            "kind": "turn",
+            "contextUsage": {
+              "used": {
+                "kind": "report",
+                "model": "claude-sonnet-5-5",
+                "usedTokens": 52908,
+                "windowTokens": 400000,
+                "percentage": 13,
+                "autoCompactAtTokens": 367000,
+                "categories": [
+                  {
+                    "name": "System prompt",
+                    "tokens": 2780
+                  },
+                  {
+                    "name": "System tools",
+                    "tokens": 14898
+                  },
+                  {
+                    "name": "MCP server instructions",
+                    "tokens": 1124
+                  },
+                  {
+                    "name": "MCP tools (deferred)",
+                    "tokens": 39580,
+                    "deferred": true
+                  },
+                  {
+                    "name": "System tools (deferred)",
+                    "tokens": 28032,
+                    "deferred": true
+                  },
+                  {
+                    "name": "Custom agents",
+                    "tokens": 402
+                  },
+                  {
+                    "name": "Memory files",
+                    "tokens": 3743
+                  },
+                  {
+                    "name": "Skills",
+                    "tokens": 9954
+                  },
+                  {
+                    "name": "Messages",
+                    "tokens": 20007
+                  },
+                  {
+                    "name": "Autocompact buffer",
+                    "tokens": 33000
+                  },
+                  {
+                    "name": "Free space",
+                    "tokens": 314092
+                  }
+                ],
+                "capturedAt": 1795596023128
+              },
+              "window": {
+                "tokens": 400000,
+                "capturedAt": 1795596023128
+              }
+            },
+            "turnId": "18a32c3f-90ba-4d65-871a-a8e6194a9c0f",
+            "state": "completed",
+            "outcome": "success",
+            "userItemId": "claude:e3ef2db4-4b78-406e-bc2a-a3bf6821552d:18a32c3f-90ba-4d65-871a-a8e6194a9c0f",
+            "startedAt": 1795596022246,
+            "requestedAt": 1795596020336,
+            "completedAt": 1795596023092,
+            "durationMs": 2681
+          },
+          "sequence": 3,
+          "observedAt": 1795596022246,
+          "turnScope": {
+            "kind": "thread"
+          }
+        },
+        {
+          "itemId": "claude:e3ef2db4-4b78-406e-bc2a-a3bf6821552d:block%3Amsg_011ChPM3w3varW4fDUEqdrt6%3A0",
+          "revision": 2,
+          "body": {
+            "kind": "message",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "PONG1"
+              }
+            ]
+          },
+          "sequence": 5,
+          "observedAt": 1795596022268,
+          "turnScope": {
+            "kind": "turn",
+            "turnItemId": "legacy:claude:e3ef2db4-4b78-406e-bc2a-a3bf6821552d:turn-lifecycle%3A18a32c3f-90ba-4d65-871a-a8e6194a9c0f"
+          }
+        }
+      ],
+      "removedItemIds": [],
+      "submissions": [
+        {
+          "clientMessageId": "1795596019982-55c3b2048aaadffa6613b126ed8d66ab",
+          "fence": 1,
+          "payloadFingerprint": "1728fcd48c4d973a58229fe1c81b6e245ade42783fc88964410cf3a9d40ec065",
+          "dispatchState": "accepted",
+          "providerItemId": "claude:e3ef2db4-4b78-406e-bc2a-a3bf6821552d:18a32c3f-90ba-4d65-871a-a8e6194a9c0f",
+          "reason": null,
+          "submittedAt": 1795596019988,
+          "resolvedAt": 1795596022256,
+          "submittedSequence": 1,
+          "handoverRecorded": true,
+          "acceptedSequence": 1,
+          "origin": "client",
+          "source": {
+            "kind": "user"
+          },
+          "options": {
+            "fastMode": "false"
+          },
+          "handedOverAt": 1795596020336
+        }
+      ],
+      "window": {
+        "oldest": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 2
+        },
+        "newest": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 5
+        },
+        "nextCursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 2
+        }
+      },
+      "liveCursor": {
+        "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+        "sequence": 9
+      },
+      "hasOlder": false,
+      "hasNewer": false,
+      "latestTurn": {
+        "itemId": "legacy:claude:e3ef2db4-4b78-406e-bc2a-a3bf6821552d:turn-lifecycle%3A18a32c3f-90ba-4d65-871a-a8e6194a9c0f",
+        "observedAt": 1795596022246,
+        "turn": {
+          "contextUsage": {
+            "used": {
+              "kind": "report",
+              "model": "claude-sonnet-5-5",
+              "usedTokens": 52908,
+              "windowTokens": 400000,
+              "percentage": 13,
+              "autoCompactAtTokens": 367000,
+              "categories": [
+                {
+                  "name": "System prompt",
+                  "tokens": 2780
+                },
+                {
+                  "name": "System tools",
+                  "tokens": 14898
+                },
+                {
+                  "name": "MCP server instructions",
+                  "tokens": 1124
+                },
+                {
+                  "name": "MCP tools (deferred)",
+                  "tokens": 39580,
+                  "deferred": true
+                },
+                {
+                  "name": "System tools (deferred)",
+                  "tokens": 28032,
+                  "deferred": true
+                },
+                {
+                  "name": "Custom agents",
+                  "tokens": 402
+                },
+                {
+                  "name": "Memory files",
+                  "tokens": 3743
+                },
+                {
+                  "name": "Skills",
+                  "tokens": 9954
+                },
+                {
+                  "name": "Messages",
+                  "tokens": 20007
+                },
+                {
+                  "name": "Autocompact buffer",
+                  "tokens": 33000
+                },
+                {
+                  "name": "Free space",
+                  "tokens": 314092
+                }
+              ],
+              "capturedAt": 1795596023128
+            },
+            "window": {
+              "tokens": 400000,
+              "capturedAt": 1795596023128
+            }
+          },
+          "turnId": "18a32c3f-90ba-4d65-871a-a8e6194a9c0f",
+          "state": "completed",
+          "outcome": "success",
+          "userItemId": "claude:e3ef2db4-4b78-406e-bc2a-a3bf6821552d:18a32c3f-90ba-4d65-871a-a8e6194a9c0f",
+          "startedAt": 1795596022246,
+          "requestedAt": 1795596020336,
+          "completedAt": 1795596023092,
+          "durationMs": 2681
+        }
+      },
+      "actionablePromptIds": [],
+      "working": false,
+      "fence": 1,
+      "hostNow": 1795596025274,
+      "queuedMessages": [],
+      "queuePause": null,
+      "nextQueuedMessageId": null,
+      "backgroundTasks": null
+    },
+    "providerSession": {
+      "key": "session_id",
+      "id": "e3ef2db4-4b78-406e-bc2a-a3bf6821552d"
+    }
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

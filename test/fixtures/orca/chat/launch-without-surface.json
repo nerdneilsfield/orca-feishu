@@ -1,0 +1,22 @@
+{
+  "id": "c5fdb6c8-ab72-4f2c-afcd-0d251e836a4c",
+  "ok": true,
+  "result": {
+    "outcome": {
+      "kind": "terminal",
+      "handle": "term_df53cddc-a89a-4ba1-b821-9579f1f1754c",
+      "paneKey": "33cbcdc7-7169-441e-aa43-e184695d626f:29fe153b-349b-4856-b378-fb9e4c26eb55"
+    },
+    "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+    "receipt": {
+      "mode": "terminal",
+      "preferred": "terminal",
+      "reason": "user_default",
+      "detail": "Started a terminal agent, the default for new agent tabs in your settings."
+    },
+    "operationId": "1795598361431-7c3e550aa4244d98a113fb3760196720"
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

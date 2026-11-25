@@ -1,0 +1,27 @@
+{
+  "id": "0c256b9b-63d4-49e2-8c3d-6e1f4b395cfe",
+  "ok": true,
+  "result": {
+    "orcaSessionId": "7898754e-c5e5-4ecd-ae77-ff324f0d55be",
+    "kind": "chat",
+    "places": [
+      {
+        "orcaSessionId": "7898754e-c5e5-4ecd-ae77-ff324f0d55be",
+        "kind": "chat",
+        "agent": "claude",
+        "state": "done",
+        "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+        "workspace": "master",
+        "repo": "repo",
+        "hostId": "local",
+        "paneKey": "structured-agent-session-7898754e-c5e5-4ecd-ae77-ff324f0d55be:4bc61e31-8ce9-49f4-a02b-75dd8c6e3b2b",
+        "title": "PONG-VIS reply request",
+        "lastAssistantMessage": "PONG-VIS",
+        "updatedAt": 1795598524845
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

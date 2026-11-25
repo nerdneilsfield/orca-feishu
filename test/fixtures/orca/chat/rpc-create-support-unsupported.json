@@ -1,0 +1,11 @@
+{
+  "id": "f1ee205c-a499-4bba-a86b-c5b7ad0ef4ce",
+  "ok": true,
+  "result": {
+    "supported": false,
+    "reason": "agent"
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

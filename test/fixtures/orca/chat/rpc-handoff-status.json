@@ -1,0 +1,14 @@
+{
+  "id": "1c9ce7fc-15a6-4319-b603-a8d45c5a2af0",
+  "ok": true,
+  "result": {
+    "owner": "native",
+    "direction": null,
+    "phase": "idle",
+    "stage": null,
+    "operationId": null
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

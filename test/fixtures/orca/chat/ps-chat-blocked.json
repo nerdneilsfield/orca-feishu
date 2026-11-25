@@ -1,0 +1,102 @@
+{
+  "id": "1fc9a90c-8105-467e-8ad8-3b0107fe3bb0",
+  "ok": true,
+  "result": {
+    "worktrees": [
+      {
+        "workspaceKind": "git",
+        "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+        "repoId": "99c60c7b-83e5-44e5-970e-3d3714e59d93",
+        "hostId": "local",
+        "identity": {
+          "key": "wt2:local:26535feb-acd8-4b1f-a41b-ba4e4493df5d",
+          "executionHostId": "local",
+          "instanceId": "26535feb-acd8-4b1f-a41b-ba4e4493df5d"
+        },
+        "terminalPlatform": "linux",
+        "repo": "repo",
+        "path": "/tmp/orca-feishu-spike/repo",
+        "branch": "refs/heads/master",
+        "isArchived": false,
+        "isMainWorktree": true,
+        "hasHostSidebarActivity": true,
+        "defaultBranch": true,
+        "worktreeInstanceId": "26535feb-acd8-4b1f-a41b-ba4e4493df5d",
+        "parentWorktreeId": null,
+        "childWorktreeIds": [],
+        "workspaceLineage": null,
+        "displayName": "master",
+        "workspaceStatus": "in-progress",
+        "sortOrder": 1795500653434,
+        "lastActivityAt": 1795537004979,
+        "linkedIssue": null,
+        "linkedPR": null,
+        "linkedLinearIssue": null,
+        "linkedGitLabMR": null,
+        "linkedGitLabIssue": null,
+        "linkedItems": [],
+        "comment": "",
+        "isPinned": false,
+        "isActive": false,
+        "unread": true,
+        "liveTerminalCount": 0,
+        "hasAttachedPty": false,
+        "unverifiableTerminalCount": 0,
+        "lastOutputAt": null,
+        "preview": "",
+        "status": "permission",
+        "agents": [
+          {
+            "paneKey": "structured-agent-session-a11546c7-71b6-4225-81b9-270dfbbf740b:b4b246da-70d3-4f75-acb0-22ccab240e80",
+            "address": "orca_session_id:a11546c7-71b6-4225-81b9-270dfbbf740b",
+            "orcaSessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+            "parentPaneKey": null,
+            "state": "blocked",
+            "agentType": "claude",
+            "prompt": "Use the Bash tool to run exactly this command in the current directory: `touch t0-approved.txt`. Do not use any other tool. After the command succeeds, reply with the single word DONE-A.",
+            "taskTitle": null,
+            "displayName": null,
+            "conversationName": "Create t0-approved.txt via touch",
+            "lastAssistantMessage": null,
+            "toolName": null,
+            "toolInput": null,
+            "interrupted": false,
+            "mainAgent": {
+              "state": "blocked",
+              "stateStartedAt": 1795596614027
+            },
+            "stateStartedAt": 1795596614027,
+            "updatedAt": 1795596614027,
+            "children": [],
+            "structuredHostOwned": true,
+            "subagentObservation": "live"
+          }
+        ],
+        "sidebarStatus": "permission",
+        "terminalVerdict": "none",
+        "environment": {
+          "id": "local",
+          "name": "local"
+        },
+        "parent": null,
+        "address": {
+          "environment": "local",
+          "worktree": "identity:wt2:local:26535feb-acd8-4b1f-a41b-ba4e4493df5d",
+          "line": "--environment local --worktree identity:wt2:local:26535feb-acd8-4b1f-a41b-ba4e4493df5d"
+        }
+      }
+    ],
+    "hostScope": {
+      "hostIds": [
+        "local"
+      ],
+      "omittedHostIds": []
+    },
+    "totalCount": 1,
+    "truncated": false,
+    "installationId": "fbc1cf78-5bc9-4cb9-a0f0-aa5b25235910"
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

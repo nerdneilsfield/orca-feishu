@@ -1,0 +1,32 @@
+{
+  "id": "63f80ea9-4e0a-4227-866d-a99760fd020d",
+  "ok": true,
+  "result": {
+    "agents": [
+      {
+        "orcaSessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "kind": "chat",
+        "agent": "claude",
+        "state": "done",
+        "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+        "workspace": "master",
+        "repo": "repo",
+        "hostId": "local",
+        "paneKey": "structured-agent-session-9dac9f41-5b44-4ad8-b5e5-898f3ea29657:40e20342-cae5-4573-a9b0-7138c022866b",
+        "title": "Reply with PONG1 only",
+        "lastAssistantMessage": "PONG1",
+        "updatedAt": 1795596023094
+      }
+    ],
+    "truncated": false,
+    "hostScope": {
+      "hostIds": [
+        "local"
+      ],
+      "omittedHostIds": []
+    }
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

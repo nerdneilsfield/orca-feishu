@@ -1,0 +1,102 @@
+{
+  "id": "e9922edd-91bb-46b1-8f56-1afd467aac49",
+  "ok": true,
+  "result": {
+    "worktrees": [
+      {
+        "workspaceKind": "git",
+        "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+        "repoId": "99c60c7b-83e5-44e5-970e-3d3714e59d93",
+        "hostId": "local",
+        "identity": {
+          "key": "wt2:local:26535feb-acd8-4b1f-a41b-ba4e4493df5d",
+          "executionHostId": "local",
+          "instanceId": "26535feb-acd8-4b1f-a41b-ba4e4493df5d"
+        },
+        "terminalPlatform": "linux",
+        "repo": "repo",
+        "path": "/tmp/orca-feishu-spike/repo",
+        "branch": "refs/heads/master",
+        "isArchived": false,
+        "isMainWorktree": true,
+        "hasHostSidebarActivity": true,
+        "defaultBranch": true,
+        "worktreeInstanceId": "26535feb-acd8-4b1f-a41b-ba4e4493df5d",
+        "parentWorktreeId": null,
+        "childWorktreeIds": [],
+        "workspaceLineage": null,
+        "displayName": "master",
+        "workspaceStatus": "in-progress",
+        "sortOrder": 1795500653434,
+        "lastActivityAt": 1795598361540,
+        "linkedIssue": null,
+        "linkedPR": null,
+        "linkedLinearIssue": null,
+        "linkedGitLabMR": null,
+        "linkedGitLabIssue": null,
+        "linkedItems": [],
+        "comment": "",
+        "isPinned": false,
+        "isActive": false,
+        "unread": true,
+        "liveTerminalCount": 0,
+        "hasAttachedPty": false,
+        "unverifiableTerminalCount": 0,
+        "lastOutputAt": null,
+        "preview": "",
+        "status": "working",
+        "agents": [
+          {
+            "paneKey": "structured-agent-session-7898754e-c5e5-4ecd-ae77-ff324f0d55be:4bc61e31-8ce9-49f4-a02b-75dd8c6e3b2b",
+            "address": "orca_session_id:7898754e-c5e5-4ecd-ae77-ff324f0d55be",
+            "orcaSessionId": "7898754e-c5e5-4ecd-ae77-ff324f0d55be",
+            "parentPaneKey": null,
+            "state": "working",
+            "agentType": "claude",
+            "prompt": "Reply with exactly the word PONG-VIS and nothing else.",
+            "taskTitle": null,
+            "displayName": null,
+            "conversationName": "Reply with exactly the word PONG-VIS and…",
+            "lastAssistantMessage": null,
+            "toolName": null,
+            "toolInput": null,
+            "interrupted": false,
+            "mainAgent": {
+              "state": "working",
+              "stateStartedAt": 1795598521192
+            },
+            "stateStartedAt": 1795598521192,
+            "updatedAt": 1795598521192,
+            "children": [],
+            "structuredHostOwned": true,
+            "subagentObservation": "live"
+          }
+        ],
+        "sidebarStatus": "working",
+        "terminalVerdict": "none",
+        "environment": {
+          "id": "local",
+          "name": "local"
+        },
+        "parent": null,
+        "address": {
+          "environment": "local",
+          "worktree": "identity:wt2:local:26535feb-acd8-4b1f-a41b-ba4e4493df5d",
+          "line": "--environment local --worktree identity:wt2:local:26535feb-acd8-4b1f-a41b-ba4e4493df5d"
+        }
+      }
+    ],
+    "hostScope": {
+      "hostIds": [
+        "local"
+      ],
+      "omittedHostIds": []
+    },
+    "totalCount": 1,
+    "truncated": false,
+    "installationId": "fbc1cf78-5bc9-4cb9-a0f0-aa5b25235910"
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

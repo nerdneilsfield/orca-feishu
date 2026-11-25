@@ -1,0 +1,23 @@
+{
+  "id": "9dad0e17-b812-4b19-9c00-15ef4f9a2905",
+  "ok": true,
+  "result": {
+    "outcome": {
+      "kind": "structured",
+      "sessionId": "d8b22d9c-f1b8-4e16-86ab-5b55b40e4765",
+      "handle": "structured-agent-session-d8b22d9c-f1b8-4e16-86ab-5b55b40e4765",
+      "tabId": "structured-agent-session-d8b22d9c-f1b8-4e16-86ab-5b55b40e4765"
+    },
+    "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+    "receipt": {
+      "mode": "structured",
+      "preferred": "structured",
+      "reason": "requested",
+      "detail": "Started a structured chat session, as requested."
+    },
+    "operationId": "1795598362130-de6515bcbac349b6aa386e2d73e8c793"
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

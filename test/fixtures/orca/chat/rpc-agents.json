@@ -1,0 +1,184 @@
+{
+  "id": "fc627399-8497-49fc-9a9c-432f5bd486eb",
+  "ok": true,
+  "result": {
+    "agents": [
+      {
+        "agent": "pi",
+        "capabilities": {
+          "rewind": false,
+          "compact": true,
+          "compactInstructions": true,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "inject",
+          "approvalEnforcement": "provider"
+        }
+      },
+      {
+        "agent": "codex",
+        "capabilities": {
+          "rewind": true,
+          "fork": "checkpoint",
+          "compact": true,
+          "mcpServers": true,
+          "threadGoal": true,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "inject",
+          "approvalEnforcement": "provider"
+        },
+        "managedRuntime": true
+      },
+      {
+        "agent": "claude",
+        "capabilities": {
+          "rewind": true,
+          "fork": "checkpoint",
+          "compact": true,
+          "compactInstructions": true,
+          "compactBesideBackgroundTasks": true,
+          "mcpServers": true,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "inject",
+          "approvalEnforcement": "provider"
+        },
+        "managedRuntime": true
+      },
+      {
+        "agent": "grok",
+        "capabilities": {
+          "rewind": false,
+          "compact": true,
+          "compactInstructions": false,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "queue",
+          "approvalEnforcement": "orca"
+        },
+        "managedRuntime": true
+      },
+      {
+        "agent": "opencode",
+        "capabilities": {
+          "rewind": false,
+          "fork": "tip",
+          "compact": true,
+          "compactInstructions": false,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "queue",
+          "approvalEnforcement": "orca"
+        },
+        "managedRuntime": true
+      },
+      {
+        "agent": "opencode2",
+        "capabilities": {
+          "rewind": false,
+          "fork": "tip",
+          "compact": true,
+          "compactInstructions": false,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "queue",
+          "approvalEnforcement": "orca"
+        },
+        "managedRuntime": true
+      },
+      {
+        "agent": "omp",
+        "capabilities": {
+          "rewind": false,
+          "fork": "tip",
+          "compact": true,
+          "compactInstructions": true,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "queue",
+          "approvalEnforcement": "orca"
+        },
+        "managedRuntime": true
+      },
+      {
+        "agent": "antigravity",
+        "capabilities": {
+          "rewind": false,
+          "compact": false,
+          "compactInstructions": false,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "queue",
+          "approvalEnforcement": "orca"
+        },
+        "managedRuntime": true
+      },
+      {
+        "agent": "copilot",
+        "capabilities": {
+          "rewind": false,
+          "compact": true,
+          "compactInstructions": true,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "queue",
+          "approvalEnforcement": "orca"
+        },
+        "managedRuntime": true
+      },
+      {
+        "agent": "kimi",
+        "capabilities": {
+          "rewind": false,
+          "compact": true,
+          "compactInstructions": true,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "queue",
+          "approvalEnforcement": "orca"
+        },
+        "managedRuntime": true
+      },
+      {
+        "agent": "cursor",
+        "capabilities": {
+          "rewind": false,
+          "compact": false,
+          "compactInstructions": false,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "queue",
+          "approvalEnforcement": "orca"
+        },
+        "managedRuntime": true
+      },
+      {
+        "agent": "hermes",
+        "capabilities": {
+          "rewind": false,
+          "compact": true,
+          "compactInstructions": true,
+          "threadGoal": false,
+          "contextUsage": true,
+          "imagePrompts": true,
+          "steering": "queue",
+          "approvalEnforcement": "orca"
+        }
+      }
+    ]
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

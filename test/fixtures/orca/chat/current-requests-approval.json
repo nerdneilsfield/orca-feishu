@@ -1,0 +1,20 @@
+{
+  "id": "ae7177ca-3f3e-422c-9b25-d210456ab4a8",
+  "ok": true,
+  "result": {
+    "marker": {
+      "contract": "agent-session.current-requests.v1",
+      "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+      "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+      "publisher": "af801b5b-d2bc-42b2-b09e-2cea998faa2d",
+      "revision": 1,
+      "owner": "af801b5b-d2bc-42b2-b09e-2cea998faa2d:3",
+      "version": "a24d1e70-90c4-4958-8d12-09d07dd7e376"
+    },
+    "json": "[{\"itemId\":\"orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c\",\"revision\":1,\"body\":{\"kind\":\"approval\",\"title\":\"Allow Bash?\",\"displayName\":\"Bash\",\"toolName\":\"Bash\",\"description\":\"Create empty file t0-approved.txt\",\"blockedPath\":\"/tmp/orca-feishu-spike/repo/t0-approved.txt\",\"detail\":\"{\\n  \\\"command\\\": \\\"touch t0-approved.txt\\\",\\n  \\\"description\\\": \\\"Create empty file t0-approved.txt\\\"\\n}\",\"options\":[{\"id\":\"allow\",\"label\":\"Allow\",\"intent\":\"allow_once\"},{\"id\":\"allowForSession\",\"label\":\"Allow for this session\",\"intent\":\"allow_always\"},{\"id\":\"deny\",\"label\":\"Deny\",\"intent\":\"reject_once\"}],\"resolution\":{\"state\":\"pending\",\"selectedOptionId\":null,\"resolvedBy\":null,\"resolvedAt\":null}},\"sequence\":7,\"observedAt\":1795596614027,\"turnScope\":{\"kind\":\"turn\",\"turnItemId\":\"legacy:claude:87122ec3-a00d-480f-8abb-b60a818a2a1a:turn-lifecycle%3A9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e\"}}]",
+    "nextCursor": null
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

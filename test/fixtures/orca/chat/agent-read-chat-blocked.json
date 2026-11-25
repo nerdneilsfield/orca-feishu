@@ -1,0 +1,31 @@
+{
+  "id": "db73c0f7-b6a7-44d3-9dc8-b98c0d20fcac",
+  "ok": true,
+  "result": {
+    "orcaSessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "kind": "chat",
+    "agent": "claude",
+    "source": "chat",
+    "entries": [
+      {
+        "kind": "message",
+        "role": "user",
+        "text": "Use the Bash tool to run exactly this command in the current directory: `touch t0-approved.txt`. Do not use any other tool. After the command succeeds, reply with the single word DONE-A."
+      },
+      {
+        "kind": "tool",
+        "name": "Bash",
+        "state": "running"
+      },
+      {
+        "kind": "approval",
+        "text": "Allow Bash?",
+        "pending": true
+      }
+    ],
+    "limited": false
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

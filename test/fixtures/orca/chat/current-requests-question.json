@@ -1,0 +1,20 @@
+{
+  "id": "befcd9a5-7f66-46b1-adfa-3e04e270bfa0",
+  "ok": true,
+  "result": {
+    "marker": {
+      "contract": "agent-session.current-requests.v1",
+      "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+      "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+      "publisher": "af801b5b-d2bc-42b2-b09e-2cea998faa2d",
+      "revision": 3,
+      "owner": "af801b5b-d2bc-42b2-b09e-2cea998faa2d:3",
+      "version": "fb4581fc-d364-450b-9eb3-c094fc4d25f7"
+    },
+    "json": "[{\"itemId\":\"orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3Ab1acc353-00ce-416e-b6ea-45ff3640f5f4\",\"revision\":1,\"body\":{\"kind\":\"question\",\"question\":\"Which colour do you prefer?\",\"options\":[{\"id\":\"q1:choice-1\",\"label\":\"red\",\"description\":\"Red\"},{\"id\":\"q1:choice-2\",\"label\":\"green\",\"description\":\"Green\"},{\"id\":\"q1:choice-3\",\"label\":\"blue\",\"description\":\"Blue\"}],\"freeTextQuestionId\":\"q1\",\"questions\":[{\"id\":\"q1\",\"question\":\"Which colour do you prefer?\",\"header\":\"Colour\",\"multiSelect\":false,\"options\":[{\"id\":\"q1:choice-1\",\"label\":\"red\",\"description\":\"Red\"},{\"id\":\"q1:choice-2\",\"label\":\"green\",\"description\":\"Green\"},{\"id\":\"q1:choice-3\",\"label\":\"blue\",\"description\":\"Blue\"}],\"freeTextQuestionId\":\"q1\"}],\"resolution\":{\"state\":\"pending\",\"selectedOptionId\":null,\"resolvedBy\":null,\"resolvedAt\":null}},\"sequence\":23,\"observedAt\":1795596619949,\"turnScope\":{\"kind\":\"turn\",\"turnItemId\":\"legacy:claude:87122ec3-a00d-480f-8abb-b60a818a2a1a:turn-lifecycle%3A86ae7b93-8249-4205-b471-3d674a3d08b7\"}}]",
+    "nextCursor": null
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

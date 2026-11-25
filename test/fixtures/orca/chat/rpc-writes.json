@@ -1,0 +1,3355 @@
+[
+  {
+    "label": "p1/missing-close",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "00000000-0000-4000-8000-000000000000"
+    },
+    "response": {
+      "id": "1233d1b9-a465-4104-9fa4-ce6bf991da9b",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/missing-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "00000000-0000-4000-8000-000000000000",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "hello"
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1795595848813-2355ed8e2a737f1d737f6988b50e815d",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "298601135c7d57b892e070016301e28be53f391c846fa96afe6b4aa2478dea08"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "hello"
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "d1400f9f-f810-4f11-a998-e863f83d7b65",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_ownership_unknown",
+          "message": "This host holds no attached session by that id.",
+          "details": {
+            "reason": "sessionNotAttached"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/missing-cancel",
+    "method": "agentSession.cancel",
+    "fingerprintMethod": "agentSession.cancel",
+    "sessionId": "00000000-0000-4000-8000-000000000000",
+    "fields": {},
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1795595848814-1901ed02858546e480e0d8a0dcd04596",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "ccb402c8a0a9f40a0adb62c1b8b488b232ec9ab5cb29eee0459b0573184e7a02"
+      }
+    },
+    "response": {
+      "id": "22bdc6bf-c635-4ec6-90fc-c032e5a5b858",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_ownership_unknown",
+          "message": "This host holds no attached session by that id.",
+          "details": {
+            "reason": "sessionNotAttached"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/missing-respondApproval",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "00000000-0000-4000-8000-000000000000",
+    "fields": {
+      "itemId": "item-x",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1795595848814-b8d50029ff467cb55ca866e194b3d148",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "8fa8fc031c6cbe9b94201256ae56fb9650030325ff92de0de22db467f4a7ed41"
+      },
+      "itemId": "item-x",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "response": {
+      "id": "2a1b45da-d679-4a4b-a179-01b3664059c8",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_ownership_unknown",
+          "message": "This host holds no attached session by that id.",
+          "details": {
+            "reason": "sessionNotAttached"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/missing-respondQuestion",
+    "method": "agentSession.respondToQuestion",
+    "fingerprintMethod": "agentSession.respondTo:question",
+    "sessionId": "00000000-0000-4000-8000-000000000000",
+    "fields": {
+      "itemId": "item-x",
+      "expectedRevision": 1,
+      "answers": [
+        {
+          "questionId": "q1",
+          "optionIds": [
+            "q1:choice-1"
+          ]
+        }
+      ]
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1795595848814-b33f8b6d78eaa363518797f5f5d05659",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "c91856dddef379675008b9c0eacb1f60dbd6f3f8ae9fbfadd0d5f1386a56ad68"
+      },
+      "itemId": "item-x",
+      "expectedRevision": 1,
+      "answers": [
+        {
+          "questionId": "q1",
+          "optionIds": [
+            "q1:choice-1"
+          ]
+        }
+      ]
+    },
+    "response": {
+      "id": "0fbb9092-dc28-4caa-a1c1-7245a75964a6",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_ownership_unknown",
+          "message": "This host holds no attached session by that id.",
+          "details": {
+            "reason": "sessionNotAttached"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/missing-setOption",
+    "method": "agentSession.setOption",
+    "fingerprintMethod": "agentSession.setOption",
+    "sessionId": "00000000-0000-4000-8000-000000000000",
+    "fields": {
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1795595848814-43a16baaa97d5eea9c9b3f76dd110185",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "502e05017793f456bf1ff36576c7921361d0b3f5c8d7f0e88f1de8c41df6eac4"
+      },
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "response": {
+      "id": "36f76303-6f93-4a55-85c6-82936877fd26",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_ownership_unknown",
+          "message": "This host holds no attached session by that id.",
+          "details": {
+            "reason": "sessionNotAttached"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/invalid-close-with-envelope",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "00000000-0000-4000-8000-000000000000",
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1-abc",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    },
+    "response": {
+      "id": "bc4d67fd-6c82-4fe8-a4a0-e7c485672ce6",
+      "ok": false,
+      "error": {
+        "code": "invalid_argument",
+        "message": "Unrecognized key: \"envelope\""
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/invalid-cancel-bad-turn-id",
+    "method": "agentSession.cancel",
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1-abc",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "turnId": " x"
+    },
+    "response": {
+      "id": "c8cbefd0-15de-4a2a-a3e6-e9c9490e1b8d",
+      "ok": false,
+      "error": {
+        "code": "invalid_argument",
+        "message": "Invalid turn id"
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/invalid-send-no-envelope",
+    "method": "agentSession.send",
+    "params": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "x"
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "8006047d-4606-43eb-960c-ff9740d7a9e3",
+      "ok": false,
+      "error": {
+        "code": "invalid_argument",
+        "message": "Invalid input: expected object, received undefined"
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/invalid-send-op-id-format",
+    "method": "agentSession.send",
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1-abc",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "x"
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "6d6f2342-b676-48fb-bca1-4befa79d81c9",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_conflict",
+          "message": "The payload does not match the fingerprint the client declared for this operation.",
+          "details": {
+            "reason": "fingerprintMismatch"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/invalid-send-fence-zero",
+    "method": "agentSession.send",
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1795595848842-abababababababababababababababab",
+        "expectedRuntimeFence": 0,
+        "payloadFingerprint": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "x"
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "ebc3c25b-9dfd-46fa-81a3-83a012cad600",
+      "ok": false,
+      "error": {
+        "code": "invalid_argument",
+        "message": "Too small: expected number to be >0"
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/invalid-send-fence-negative",
+    "method": "agentSession.send",
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1795595848843-abababababababababababababababab",
+        "expectedRuntimeFence": -1,
+        "payloadFingerprint": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "x"
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "f53cd3cd-df3e-4022-9be9-334c7f407d42",
+      "ok": false,
+      "error": {
+        "code": "invalid_argument",
+        "message": "Too small: expected number to be >0"
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/invalid-send-fence-float",
+    "method": "agentSession.send",
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1795595848843-abababababababababababababababab",
+        "expectedRuntimeFence": 1.5,
+        "payloadFingerprint": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "x"
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "6900a663-421c-4cfb-aaef-4bb8c088f6b9",
+      "ok": false,
+      "error": {
+        "code": "invalid_argument",
+        "message": "Invalid input: expected int, received number"
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/invalid-send-fingerprint-short",
+    "method": "agentSession.send",
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1795595848844-abababababababababababababababab",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "abc"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "x"
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "f7785794-68b0-4908-8ac0-f4e03f3e74a5",
+      "ok": false,
+      "error": {
+        "code": "invalid_argument",
+        "message": "Payload fingerprint must be a sha256 hex digest"
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p1/invalid-send-fingerprint-uppercase",
+    "method": "agentSession.send",
+    "params": {
+      "envelope": {
+        "sessionId": "00000000-0000-4000-8000-000000000000",
+        "clientOperationId": "1795595848845-abababababababababababababababab",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "x"
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "c6f1fda0-1b7a-4b9b-b039-d47eb93db1a5",
+      "ok": false,
+      "error": {
+        "code": "invalid_argument",
+        "message": "Payload fingerprint must be a sha256 hex digest"
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/turn1-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG1 and nothing else."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596019982-55c3b2048aaadffa6613b126ed8d66ab",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "1728fcd48c4d973a58229fe1c81b6e245ade42783fc88964410cf3a9d40ec065"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG1 and nothing else."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "48a40f74-3417-45d7-aed6-e7c8053865f6",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 1
+        },
+        "value": {
+          "clientMessageId": "1795596019982-55c3b2048aaadffa6613b126ed8d66ab",
+          "submission": {
+            "clientMessageId": "1795596019982-55c3b2048aaadffa6613b126ed8d66ab",
+            "fence": 1,
+            "payloadFingerprint": "1728fcd48c4d973a58229fe1c81b6e245ade42783fc88964410cf3a9d40ec065",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795596019988,
+            "resolvedAt": null,
+            "submittedSequence": 1,
+            "handoverRecorded": true,
+            "acceptedSequence": 1,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/turn2-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the Bash tool to run exactly `sleep 45`. Do not run it in the background and do not use run_in_background: wait for it to finish. When it has finished, reply with the single word DONE."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596026000-19a8edc88d504289dac05f3d8724ba90",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "f6dc6a39e86875a0372d40aff0e07fd1fbfda9a6783a6446328b2e89432d58d0"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the Bash tool to run exactly `sleep 45`. Do not run it in the background and do not use run_in_background: wait for it to finish. When it has finished, reply with the single word DONE."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "1c795c47-5bb7-4547-a581-6727813c39fb",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 10
+        },
+        "value": {
+          "clientMessageId": "1795596026000-19a8edc88d504289dac05f3d8724ba90",
+          "submission": {
+            "clientMessageId": "1795596026000-19a8edc88d504289dac05f3d8724ba90",
+            "fence": 1,
+            "payloadFingerprint": "f6dc6a39e86875a0372d40aff0e07fd1fbfda9a6783a6446328b2e89432d58d0",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795596026002,
+            "resolvedAt": null,
+            "submittedSequence": 10,
+            "handoverRecorded": true,
+            "acceptedSequence": 10,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "model": "claude-sonnet-5-5",
+              "effort": "medium",
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/cancel-wrong-fingerprint",
+    "method": "agentSession.cancel",
+    "fingerprintMethod": "agentSession.cancel",
+    "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "fields": {
+      "turnId": "a3baa2a7-7348-45a0-b1a9-3bb9ae627139"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596028784-33f7dc0476e756859348ba5c5267d241",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "turnId": "a3baa2a7-7348-45a0-b1a9-3bb9ae627139"
+    },
+    "response": {
+      "id": "4e76be6a-6a93-4dcf-b87a-7fda448db282",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_conflict",
+          "message": "The payload does not match the fingerprint the client declared for this operation.",
+          "details": {
+            "reason": "fingerprintMismatch"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/cancel-unknown-turn",
+    "method": "agentSession.cancel",
+    "fingerprintMethod": "agentSession.cancel",
+    "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "fields": {
+      "turnId": "11111111-1111-4111-8111-111111111111"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596028789-fd46a301d86a1e973ed324a6abefc206",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "07455a4d5aee673f07026d5a6ef2b9c123508b1f747393155db241f1de871ff2"
+      },
+      "turnId": "11111111-1111-4111-8111-111111111111"
+    },
+    "response": {
+      "id": "72246ee3-8768-4768-81d9-eab7ca43eb68",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 15
+        },
+        "value": {
+          "turnId": "11111111-1111-4111-8111-111111111111",
+          "cancelled": false
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/cancel-finished-turn-while-other-runs",
+    "method": "agentSession.cancel",
+    "fingerprintMethod": "agentSession.cancel",
+    "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "fields": {
+      "turnId": "18a32c3f-90ba-4d65-871a-a8e6194a9c0f"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596028797-d65c6dabab94a93bf6165e5a3dfb4cd1",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "ceeb5d7cc786513712fafc8042db25301c4189ffecc053b8c4ad9e2257c4d8be"
+      },
+      "turnId": "18a32c3f-90ba-4d65-871a-a8e6194a9c0f"
+    },
+    "response": {
+      "id": "88b6336d-7fdc-462a-98ab-4e104cabf604",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 15
+        },
+        "value": {
+          "turnId": "18a32c3f-90ba-4d65-871a-a8e6194a9c0f",
+          "cancelled": false
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/cancel-current-turn",
+    "method": "agentSession.cancel",
+    "fingerprintMethod": "agentSession.cancel",
+    "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "fields": {
+      "turnId": "a3baa2a7-7348-45a0-b1a9-3bb9ae627139"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596028802-4b2afc3dd7ce76b5f7abeb562ffb500e",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "e5331b6dd18cae8b53476d036486072aea094387491feb61476303a22662b196"
+      },
+      "turnId": "a3baa2a7-7348-45a0-b1a9-3bb9ae627139"
+    },
+    "response": {
+      "id": "246f06b3-5bb1-4901-8117-f7554236a28a",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 17
+        },
+        "value": {
+          "turnId": "a3baa2a7-7348-45a0-b1a9-3bb9ae627139",
+          "cancelled": true
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/cancel-finished-turn",
+    "method": "agentSession.cancel",
+    "fingerprintMethod": "agentSession.cancel",
+    "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "fields": {
+      "turnId": "a3baa2a7-7348-45a0-b1a9-3bb9ae627139"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596029031-fe0cc9bc148be98cc374c51ba2e469f2",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "e5331b6dd18cae8b53476d036486072aea094387491feb61476303a22662b196"
+      },
+      "turnId": "a3baa2a7-7348-45a0-b1a9-3bb9ae627139"
+    },
+    "response": {
+      "id": "c7092db4-2243-45b7-b375-bfa4977ff279",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 2,
+        "cursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 19
+        },
+        "value": {
+          "turnId": "a3baa2a7-7348-45a0-b1a9-3bb9ae627139",
+          "cancelled": false
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/cancel-idle-no-turn-id",
+    "method": "agentSession.cancel",
+    "fingerprintMethod": "agentSession.cancel",
+    "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "fields": {},
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596029543-b371842671e55706402812ba428a8e98",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "53d8972238f96812157b1fdde5a50a66f3b516c6be51d40b020a994ad975da1d"
+      }
+    },
+    "response": {
+      "id": "174b1805-9bf5-453f-9f01-a3ba02906008",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 2,
+        "cursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 19
+        },
+        "value": {
+          "cancelled": false
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/cancel-replay-same-operation",
+    "method": "agentSession.cancel",
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596028802-4b2afc3dd7ce76b5f7abeb562ffb500e",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "e5331b6dd18cae8b53476d036486072aea094387491feb61476303a22662b196"
+      },
+      "turnId": "a3baa2a7-7348-45a0-b1a9-3bb9ae627139"
+    },
+    "response": {
+      "id": "19406cca-652a-4429-b1a0-35b113ca9243",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": true,
+        "fence": 2,
+        "cursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 19
+        },
+        "value": {
+          "turnId": "a3baa2a7-7348-45a0-b1a9-3bb9ae627139",
+          "cancelled": false
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/conversation-command-clear",
+    "method": "agentSession.conversationCommand",
+    "fingerprintMethod": "agentSession.conversationCommand",
+    "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "fields": {
+      "command": "clear"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596030032-f7001f9b1b99901f73c88eb61f13d93f",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "5b66ad9ea3bc17d6f05d676ddfb416c6c71613471d7ab96de5678849b0e4a6ef"
+      },
+      "command": "clear"
+    },
+    "response": {
+      "id": "04e9c1e1-c87c-4ed4-a446-911bc1752652",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 2,
+        "cursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 21
+        },
+        "value": {
+          "command": "clear",
+          "runtimeFence": 2,
+          "operationId": "1795596030032-f7001f9b1b99901f73c88eb61f13d93f",
+          "callerKey": "trusted-local:runtime",
+          "phase": "committed",
+          "state": "completed"
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/turn3-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG3 and nothing else."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+        "clientOperationId": "1795596030055-ffa8f4fdb27d6b6e22e586dd52542ee7",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "55c82906d9823224a31b5b0f4fa629a16f7c4b2c034c3dab5154deacbf6aafe8"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG3 and nothing else."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "4c6f5514-dcc0-4109-9cf0-c701dc985826",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 2,
+        "cursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 22
+        },
+        "value": {
+          "clientMessageId": "1795596030055-ffa8f4fdb27d6b6e22e586dd52542ee7",
+          "submission": {
+            "clientMessageId": "1795596030055-ffa8f4fdb27d6b6e22e586dd52542ee7",
+            "fence": 2,
+            "payloadFingerprint": "55c82906d9823224a31b5b0f4fa629a16f7c4b2c034c3dab5154deacbf6aafe8",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795596030058,
+            "resolvedAt": null,
+            "submittedSequence": 22,
+            "handoverRecorded": true,
+            "acceptedSequence": 22,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "model": "claude-sonnet-5-5",
+              "effort": "medium",
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/close-idle",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657"
+    },
+    "response": {
+      "id": "82be80e4-abd5-441b-b69a-044beec78f90",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p2/close-again",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657"
+    },
+    "response": {
+      "id": "1cbed97d-3a25-4c9a-87b4-df48359517b8",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/set-option-ask",
+    "method": "agentSession.setOption",
+    "fingerprintMethod": "agentSession.setOption",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596608852-fa1b2e48060a1bfe2fb3a6195f96eb6f",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "ca380d2dfd1228d20217467e2a170450ef24097dc6a00a4e664dc2cfef720134"
+      },
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "response": {
+      "id": "dc672531-e122-4f49-9fd0-15a14c3edd53",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 0
+        },
+        "value": {
+          "envelope": {
+            "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+            "clientOperationId": "1795596608852-fa1b2e48060a1bfe2fb3a6195f96eb6f",
+            "expectedRuntimeFence": 1,
+            "payloadFingerprint": "ca380d2dfd1228d20217467e2a170450ef24097dc6a00a4e664dc2cfef720134"
+          },
+          "key": "permissionMode",
+          "value": "ask",
+          "options": {
+            "permissionMode": "ask"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the Bash tool to run exactly this command in the current directory: `touch t0-approved.txt`. Do not use any other tool. After the command succeeds, reply with the single word DONE-A."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596608866-c7451dfa07f7c00bcb8baf2a717461bd",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "f326e9bb92c6b45c3eb117b48dc1a0e7b50261378155c9cf04860b50e316bfca"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the Bash tool to run exactly this command in the current directory: `touch t0-approved.txt`. Do not use any other tool. After the command succeeds, reply with the single word DONE-A."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "372fd559-1e55-44a9-b52f-f2b7a6146202",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 1
+        },
+        "value": {
+          "clientMessageId": "1795596608866-c7451dfa07f7c00bcb8baf2a717461bd",
+          "submission": {
+            "clientMessageId": "1795596608866-c7451dfa07f7c00bcb8baf2a717461bd",
+            "fence": 1,
+            "payloadFingerprint": "f326e9bb92c6b45c3eb117b48dc1a0e7b50261378155c9cf04860b50e316bfca",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795596608869,
+            "resolvedAt": null,
+            "submittedSequence": 1,
+            "handoverRecorded": true,
+            "acceptedSequence": 1,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-respond-stale-revision-ahead",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 6,
+      "optionId": "allow"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596614741-66a9a47bcbee8a87c02af3eb31831942",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "2aa033ac561abe89fe62f90bf24a8a3cfcdae01820c798a6d7c02b068fa4b018"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 6,
+      "optionId": "allow"
+    },
+    "response": {
+      "id": "500d6319-e192-437b-811a-48f750ec3791",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_item_revision_stale",
+          "message": "Item orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c has moved on.",
+          "details": {
+            "reason": "promptMoved",
+            "currentRevision": 1,
+            "resolution": {
+              "state": "pending",
+              "selectedOptionId": null,
+              "resolvedBy": null,
+              "resolvedAt": null
+            }
+          },
+          "resolution": {
+            "state": "pending",
+            "selectedOptionId": null,
+            "resolvedBy": null,
+            "resolvedAt": null
+          },
+          "currentRevision": 1
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-respond-unknown-item",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "no-such-item",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596614743-71625614d62a1d929281f8641bc735ea",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "b105fb7317b34a16734dd261fdcfef12540fc39bff2bc963896dd159a10c3d3c"
+      },
+      "itemId": "no-such-item",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "response": {
+      "id": "0054a558-69e8-4ebe-882b-e968a5cc814f",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_invalid",
+          "message": "No item no-such-item in session a11546c7-71b6-4225-81b9-270dfbbf740b.",
+          "details": {
+            "reason": "promptGone"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-respond-unknown-option",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "optionId": "nope"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596614744-13233c770ba865d8540441b8039585d5",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "68f2e2cae146e465df4fc68cd247434d348e220bc10ccbffbb36f08cd29b9098"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "optionId": "nope"
+    },
+    "response": {
+      "id": "3b6d4b8a-7945-4dda-be78-da4580954d31",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_invalid",
+          "message": "Option nope is not offered by item orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c.",
+          "details": {
+            "reason": "optionRejected"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-respond-wrong-fingerprint",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596614746-69c258b66117a8cfba4c5c430d260a90",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "response": {
+      "id": "ee666d7f-076c-4477-baf6-e5df0bbae350",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_conflict",
+          "message": "The payload does not match the fingerprint the client declared for this operation.",
+          "details": {
+            "reason": "fingerprintMismatch"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-respond-revision-zero",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 0,
+      "optionId": "allow"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596614747-0f59d39550e244ba73a1151ae4c48400",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "5284def02f77f9688ca89995cd46106de700ccbb8da757bf1c8a06ba0f6e89ef"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 0,
+      "optionId": "allow"
+    },
+    "response": {
+      "id": "676f2e10-1cb4-4f97-862a-927a4e335a4c",
+      "ok": false,
+      "error": {
+        "code": "invalid_argument",
+        "message": "Too small: expected number to be >0"
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-respond-with-question-method",
+    "method": "agentSession.respondToQuestion",
+    "fingerprintMethod": "agentSession.respondTo:question",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "answers": [
+        {
+          "questionId": "q1",
+          "optionIds": [
+            "q1:choice-1"
+          ]
+        }
+      ]
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596614747-deceb152e65114e8ca2fa3c7c758a40f",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "6f29179a951f069febec886e1eea406404592006f545f3e68020eb93e9d776c8"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "answers": [
+        {
+          "questionId": "q1",
+          "optionIds": [
+            "q1:choice-1"
+          ]
+        }
+      ]
+    },
+    "response": {
+      "id": "e24544c5-0e29-48c8-8832-882dc7a34db8",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_invalid",
+          "message": "Item orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c is not a pending question.",
+          "details": {
+            "reason": "promptGone"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-respond-no-option-id",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596614749-88dd2c0f8386fcf43b35dcc360304fd3",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "96be2f9cdcd05b034092a5fac39b524cf5ae1d4f9c8b872378933e77929a92af"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1
+    },
+    "response": {
+      "id": "d5cf7dfc-5e71-43ea-a3ab-4b929600a07b",
+      "ok": false,
+      "error": {
+        "code": "invalid_argument",
+        "message": "Invalid input: expected string, received undefined"
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/cancel-reused-send-operation-id",
+    "method": "agentSession.cancel",
+    "fingerprintMethod": "agentSession.cancel",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "turnId": "22222222-2222-4222-8222-222222222222"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596608866-c7451dfa07f7c00bcb8baf2a717461bd",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "146c26f27e6e6148e60010ad262f0899fab2a45cf704b25637feeac3de067499"
+      },
+      "turnId": "22222222-2222-4222-8222-222222222222"
+    },
+    "response": {
+      "id": "cec94670-5aac-4ae9-8d78-28ef88c9ab77",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_conflict",
+          "message": "Operation 1795596608866-c7451dfa07f7c00bcb8baf2a717461bd was refused: agent_session_operation_conflict.",
+          "details": {
+            "reason": "operationIdReused"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/send-replay-same-operation",
+    "method": "agentSession.send",
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596608866-c7451dfa07f7c00bcb8baf2a717461bd",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "f326e9bb92c6b45c3eb117b48dc1a0e7b50261378155c9cf04860b50e316bfca"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the Bash tool to run exactly this command in the current directory: `touch t0-approved.txt`. Do not use any other tool. After the command succeeds, reply with the single word DONE-A."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "e26ad8ec-3f4a-482e-ba1b-d97d5926d36f",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": true,
+        "fence": 3,
+        "cursor": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 7
+        },
+        "value": {
+          "clientMessageId": "1795596608866-c7451dfa07f7c00bcb8baf2a717461bd",
+          "submission": {
+            "clientMessageId": "1795596608866-c7451dfa07f7c00bcb8baf2a717461bd",
+            "fence": 3,
+            "payloadFingerprint": "f326e9bb92c6b45c3eb117b48dc1a0e7b50261378155c9cf04860b50e316bfca",
+            "dispatchState": "accepted",
+            "providerItemId": "claude:87122ec3-a00d-480f-8abb-b60a818a2a1a:9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e",
+            "reason": null,
+            "submittedAt": 1795596608869,
+            "resolvedAt": 1795596613504,
+            "submittedSequence": 1,
+            "handoverRecorded": true,
+            "acceptedSequence": 1,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "fastMode": "false"
+            },
+            "handedOverAt": 1795596611751
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/set-option-replay-same",
+    "method": "agentSession.setOption",
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596608852-fa1b2e48060a1bfe2fb3a6195f96eb6f",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "ca380d2dfd1228d20217467e2a170450ef24097dc6a00a4e664dc2cfef720134"
+      },
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "response": {
+      "id": "0065f032-7592-4dab-8ade-b8668475984b",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": true,
+        "fence": 3,
+        "value": {
+          "key": "permissionMode",
+          "value": "ask",
+          "options": {
+            "model": "claude-sonnet-5-5",
+            "effort": "medium"
+          }
+        },
+        "cursor": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 7
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/set-option-bad-operation-id",
+    "method": "agentSession.setOption",
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "not-a-valid-operation-id",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "ca380d2dfd1228d20217467e2a170450ef24097dc6a00a4e664dc2cfef720134"
+      },
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "response": {
+      "id": "0408f99d-9132-4647-a770-c3ed7c27bc26",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_invalid",
+          "message": "Operation not-a-valid-operation-id was refused: agent_session_operation_invalid.",
+          "details": {
+            "reason": "operationIdInvalid"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/set-option-short-hex-operation-id",
+    "method": "agentSession.setOption",
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596614756-abc",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "ca380d2dfd1228d20217467e2a170450ef24097dc6a00a4e664dc2cfef720134"
+      },
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "response": {
+      "id": "acbbc438-560e-4c4d-921d-4c84972826fd",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_invalid",
+          "message": "Operation 1795596614756-abc was refused: agent_session_operation_invalid.",
+          "details": {
+            "reason": "operationIdInvalid"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-respond-allow",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596614759-ea834521a5896c95607f850e2cd8d4f2",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "fb3634b5924777a6303cf1b4fa0602b1dbcc51dd8598c80fb93f3fcf7db791b8"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "response": {
+      "id": "096f85a9-2301-4231-8ddc-c9d527cf9751",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 3,
+        "cursor": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 8
+        },
+        "value": {
+          "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+          "revision": 2,
+          "resolution": {
+            "state": "resolved",
+            "selectedOptionId": "allow",
+            "resolvedBy": "trusted-local:runtime",
+            "resolvedAt": 1795596614760
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-respond-already-resolved",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 2,
+      "optionId": "deny"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596617796-2431bc059406f1507daf9e33ddf9ee32",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "516db2e03cca3c19b4f937cbf42289a864cd5892dfb3903f99a456bede2ae727"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 2,
+      "optionId": "deny"
+    },
+    "response": {
+      "id": "6ae2fa90-9213-42a1-8ba5-d53a7df57153",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_already_resolved",
+          "message": "Item orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c was already resolved.",
+          "details": {
+            "reason": "promptAlreadyResolved",
+            "currentRevision": 2,
+            "resolution": {
+              "state": "resolved",
+              "selectedOptionId": "allow",
+              "resolvedBy": "trusted-local:runtime",
+              "resolvedAt": 1795596614760
+            }
+          },
+          "resolution": {
+            "state": "resolved",
+            "selectedOptionId": "allow",
+            "resolvedBy": "trusted-local:runtime",
+            "resolvedAt": 1795596614760
+          },
+          "currentRevision": 2
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-respond-already-resolved-old-revision",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "optionId": "deny"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596617797-08db7f0d1dfa0db6faacc505ec544590",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "d54d6870ca3eb1438209ea21c67baf3e2ac767af43879778df0ae17a9bab8de8"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "optionId": "deny"
+    },
+    "response": {
+      "id": "5707f550-c259-4b86-9971-8f15b74854c0",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_item_revision_stale",
+          "message": "Item orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c has moved on.",
+          "details": {
+            "reason": "promptMoved",
+            "currentRevision": 2,
+            "resolution": {
+              "state": "resolved",
+              "selectedOptionId": "allow",
+              "resolvedBy": "trusted-local:runtime",
+              "resolvedAt": 1795596614760
+            }
+          },
+          "resolution": {
+            "state": "resolved",
+            "selectedOptionId": "allow",
+            "resolvedBy": "trusted-local:runtime",
+            "resolvedAt": 1795596614760
+          },
+          "currentRevision": 2
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/approval-replay-allow",
+    "method": "agentSession.respondToApproval",
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596614759-ea834521a5896c95607f850e2cd8d4f2",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "fb3634b5924777a6303cf1b4fa0602b1dbcc51dd8598c80fb93f3fcf7db791b8"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "response": {
+      "id": "b58f40ae-e92a-4e88-ad14-2611aa9e9711",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": true,
+        "fence": 3,
+        "cursor": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 14
+        },
+        "value": {
+          "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+          "revision": 2,
+          "resolution": {
+            "state": "resolved",
+            "selectedOptionId": "allow",
+            "resolvedBy": "trusted-local:runtime",
+            "resolvedAt": 1795596614760
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/question-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the AskUserQuestion tool to ask me one single question: \"Which colour do you prefer?\" with exactly three options: red, green, blue (single select, no multi-select). After I answer, reply with exactly ANSWER=<colour> and nothing else."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596617805-12ebcaf91906f8fe8865626d06296451",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "b3eee11712767dc6317095f8f13f906cecbcaf25115b1879e5bad6f6adfbecbc"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the AskUserQuestion tool to ask me one single question: \"Which colour do you prefer?\" with exactly three options: red, green, blue (single select, no multi-select). After I answer, reply with exactly ANSWER=<colour> and nothing else."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "aa29dc9f-981c-4392-83a2-5dc51a6e3cd4",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 3,
+        "cursor": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 15
+        },
+        "value": {
+          "clientMessageId": "1795596617805-12ebcaf91906f8fe8865626d06296451",
+          "submission": {
+            "clientMessageId": "1795596617805-12ebcaf91906f8fe8865626d06296451",
+            "fence": 3,
+            "payloadFingerprint": "b3eee11712767dc6317095f8f13f906cecbcaf25115b1879e5bad6f6adfbecbc",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795596617806,
+            "resolvedAt": null,
+            "submittedSequence": 15,
+            "handoverRecorded": true,
+            "acceptedSequence": 15,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "model": "claude-sonnet-5-5",
+              "effort": "medium",
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/question-respond-unknown-question",
+    "method": "agentSession.respondToQuestion",
+    "fingerprintMethod": "agentSession.respondTo:question",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3Ab1acc353-00ce-416e-b6ea-45ff3640f5f4",
+      "expectedRevision": 1,
+      "answers": [
+        {
+          "questionId": "q9",
+          "optionIds": [
+            "q1:choice-1"
+          ]
+        }
+      ]
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596620838-0842ee2bf7f831a701ebdf6ca4df87d3",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "23e03223da2a5c5164fba01b1566172f8e21e9b4cbc97b6e38fa2f3e6fadcbd9"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3Ab1acc353-00ce-416e-b6ea-45ff3640f5f4",
+      "expectedRevision": 1,
+      "answers": [
+        {
+          "questionId": "q9",
+          "optionIds": [
+            "q1:choice-1"
+          ]
+        }
+      ]
+    },
+    "response": {
+      "id": "212b5249-521f-43d7-9165-af113fd461b7",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_invalid",
+          "message": "The answers do not match the questions on item orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3Ab1acc353-00ce-416e-b6ea-45ff3640f5f4.",
+          "details": {
+            "reason": "optionRejected"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/question-respond-unknown-option",
+    "method": "agentSession.respondToQuestion",
+    "fingerprintMethod": "agentSession.respondTo:question",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3Ab1acc353-00ce-416e-b6ea-45ff3640f5f4",
+      "expectedRevision": 1,
+      "answers": [
+        {
+          "questionId": "q1",
+          "optionIds": [
+            "q1:choice-9"
+          ]
+        }
+      ]
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596620841-dbeb96ceda647b5ed474207678ade068",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "3aed07e922ee0051190af32c48d09cc63855d637192301f6683a87b1d4d976bb"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3Ab1acc353-00ce-416e-b6ea-45ff3640f5f4",
+      "expectedRevision": 1,
+      "answers": [
+        {
+          "questionId": "q1",
+          "optionIds": [
+            "q1:choice-9"
+          ]
+        }
+      ]
+    },
+    "response": {
+      "id": "e7eb99cf-0630-43e4-9f7f-db8a56764f21",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_operation_invalid",
+          "message": "The answers do not match the questions on item orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3Ab1acc353-00ce-416e-b6ea-45ff3640f5f4.",
+          "details": {
+            "reason": "optionRejected"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3/question-respond-answer",
+    "method": "agentSession.respondToQuestion",
+    "fingerprintMethod": "agentSession.respondTo:question",
+    "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+    "fields": {
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3Ab1acc353-00ce-416e-b6ea-45ff3640f5f4",
+      "expectedRevision": 1,
+      "answers": [
+        {
+          "questionId": "q1",
+          "optionIds": [
+            "q1:choice-3"
+          ]
+        }
+      ]
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "clientOperationId": "1795596620843-11405a3db67ead9bed91362e4a83317f",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "56a43cf3bb1795920e117a0ecfd034c827cfea55cd38ff6c11818d2a1ff4b02d"
+      },
+      "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3Ab1acc353-00ce-416e-b6ea-45ff3640f5f4",
+      "expectedRevision": 1,
+      "answers": [
+        {
+          "questionId": "q1",
+          "optionIds": [
+            "q1:choice-3"
+          ]
+        }
+      ]
+    },
+    "response": {
+      "id": "dbbf88b2-b68c-43c1-bef5-b84a819835fe",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 3,
+        "cursor": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 24
+        },
+        "value": {
+          "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3Ab1acc353-00ce-416e-b6ea-45ff3640f5f4",
+          "revision": 2,
+          "resolution": {
+            "state": "resolved",
+            "selectedOptionId": "question-group:[{\"questionId\":\"q1\",\"optionIds\":[\"q1:choice-3\"]}]",
+            "answers": [
+              {
+                "questionId": "q1",
+                "optionIds": [
+                  "q1:choice-3"
+                ]
+              }
+            ],
+            "resolvedBy": "trusted-local:runtime",
+            "resolvedAt": 1795596620844
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3b/set-option-ask",
+    "method": "agentSession.setOption",
+    "fingerprintMethod": "agentSession.setOption",
+    "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+    "fields": {
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+        "clientOperationId": "1795597893600-0033aaddc10b41427a682c3db119b447",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "e2b55b47a23c713faa0dac562795d6f9e72a5b243b4985c4bc25381962e1b034"
+      },
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "response": {
+      "id": "ce91e457-d474-439c-b8c9-7aade6c0d128",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "f560d402-dd55-415e-9077-6e097b94fa56",
+          "sequence": 0
+        },
+        "value": {
+          "envelope": {
+            "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+            "clientOperationId": "1795597893600-0033aaddc10b41427a682c3db119b447",
+            "expectedRuntimeFence": 1,
+            "payloadFingerprint": "e2b55b47a23c713faa0dac562795d6f9e72a5b243b4985c4bc25381962e1b034"
+          },
+          "key": "permissionMode",
+          "value": "ask",
+          "options": {
+            "permissionMode": "ask"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3b/mid-command-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "This is a transport-size test. Use the Bash tool to run exactly this command: `echo` followed by the whole numbers from 1 to 1500 inclusive, each followed by a single space, in ascending order, with the output redirected to the file `t0-transport-1.txt` in the current directory (so the command ends with ` > t0-transport-1.txt`). Do not shorten it and do not use any other tool. After it runs, reply with the single word DONE."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+        "clientOperationId": "1795597893612-6050f2c42990e9032f4923885f8d2330",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "9034a80763a320f872743e5946079cdbbb504cafb73f37f0a51f4edde326a796"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "This is a transport-size test. Use the Bash tool to run exactly this command: `echo` followed by the whole numbers from 1 to 1500 inclusive, each followed by a single space, in ascending order, with the output redirected to the file `t0-transport-1.txt` in the current directory (so the command ends with ` > t0-transport-1.txt`). Do not shorten it and do not use any other tool. After it runs, reply with the single word DONE."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "7d3048b6-e9d8-49a4-9a98-6d204a005412",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "f560d402-dd55-415e-9077-6e097b94fa56",
+          "sequence": 1
+        },
+        "value": {
+          "clientMessageId": "1795597893612-6050f2c42990e9032f4923885f8d2330",
+          "submission": {
+            "clientMessageId": "1795597893612-6050f2c42990e9032f4923885f8d2330",
+            "fence": 1,
+            "payloadFingerprint": "9034a80763a320f872743e5946079cdbbb504cafb73f37f0a51f4edde326a796",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795597893614,
+            "resolvedAt": null,
+            "submittedSequence": 1,
+            "handoverRecorded": true,
+            "acceptedSequence": 1,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3b/mid-command-respond-deny-0",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+    "fields": {
+      "itemId": "orca:claude-prompt%3A7766b9b0-83f7-480d-8075-fa5361617d81%3A1b87dc74-a234-4fc5-8240-0a085198fba3",
+      "expectedRevision": 1,
+      "optionId": "deny"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+        "clientOperationId": "1795597914173-ed99dcb89f36314eeebab7abd0ae75ab",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "1d0530680f3ba4a728a3d4226263af7c35a1e05f8aaad25278bc4fc74919d936"
+      },
+      "itemId": "orca:claude-prompt%3A7766b9b0-83f7-480d-8075-fa5361617d81%3A1b87dc74-a234-4fc5-8240-0a085198fba3",
+      "expectedRevision": 1,
+      "optionId": "deny"
+    },
+    "response": {
+      "id": "e6568e3f-cc8b-433b-b05a-9d6d4bcd2ae7",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 3,
+        "cursor": {
+          "epoch": "f560d402-dd55-415e-9077-6e097b94fa56",
+          "sequence": 8
+        },
+        "value": {
+          "itemId": "orca:claude-prompt%3A7766b9b0-83f7-480d-8075-fa5361617d81%3A1b87dc74-a234-4fc5-8240-0a085198fba3",
+          "revision": 2,
+          "resolution": {
+            "state": "resolved",
+            "selectedOptionId": "deny",
+            "resolvedBy": "trusted-local:runtime",
+            "resolvedAt": 1795597914176
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3b/big-approval-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "This is a transport-size test. Call the Bash tool exactly once with the command `echo transport-test > t0-transport-2.txt`, and set its `description` parameter to the following line repeated exactly 300 times, separated by single spaces, copied verbatim:\n\nalpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega\n\nThe description is long on purpose: do not shorten, summarize or paraphrase it. Do not use any other tool. After the command runs, reply with the single word DONE."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+        "clientOperationId": "1795597917501-c2a082de697d40ccaa56de2b9e66823b",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "42ea27f79dc460172715aaab96b2f33ccec1ccd8f4ba1c24259e55755be5bb21"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "This is a transport-size test. Call the Bash tool exactly once with the command `echo transport-test > t0-transport-2.txt`, and set its `description` parameter to the following line repeated exactly 300 times, separated by single spaces, copied verbatim:\n\nalpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega\n\nThe description is long on purpose: do not shorten, summarize or paraphrase it. Do not use any other tool. After the command runs, reply with the single word DONE."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "e4b31ba9-1012-4c65-86d1-c06ba21e437e",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 3,
+        "cursor": {
+          "epoch": "f560d402-dd55-415e-9077-6e097b94fa56",
+          "sequence": 17
+        },
+        "value": {
+          "clientMessageId": "1795597917501-c2a082de697d40ccaa56de2b9e66823b",
+          "submission": {
+            "clientMessageId": "1795597917501-c2a082de697d40ccaa56de2b9e66823b",
+            "fence": 3,
+            "payloadFingerprint": "42ea27f79dc460172715aaab96b2f33ccec1ccd8f4ba1c24259e55755be5bb21",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795597917506,
+            "resolvedAt": null,
+            "submittedSequence": 17,
+            "handoverRecorded": true,
+            "acceptedSequence": 17,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "model": "claude-sonnet-5-5",
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3b/big-approval-respond-deny-0",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+    "fields": {
+      "itemId": "orca:claude-prompt%3A7766b9b0-83f7-480d-8075-fa5361617d81%3A539002e8-5751-4b34-b08b-0447540691ef",
+      "expectedRevision": 1,
+      "optionId": "deny"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81",
+        "clientOperationId": "1795597988221-fdb5e0b2253a6db80f042ae57a4f14be",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "316d7eafc4a391347aa195e016c1b51f5237a69e0e695f38748b1cedaa162626"
+      },
+      "itemId": "orca:claude-prompt%3A7766b9b0-83f7-480d-8075-fa5361617d81%3A539002e8-5751-4b34-b08b-0447540691ef",
+      "expectedRevision": 1,
+      "optionId": "deny"
+    },
+    "response": {
+      "id": "ea54d19c-f60b-4922-83e2-c14b29e4900b",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 3,
+        "cursor": {
+          "epoch": "f560d402-dd55-415e-9077-6e097b94fa56",
+          "sequence": 28
+        },
+        "value": {
+          "itemId": "orca:claude-prompt%3A7766b9b0-83f7-480d-8075-fa5361617d81%3A539002e8-5751-4b34-b08b-0447540691ef",
+          "revision": 2,
+          "resolution": {
+            "state": "resolved",
+            "selectedOptionId": "deny",
+            "resolvedBy": "trusted-local:runtime",
+            "resolvedAt": 1795597988224
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p3b/close-idle",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "7766b9b0-83f7-480d-8075-fa5361617d81"
+    },
+    "response": {
+      "id": "3ee97ce1-0606-4511-ae9d-69d7025d7815",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p4/pong0-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG0 and nothing else."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b",
+        "clientOperationId": "1795598302952-aad900a0d998bcbd82033fea338b5b2d",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "48604286071dae16a4db7cf7e1e9445a9590a9f528a377caf37da5e8d89ffda9"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG0 and nothing else."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "9ea6ebdc-9f74-4e3b-8501-bc3da2d7cfb8",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "90ca2080-c26d-4fe3-b90d-8b8648715537",
+          "sequence": 1
+        },
+        "value": {
+          "clientMessageId": "1795598302952-aad900a0d998bcbd82033fea338b5b2d",
+          "submission": {
+            "clientMessageId": "1795598302952-aad900a0d998bcbd82033fea338b5b2d",
+            "fence": 1,
+            "payloadFingerprint": "48604286071dae16a4db7cf7e1e9445a9590a9f528a377caf37da5e8d89ffda9",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795598302955,
+            "resolvedAt": null,
+            "submittedSequence": 1,
+            "handoverRecorded": true,
+            "acceptedSequence": 1,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p4/turn-a-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the Bash tool to run exactly this command and wait for it to finish (do not use run_in_background): `until [ -f /tmp/orca-chat-t0/flags/go-p4 ]; do sleep 2; done`. When it has finished, reply with the single word DONE-A and nothing else."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b",
+        "clientOperationId": "1795598306587-30ddfded90723e0ff35d7fad9aa597c2",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "9571c39a5d19575a1800ba4b831347a3a7538ea4fa9691eb09bb0cb2c5fe9de9"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the Bash tool to run exactly this command and wait for it to finish (do not use run_in_background): `until [ -f /tmp/orca-chat-t0/flags/go-p4 ]; do sleep 2; done`. When it has finished, reply with the single word DONE-A and nothing else."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "b0c133e2-367e-488e-bca6-f09c74b519cf",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "90ca2080-c26d-4fe3-b90d-8b8648715537",
+          "sequence": 9
+        },
+        "value": {
+          "clientMessageId": "1795598306587-30ddfded90723e0ff35d7fad9aa597c2",
+          "submission": {
+            "clientMessageId": "1795598306587-30ddfded90723e0ff35d7fad9aa597c2",
+            "fence": 1,
+            "payloadFingerprint": "9571c39a5d19575a1800ba4b831347a3a7538ea4fa9691eb09bb0cb2c5fe9de9",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795598306589,
+            "resolvedAt": null,
+            "submittedSequence": 9,
+            "handoverRecorded": true,
+            "acceptedSequence": 9,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "model": "claude-sonnet-5-5",
+              "effort": "medium",
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p4/steer-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "STEER-NOTE: when the sleep has finished, reply with the single word STEERED."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b",
+        "clientOperationId": "1795598309958-ded282189fe08f1d5f404474bc2bcb1b",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "65632ab00154a30a995adfe7d04a30a8f2e099b130d1d6bf52e1e2e2b471aeff"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "STEER-NOTE: when the sleep has finished, reply with the single word STEERED."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "4ec8d0aa-5a09-4065-9e7e-7cad711492b8",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "90ca2080-c26d-4fe3-b90d-8b8648715537",
+          "sequence": 18
+        },
+        "value": {
+          "clientMessageId": "1795598309958-ded282189fe08f1d5f404474bc2bcb1b",
+          "queued": {
+            "messageId": "1795598309958-ded282189fe08f1d5f404474bc2bcb1b",
+            "position": 1,
+            "state": "waiting"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p4/queued-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "QUEUED-NOTE: reply with the single word QUEUED-RUN and nothing else."
+          }
+        ]
+      },
+      "delivery": "queue-if-active"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b",
+        "clientOperationId": "1795598312376-896e625f4386870b1d1540c291320611",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "639077bc54906411d11975cf34f91168ec6ed9c651a161281ede8bd9e91b8735"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "QUEUED-NOTE: reply with the single word QUEUED-RUN and nothing else."
+          }
+        ]
+      },
+      "delivery": "queue-if-active"
+    },
+    "response": {
+      "id": "f82bfbd7-d1d4-4735-81f4-fab06d16ddcc",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "90ca2080-c26d-4fe3-b90d-8b8648715537",
+          "sequence": 21
+        },
+        "value": {
+          "clientMessageId": "1795598312376-896e625f4386870b1d1540c291320611",
+          "queued": {
+            "messageId": "1795598312376-896e625f4386870b1d1540c291320611",
+            "position": 2,
+            "state": "waiting"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p4/idle-queued-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG-IDLE-QUEUE and nothing else."
+          }
+        ]
+      },
+      "delivery": "queue-if-active"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b",
+        "clientOperationId": "1795598325350-433292d08f0a25bac29949c7682213c5",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "ca5dde9408890bc421ccb5cbeb387d524241d28b00ec6b5a9530c3e0c9220e06"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG-IDLE-QUEUE and nothing else."
+          }
+        ]
+      },
+      "delivery": "queue-if-active"
+    },
+    "response": {
+      "id": "afd82c4e-7260-49c4-95a0-b695c6059322",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "90ca2080-c26d-4fe3-b90d-8b8648715537",
+          "sequence": 38
+        },
+        "value": {
+          "clientMessageId": "1795598325350-433292d08f0a25bac29949c7682213c5",
+          "submission": {
+            "clientMessageId": "1795598325350-433292d08f0a25bac29949c7682213c5",
+            "fence": 1,
+            "payloadFingerprint": "92129f67a97ee5006820a46ee72cc1deaeba5aea8f5c474d8f9b36cea4fad344",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795598325352,
+            "resolvedAt": null,
+            "submittedSequence": 38,
+            "handoverRecorded": true,
+            "acceptedSequence": 38,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "model": "claude-sonnet-5-5",
+              "effort": "medium",
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p4/close-idle",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "10cacffe-0c09-4e86-861c-17b80d0d3b5b"
+    },
+    "response": {
+      "id": "fd25d569-bd24-4a9b-9a50-b5ee2f604ffa",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p5/close-with-prompt-session",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "3caaf715-88db-449f-84ab-5d66f5938064"
+    },
+    "response": {
+      "id": "415b1656-39cf-47c8-bad2-f0b514650205",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p5/close-codex",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "d8b22d9c-f1b8-4e16-86ab-5b55b40e4765"
+    },
+    "response": {
+      "id": "af3bb440-8fd8-4365-bc54-72103a5c8b3b",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p5/close-opencode",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "11e59f3f-75d2-4ae8-a115-e43c4ff90b1d"
+    },
+    "response": {
+      "id": "b618063f-f979-4beb-9994-b66536df52b8",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p6/pong-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG-CLOSED and nothing else."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+        "clientOperationId": "1795598400968-e91e389e3d8d6c51a1a0dd3d6025e1cd",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "b47968ff68778da061fc86cbfba61ed9fdfb995a18322b18d90b42e7707b8900"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG-CLOSED and nothing else."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "ba17dd4a-5b01-4284-b970-a94a9f3c0d6c",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "bdf009d4-5bd8-42d9-9ceb-edf934895c3f",
+          "sequence": 1
+        },
+        "value": {
+          "clientMessageId": "1795598400968-e91e389e3d8d6c51a1a0dd3d6025e1cd",
+          "submission": {
+            "clientMessageId": "1795598400968-e91e389e3d8d6c51a1a0dd3d6025e1cd",
+            "fence": 1,
+            "payloadFingerprint": "b47968ff68778da061fc86cbfba61ed9fdfb995a18322b18d90b42e7707b8900",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795598400970,
+            "resolvedAt": null,
+            "submittedSequence": 1,
+            "handoverRecorded": true,
+            "acceptedSequence": 1,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p6/close-before-probing",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30"
+    },
+    "response": {
+      "id": "ccbe24a3-cada-480b-9478-3d67b0af88f2",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p6/closed-cancel",
+    "method": "agentSession.cancel",
+    "fingerprintMethod": "agentSession.cancel",
+    "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+    "fields": {},
+    "params": {
+      "envelope": {
+        "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+        "clientOperationId": "1795598409498-9e2757f64772f6232168abe3ce7d7ec9",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "1a4198f399a591b0c97ce1633e8658a60e6ffdda7cfd79edb44df71a1b8379e8"
+      }
+    },
+    "response": {
+      "id": "b8e5a400-f3ee-475a-a557-e0f1fc18dc9d",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 2,
+        "cursor": {
+          "epoch": "bdf009d4-5bd8-42d9-9ceb-edf934895c3f",
+          "sequence": 10
+        },
+        "value": {
+          "cancelled": false
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p6/closed-setOption",
+    "method": "agentSession.setOption",
+    "fingerprintMethod": "agentSession.setOption",
+    "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+    "fields": {
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+        "clientOperationId": "1795598409504-4b226f6bf47ee56c8977584c05bf3728",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "73dcaabfe5e9a08fc507951783c646842615a607b921c26fb5a146cae7a7f537"
+      },
+      "key": "permissionMode",
+      "value": "ask"
+    },
+    "response": {
+      "id": "88cc3fd6-e65b-4a2a-a990-3a5f2dcaa9b1",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 2,
+        "cursor": {
+          "epoch": "bdf009d4-5bd8-42d9-9ceb-edf934895c3f",
+          "sequence": 10
+        },
+        "value": {
+          "envelope": {
+            "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+            "clientOperationId": "1795598409504-4b226f6bf47ee56c8977584c05bf3728",
+            "expectedRuntimeFence": 1,
+            "payloadFingerprint": "73dcaabfe5e9a08fc507951783c646842615a607b921c26fb5a146cae7a7f537"
+          },
+          "key": "permissionMode",
+          "value": "ask",
+          "options": {
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "permissionMode": "ask"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p6/closed-respondApproval",
+    "method": "agentSession.respondToApproval",
+    "fingerprintMethod": "agentSession.respondTo:approval",
+    "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+    "fields": {
+      "itemId": "no-such-item",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+        "clientOperationId": "1795598409509-512b88207c885868cbde5fa3cf9a338f",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "87abef1a28200397144524fce15b0c1d5b22c285663cf30124d4498780446906"
+      },
+      "itemId": "no-such-item",
+      "expectedRevision": 1,
+      "optionId": "allow"
+    },
+    "response": {
+      "id": "18fe62c9-273b-4dc5-9451-afe316b9672a",
+      "ok": true,
+      "result": {
+        "ok": false,
+        "refusal": {
+          "code": "agent_session_ownership_unknown",
+          "message": "The session has no live owner to accept writes.",
+          "details": {
+            "reason": "noLiveOwner"
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p6/closed-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG-REOPENED and nothing else."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+        "clientOperationId": "1795598409984-71aa1320bfb4fed61efeb027d2f141a4",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "ecc3250898ffeadcfe004a7ec020a5e726d1550a01627c62e82b07e9eff96eb8"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG-REOPENED and nothing else."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "64ffc77a-fc64-44b0-940e-defb96ad99b2",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 2,
+        "cursor": {
+          "epoch": "bdf009d4-5bd8-42d9-9ceb-edf934895c3f",
+          "sequence": 11
+        },
+        "value": {
+          "clientMessageId": "1795598409984-71aa1320bfb4fed61efeb027d2f141a4",
+          "submission": {
+            "clientMessageId": "1795598409984-71aa1320bfb4fed61efeb027d2f141a4",
+            "fence": 2,
+            "payloadFingerprint": "ecc3250898ffeadcfe004a7ec020a5e726d1550a01627c62e82b07e9eff96eb8",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795598409986,
+            "resolvedAt": null,
+            "submittedSequence": 11,
+            "handoverRecorded": true,
+            "acceptedSequence": 11,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "model": "claude-sonnet-5-5",
+              "effort": "medium",
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p6/close-reopened",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30"
+    },
+    "response": {
+      "id": "c8004092-ded4-4709-9464-908edc688d41",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p6/midturn-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "0895cab6-34a3-4374-a526-0c5d2c97d93f",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the Bash tool to run exactly this command and wait for it to finish (do not use run_in_background): `until [ -f /tmp/orca-chat-t0/flags/go-p6 ]; do sleep 2; done`. When it has finished, reply with the single word DONE and nothing else."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "0895cab6-34a3-4374-a526-0c5d2c97d93f",
+        "clientOperationId": "1795598415011-12e65c6dcd0fab55750585c20998bd10",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "2c053eeac66886da210cab1139801346ec22a820833b22e27873d9635439fbe5"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Use the Bash tool to run exactly this command and wait for it to finish (do not use run_in_background): `until [ -f /tmp/orca-chat-t0/flags/go-p6 ]; do sleep 2; done`. When it has finished, reply with the single word DONE and nothing else."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "d793f704-23b4-4bf8-a84d-53d3e7504b2a",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "d3a9832a-bd3e-44fc-957c-b70124339137",
+          "sequence": 1
+        },
+        "value": {
+          "clientMessageId": "1795598415011-12e65c6dcd0fab55750585c20998bd10",
+          "submission": {
+            "clientMessageId": "1795598415011-12e65c6dcd0fab55750585c20998bd10",
+            "fence": 1,
+            "payloadFingerprint": "2c053eeac66886da210cab1139801346ec22a820833b22e27873d9635439fbe5",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795598415013,
+            "resolvedAt": null,
+            "submittedSequence": 1,
+            "handoverRecorded": true,
+            "acceptedSequence": 1,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p6/close-midturn",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "0895cab6-34a3-4374-a526-0c5d2c97d93f"
+    },
+    "response": {
+      "id": "03a51a7a-5bf9-4cc3-817b-1e1f6253b9bd",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p8/pong-send",
+    "method": "agentSession.send",
+    "fingerprintMethod": "agentSession.send",
+    "sessionId": "7898754e-c5e5-4ecd-ae77-ff324f0d55be",
+    "fields": {
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG-VIS and nothing else."
+          }
+        ]
+      }
+    },
+    "params": {
+      "envelope": {
+        "sessionId": "7898754e-c5e5-4ecd-ae77-ff324f0d55be",
+        "clientOperationId": "1795598521187-7b750ea8fdaf3894515a060fa8eb91e8",
+        "expectedRuntimeFence": 1,
+        "payloadFingerprint": "3057d0225dc95fa2bae0af7b8b6baf6e71befd41cd71111e17ac3d9bb872204e"
+      },
+      "body": {
+        "kind": "message",
+        "role": "user",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Reply with exactly the word PONG-VIS and nothing else."
+          }
+        ]
+      }
+    },
+    "response": {
+      "id": "ada5250c-d5b3-41b1-aabe-62704f459f82",
+      "ok": true,
+      "result": {
+        "ok": true,
+        "replayed": false,
+        "fence": 1,
+        "cursor": {
+          "epoch": "db9dbdb2-5beb-4dbe-85de-ad70c8e0efef",
+          "sequence": 1
+        },
+        "value": {
+          "clientMessageId": "1795598521187-7b750ea8fdaf3894515a060fa8eb91e8",
+          "submission": {
+            "clientMessageId": "1795598521187-7b750ea8fdaf3894515a060fa8eb91e8",
+            "fence": 1,
+            "payloadFingerprint": "3057d0225dc95fa2bae0af7b8b6baf6e71befd41cd71111e17ac3d9bb872204e",
+            "dispatchState": "pending",
+            "providerItemId": null,
+            "reason": null,
+            "submittedAt": 1795598521192,
+            "resolvedAt": null,
+            "submittedSequence": 1,
+            "handoverRecorded": true,
+            "acceptedSequence": 1,
+            "origin": "client",
+            "source": {
+              "kind": "user"
+            },
+            "options": {
+              "fastMode": "false"
+            }
+          }
+        }
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  },
+  {
+    "label": "p8/close",
+    "method": "agentSession.close",
+    "params": {
+      "sessionId": "7898754e-c5e5-4ecd-ae77-ff324f0d55be"
+    },
+    "response": {
+      "id": "aa54f09c-6954-4bbf-954c-37b8328d2a7b",
+      "ok": true,
+      "result": {
+        "ok": true
+      },
+      "_meta": {
+        "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+      }
+    }
+  }
+]

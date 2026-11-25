@@ -1,0 +1,32 @@
+{
+  "id": "2d6cfbe6-8d01-4208-80ee-a57fe0e5aa41",
+  "ok": true,
+  "result": {
+    "agents": [
+      {
+        "orcaSessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+        "kind": "chat",
+        "agent": "claude",
+        "state": "blocked",
+        "worktreeId": "99c60c7b-83e5-44e5-970e-3d3714e59d93::/tmp/orca-feishu-spike/repo",
+        "workspace": "master",
+        "repo": "repo",
+        "hostId": "local",
+        "paneKey": "structured-agent-session-a11546c7-71b6-4225-81b9-270dfbbf740b:b4b246da-70d3-4f75-acb0-22ccab240e80",
+        "title": "Create t0-approved.txt via touch",
+        "lastAssistantMessage": null,
+        "updatedAt": 1795596614027
+      }
+    ],
+    "truncated": false,
+    "hostScope": {
+      "hostIds": [
+        "local"
+      ],
+      "omittedHostIds": []
+    }
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

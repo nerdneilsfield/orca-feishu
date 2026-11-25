@@ -1,0 +1,148 @@
+{
+  "id": "5985e48b-63b5-4470-8a66-162c331b2407",
+  "ok": true,
+  "result": {
+    "models": [
+      {
+        "id": "fable",
+        "label": "Fable",
+        "description": "Most capable for the hardest, longest-running tasks",
+        "isDefault": false,
+        "efforts": [
+          {
+            "value": "low",
+            "label": "Low"
+          },
+          {
+            "value": "medium",
+            "label": "Medium"
+          },
+          {
+            "value": "high",
+            "label": "High"
+          },
+          {
+            "value": "xhigh",
+            "label": "Extra high"
+          },
+          {
+            "value": "max",
+            "label": "Max"
+          }
+        ],
+        "chatEfforts": [
+          {
+            "value": "ultracode",
+            "label": "Ultracode"
+          }
+        ]
+      },
+      {
+        "id": "opus",
+        "label": "Opus",
+        "description": "Best for everyday, complex tasks",
+        "isDefault": false,
+        "efforts": [
+          {
+            "value": "low",
+            "label": "Low"
+          },
+          {
+            "value": "medium",
+            "label": "Medium"
+          },
+          {
+            "value": "high",
+            "label": "High"
+          },
+          {
+            "value": "xhigh",
+            "label": "Extra high"
+          },
+          {
+            "value": "max",
+            "label": "Max"
+          }
+        ],
+        "chatEfforts": [
+          {
+            "value": "ultracode",
+            "label": "Ultracode"
+          }
+        ]
+      },
+      {
+        "id": "sonnet",
+        "label": "Sonnet",
+        "description": "Efficient for routine tasks",
+        "isDefault": false,
+        "efforts": [
+          {
+            "value": "low",
+            "label": "Low"
+          },
+          {
+            "value": "medium",
+            "label": "Medium"
+          },
+          {
+            "value": "high",
+            "label": "High"
+          },
+          {
+            "value": "xhigh",
+            "label": "Extra high"
+          },
+          {
+            "value": "max",
+            "label": "Max"
+          }
+        ],
+        "chatEfforts": [
+          {
+            "value": "ultracode",
+            "label": "Ultracode"
+          }
+        ]
+      },
+      {
+        "id": "haiku",
+        "label": "Haiku",
+        "description": "Fastest for quick answers",
+        "isDefault": false,
+        "efforts": []
+      }
+    ],
+    "current": {
+      "fastMode": false,
+      "defaulted": [],
+      "interactionMode": "default",
+      "acceptedInputSources": {
+        "fastMode": "policy"
+      },
+      "permissionMode": "full-access"
+    },
+    "modelsKnown": false,
+    "canSwitchAccount": false,
+    "forkSupport": "supported",
+    "rewind": {
+      "supported": true
+    },
+    "conversationCommands": [
+      "clear",
+      "compact"
+    ],
+    "compactInstructions": true,
+    "acceptsImages": true,
+    "reportedThreadGoal": {
+      "current": null
+    },
+    "contextUsage": {
+      "current": {}
+    },
+    "sessionNeverStarted": false
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

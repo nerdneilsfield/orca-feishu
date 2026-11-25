@@ -1,0 +1,13 @@
+{
+  "id": "d95cdee3-a47f-4e29-be8e-d70c58c4bfbc",
+  "ok": true,
+  "result": {
+    "supported": true,
+    "seedOptions": {
+      "permissionMode": "full-access"
+    }
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

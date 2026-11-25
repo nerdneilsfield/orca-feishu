@@ -1,0 +1,211 @@
+{
+  "id": "b2ff9196-68fb-4bcb-abd7-dbb1a63d69b1",
+  "ok": true,
+  "result": {
+    "ok": true,
+    "page": {
+      "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+      "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+      "direction": "tail",
+      "items": [
+        {
+          "itemId": "orca:1795596608866-c7451dfa07f7c00bcb8baf2a717461bd",
+          "revision": 0,
+          "sequence": 2,
+          "observedAt": 1795596611751,
+          "body": {
+            "kind": "message",
+            "role": "user",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Use the Bash tool to run exactly this command in the current directory: `touch t0-approved.txt`. Do not use any other tool. After the command succeeds, reply with the single word DONE-A."
+              }
+            ],
+            "typedBy": {
+              "by": "agent"
+            }
+          },
+          "turnScope": {
+            "kind": "thread"
+          }
+        },
+        {
+          "itemId": "legacy:claude:87122ec3-a00d-480f-8abb-b60a818a2a1a:turn-lifecycle%3A9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e",
+          "revision": 2,
+          "body": {
+            "kind": "turn",
+            "turnId": "9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e",
+            "state": "running",
+            "userItemId": "claude:87122ec3-a00d-480f-8abb-b60a818a2a1a:9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e",
+            "startedAt": 1795596613498,
+            "requestedAt": 1795596611751,
+            "contextUsage": {
+              "used": {
+                "kind": "estimate",
+                "usage": {
+                  "inputTokens": 2,
+                  "cacheCreationInputTokens": 22367,
+                  "cacheReadInputTokens": 27789,
+                  "outputTokens": 16
+                },
+                "capturedAt": 1795596613898
+              }
+            }
+          },
+          "sequence": 3,
+          "observedAt": 1795596613498,
+          "turnScope": {
+            "kind": "thread"
+          }
+        },
+        {
+          "itemId": "orca:claude-tool%3A87122ec3-a00d-480f-8abb-b60a818a2a1a%3Atoolu_01Vet25A3UgW7fwJtxpcH7PB",
+          "revision": 1,
+          "body": {
+            "kind": "tool-call",
+            "name": "Bash",
+            "input": {
+              "command": "touch t0-approved.txt",
+              "description": "Create empty file t0-approved.txt"
+            },
+            "callId": "toolu_01Vet25A3UgW7fwJtxpcH7PB",
+            "state": "running"
+          },
+          "sequence": 5,
+          "observedAt": 1795596613898,
+          "turnScope": {
+            "kind": "turn",
+            "turnItemId": "legacy:claude:87122ec3-a00d-480f-8abb-b60a818a2a1a:turn-lifecycle%3A9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e"
+          }
+        },
+        {
+          "itemId": "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+          "revision": 1,
+          "body": {
+            "kind": "approval",
+            "title": "Allow Bash?",
+            "displayName": "Bash",
+            "toolName": "Bash",
+            "description": "Create empty file t0-approved.txt",
+            "blockedPath": "/tmp/orca-feishu-spike/repo/t0-approved.txt",
+            "detail": "{\n  \"command\": \"touch t0-approved.txt\",\n  \"description\": \"Create empty file t0-approved.txt\"\n}",
+            "options": [
+              {
+                "id": "allow",
+                "label": "Allow",
+                "intent": "allow_once"
+              },
+              {
+                "id": "allowForSession",
+                "label": "Allow for this session",
+                "intent": "allow_always"
+              },
+              {
+                "id": "deny",
+                "label": "Deny",
+                "intent": "reject_once"
+              }
+            ],
+            "resolution": {
+              "state": "pending",
+              "selectedOptionId": null,
+              "resolvedBy": null,
+              "resolvedAt": null
+            }
+          },
+          "sequence": 7,
+          "observedAt": 1795596614027,
+          "turnScope": {
+            "kind": "turn",
+            "turnItemId": "legacy:claude:87122ec3-a00d-480f-8abb-b60a818a2a1a:turn-lifecycle%3A9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e"
+          }
+        }
+      ],
+      "removedItemIds": [],
+      "submissions": [
+        {
+          "clientMessageId": "1795596608866-c7451dfa07f7c00bcb8baf2a717461bd",
+          "fence": 3,
+          "payloadFingerprint": "f326e9bb92c6b45c3eb117b48dc1a0e7b50261378155c9cf04860b50e316bfca",
+          "dispatchState": "accepted",
+          "providerItemId": "claude:87122ec3-a00d-480f-8abb-b60a818a2a1a:9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e",
+          "reason": null,
+          "submittedAt": 1795596608869,
+          "resolvedAt": 1795596613504,
+          "submittedSequence": 1,
+          "handoverRecorded": true,
+          "acceptedSequence": 1,
+          "origin": "client",
+          "source": {
+            "kind": "user"
+          },
+          "options": {
+            "fastMode": "false"
+          },
+          "handedOverAt": 1795596611751
+        }
+      ],
+      "window": {
+        "oldest": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 2
+        },
+        "newest": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 7
+        },
+        "nextCursor": {
+          "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+          "sequence": 2
+        }
+      },
+      "liveCursor": {
+        "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+        "sequence": 7
+      },
+      "hasOlder": false,
+      "hasNewer": false,
+      "latestTurn": {
+        "itemId": "legacy:claude:87122ec3-a00d-480f-8abb-b60a818a2a1a:turn-lifecycle%3A9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e",
+        "observedAt": 1795596613498,
+        "turn": {
+          "turnId": "9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e",
+          "state": "running",
+          "userItemId": "claude:87122ec3-a00d-480f-8abb-b60a818a2a1a:9a46c088-8d4e-4bde-a7e9-59dddfb4ea1e",
+          "startedAt": 1795596613498,
+          "requestedAt": 1795596611751,
+          "contextUsage": {
+            "used": {
+              "kind": "estimate",
+              "usage": {
+                "inputTokens": 2,
+                "cacheCreationInputTokens": 22367,
+                "cacheReadInputTokens": 27789,
+                "outputTokens": 16
+              },
+              "capturedAt": 1795596613898
+            }
+          }
+        }
+      },
+      "actionablePromptIds": [
+        "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c"
+      ],
+      "working": true,
+      "fence": 3,
+      "hostNow": 1795596614044,
+      "queuedMessages": [],
+      "queuePause": null,
+      "nextQueuedMessageId": null,
+      "backgroundTasks": null
+    },
+    "providerSession": {
+      "key": "session_id",
+      "id": "87122ec3-a00d-480f-8abb-b60a818a2a1a"
+    }
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

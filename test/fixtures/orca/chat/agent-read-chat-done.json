@@ -1,0 +1,27 @@
+{
+  "id": "03221e3f-cf38-4ea7-8d76-96a12ee32b4e",
+  "ok": true,
+  "result": {
+    "orcaSessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "kind": "chat",
+    "agent": "claude",
+    "source": "chat",
+    "entries": [
+      {
+        "kind": "message",
+        "role": "user",
+        "text": "Reply with exactly the word PONG1 and nothing else."
+      },
+      {
+        "kind": "message",
+        "role": "assistant",
+        "text": "PONG1"
+      }
+    ],
+    "limited": false,
+    "state": "done"
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

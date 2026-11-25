@@ -1,0 +1,12 @@
+{
+  "id": "ee792c99-2455-4c9d-9307-ee8a88a40e8a",
+  "ok": true,
+  "result": {
+    "orcaSessionId": "7898754e-c5e5-4ecd-ae77-ff324f0d55be",
+    "kind": "chat",
+    "places": []
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "id": "73274af7-3719-484e-9b2e-a48550047a6c",
+  "ok": false,
+  "error": {
+    "code": "method_not_supported",
+    "message": "Method agentSession.subscribeAvailability requires a streaming transport"
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

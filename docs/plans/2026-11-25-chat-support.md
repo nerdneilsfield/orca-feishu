@@ -1,6 +1,6 @@
 # 支持 Orca Chat 形态：设计与实施计划
 
-Plan readiness: ready（第二版，2026-11-25）。第一版（`061efe4`）经两位外部审阅，问题已并入，见文末“审阅处理”。T0 的实测结果可能修正个别细节，修正后写进 T0 的 Evidence 和对应章节再开工 T1。
+Plan readiness: ready（第二版，2026-11-25）。第一版（`061efe4`）经两位外部审阅，问题已并入，见文末“审阅处理”。T0 在真实 orcad 上的实测已完成，结论写进 T0 的 Evidence，并按实测修正了“事实依据”与“设计”里不符的章节；下一步 T1。
 
 ## 目标与范围
 
@@ -14,7 +14,7 @@ Authorization：implementation。
 
 ## 事实依据
 
-- 调研报告 `/tmp/orca-chat-research.md`（本机 Orca 1.4.268 实测），探测脚本 `/tmp/orca-chat-probe/`。
+- 调研报告 `/tmp/orca-chat-research.md`（本机 Orca 1.4.268 实测），探测脚本 `/tmp/orca-chat-probe/`，T0 的探测与录音在 `/tmp/orca-chat-t0/`（`p1`–`p8`、`rec/`）。
 - 两位审阅者对 Orca 源码（检出 1.4.214）的核对，本计划引用的源码位置均来自审阅意见，T0 在 1.4.268 上复核。
 
 ### RPC 传输
@@ -28,21 +28,23 @@ Authorization：implementation。
 
 - `send`、`cancel`、`respondToApproval`、`respondToQuestion` 带 `envelope: { sessionId, clientOperationId, expectedRuntimeFence, payloadFingerprint }`。`clientOperationId` 为 `<毫秒时间戳>-<32 位 hex>`；`payloadFingerprint` 为 `{method, sessionId, fields}` 递归排序键、丢弃 undefined 后的 JSON 的 sha256；审批与提问的 method 写成 `agentSession.respondTo:approval`、`agentSession.respondTo:question`。`expectedRuntimeFence` 在服务端被忽略（审阅者引 `agent-session-mutation-envelope.ts:66`），只需是正整数，不能用来防旧卡。
 - **`close` 不带 envelope**，参数严格为 `{ sessionId }`（`structured-agent-session-close-method.ts:19-23`）。
-- 结果有两层：外层 RPC 的 `ok`，以及外层成功时 `result` 里的 `{ ok: false, refusal: { code, details, message } }`（`structured-agent-session-mutation-admission.ts:88-99,218-226`）。已知拒绝码：`agent_session_operation_conflict`（`details.reason: "fingerprintMismatch"` 表示指纹算法不匹配）、`agent_session_item_revision_stale`、`agent_session_already_resolved`、`agent_session_identity_required`（`details.reason: "recordMissing"`，会话不存在）。取消成功时 `result` 带 `cancelled`。
+- 写操作的结果有两层：外层 RPC 的 `ok`，以及外层成功时内层 `result.value`；内层业务拒绝是 `{ ok: false, refusal: { code, details, message } }`（`structured-agent-session-mutation-admission.ts:88-99,218-226`）。T0 实测（1.4.268）：会话不存在时写操作是外层 `ok:true` + 内层 `refusal.code = "agent_session_ownership_unknown"`（`details.reason: "sessionNotAttached"`），已关闭、没有活的 owner 时同码、`reason: "noLiveOwner"`；读操作没有内层，是外层错误 `agent_session_identity_required`（`error.data.refusal.details.reason: "recordMissing"`）。其余已知码：`agent_session_operation_conflict`（`fingerprintMismatch` 指纹不匹配、`operationIdReused`、`operationIdInvalid`）、`agent_session_item_revision_stale`（`details.reason: "promptMoved"`）、`agent_session_already_resolved`（`promptAlreadyResolved`）、`agent_session_operation_invalid`（`promptGone`、`optionRejected`）。取消成功时 `result.value` 带 `cancelled`：对当前回合为 `true`，对不存在或已结束的回合、以及空闲时不带 `turnId`，一律 `cancelled:false`，不报错。
 - `cancel` 接受可选 `turnId`，只取消该回合（`structured-agent-session-params.ts:133-137`），`turnId` 进指纹的 fields。
-- `send` 在写入 journal 后就返回，`submission.dispatchState` 可能还是 `pending`（`structured-agent-session-send-compatibility.ts:36-45`），返回不代表回合已开始。
+- `send` 在写入 journal 后就返回，`submission.dispatchState` 可能还是 `pending`（`structured-agent-session-send-compatibility.ts:36-45`），返回不代表回合已开始。返回的 `result.value` 是 `{ submission }`（正常发出）或 `{ queued: { messageId, position, state } }`（回合进行中）。T0 实测：回合进行中不带 `delivery` 的 `send` 会被当成 steer 注入当前回合（消息成为当前回合里的用户条目），带 `delivery:"queue-if-active"` 才进 `queuedMessages` 等当前回合结束后另起一条；空闲时带不带都一样立刻发出。
 
 ### 读操作
 
-- `history({ sessionId, direction: "tail", limit })`：默认 `limit` 40，上限 200。返回 `working`、`queuedMessages`、`actionablePromptIds`、`latestTurn`、`items[]`。`latestTurn` 形如 `{ itemId, observedAt, turn: { turnId, state, … } }`（`agent-session-wire.ts:43-50`），`/clear` 后为 null。条目有 `itemId` 和 `revision`；子 agent 的条目带 `agentId`。
-- `currentRequests({ sessionId, version, cursor })`：把待处理请求的 JSON 按 24K UTF-16 单元分片。先用随机 uuid 取 `marker.version`，再带它循环读到 `nextCursor === null` 并拼接；中途列表变化会返回 `restart: true` 和新 `marker`，要用新 version 从头读（`agent-session-current-requests.ts:26,65-83`）。
+- `history({ sessionId, direction: "tail", limit })`：`limit` 1–200，`direction` 取 `tail`/`before`/`after`。响应是 `result.page`，含 `working`、`queuedMessages`、`actionablePromptIds`、`latestTurn`、`items[]`、`submissions`、`hasOlder`。`latestTurn` 形如 `{ itemId, observedAt, turn: { turnId, state, outcome, … } }`（`agent-session-wire.ts:43-50`），`/clear` 后为 null。条目有 `itemId`、`revision`、`turnScope`；子 agent 的条目带 `agentId`。
+- `turn.state` 取值是 `running`/`completed`/`interrupted`/`unverifiable`（`agent-session-journal-types.ts` 的 `AGENT_JOURNAL_TURN_LIFECYCLE_STATES`；T0 实测到前三个），`turn.outcome` 是 `success`/`failure`/`cancellation`/`superseded`（T0 实测到 `success`、`cancellation`）。没有 `failed` 这个状态——失败是 `completed` + `outcome:"failure"`；终态就是 `state !== "running"`。
+- 条目属于哪个回合看 `turnScope`：`turnScope.kind === "turn"` 且 `turnScope.turnItemId === latestTurn.itemId` 的条目属于该回合，用户消息一般是 `turnScope.kind === "thread"`。条目本身不带 `turnId`（只有 `turn` 条目的 `body.turnId`）；找某一回合的助手正文按 `turnItemId` 匹配。
+- `currentRequests({ sessionId, version, cursor })`：把待处理请求的 JSON 按 UTF-16 单元分片，T0 实测边界是 24576（第一片 `nextCursor` 为 24576，最后一片为 null）。先用随机 uuid 起步，第一次回 `restart:true` 和新 `marker`，再带 `marker.version` 循环读到 `nextCursor === null` 并拼接；中途列表变化或带旧 version 也会返回 `restart: true` 和新 `marker`，要用新 version 从头读（`agent-session-current-requests.ts:26,65-83`）。
 - 审批 item：`body.kind:"approval"`、`toolName`、`description`、`detail`、`options:[{id, label, intent}]`、`revision`。提问 item：`body.kind:"question"`、`questions[{id, question, multiSelect, options[{id, label}]}]`，应答 `answers:[{questionId, optionIds}]`。
-- `agentSession.availability`（`structured-agent-session-params.ts:245`）是无副作用的可用性查询；`history` 会拉起 structured session host，不适合当探测用。T0 确认 1.4.268 上 `availability` 的形状。
+- 1.4.268 没有 `agentSession.availability`（外层 `method_not_found`，T0 实测）；`agentSession.subscribeAvailability` 回 `method_not_supported`（需要流式传输）。无副作用的可用性探测改用 `agentSession.agents`（无参、只读；多一个键就 `invalid_argument`），按 1.4.268 实测返回注册的 agent 与能力。`history` 会拉起 structured session host，不适合当探测用。
 
 ### CLI
 
-- `agent launch --agent=<id> --surface chat --worktree=id:<id> --json` 返回 `outcome.kind:"structured"`、`outcome.sessionId`。请求的 agent 不支持 Chat 时可能报 `agent_launch_surface_unavailable`（`agent-launch-mode.ts:285`）。不带 `--prompt` 能否启动空 Chat 由 T0 确认。
-- `worktree ps --json` 的 Chat 行：`address:"orca_session_id:<id>"`、`orcaSessionId`、`state`、`agentType`、`conversationName`、`lastAssistantMessage`，运行中有 `structuredHostOwned:true`。隐藏 workspace 或 Chat 标签也会让行消失，所以行消失不等于会话关闭。
+- `agent launch --agent=<id> --surface chat --worktree=id:<id> --json` 返回 `outcome.kind:"structured"`、`outcome.sessionId`。**不带 `--prompt` 也能启动空 Chat**（T0 实测，退出码 0）。开不了 Chat 的 agent（如 claude-agent-teams、cline）报 `agent_launch_surface_unavailable`、退出码 1，创建任何东西之前就被拒（`agent-launch-mode.ts:285`）；agent 名不存在报 `invalid_argument`。只读的能力查询是 `agentSession.createSupport`，返回 `{supported, reason}`（claude/codex/opencode 为 true）。
+- `worktree ps --json` 的 Chat 行：`address:"orca_session_id:<id>"`、`orcaSessionId`、`state`、`agentType`、`conversationName`、`lastAssistantMessage`，运行中有 `structuredHostOwned:true`（取消之后 `interrupted:true`、没有 `structuredHostOwned`）。隐藏 workspace 或 Chat 标签会让行消失；T0 另测得：不带 `--prompt` 启动、还没发过消息的 Chat 也不在行里（20 秒内都没出现），发出第一条消息后才出现，而 `agent show <id>` 对它仍返回 `{kind:"chat", places:[]}`。所以行消失既可能是隐藏，也可能是刚建还没用。
 - `agent read <id> --json` 在 RPC 不可用时用来读文本历史。
 
 ## 设计
@@ -125,25 +127,25 @@ interface OrcaPort {
 }
 ```
 
-结果映射：外层 RPC 失败按 `kind` 映射（`unreachable` → `not_connected`，`incompatible` → `incompatible`，其余 → `unknown`，超时也是 `unknown`）；外层成功但内层拒绝时：`fingerprintMismatch` → `incompatible`，`agent_session_item_revision_stale` → `stale`，`agent_session_already_resolved` → `resolved`，`recordMissing` → `gone`，其他拒绝 → `rejected`。`sendChat` 的 `SendResult` 同样只有能证明没生效的才是确定失败，`unknown` 不重发。
+结果映射：外层 RPC 失败按 `kind` 映射（`unreachable` → `not_connected`，`incompatible` → `incompatible`，其余 → `unknown`，超时也是 `unknown`）；读操作的外层错误 `agent_session_identity_required`（`recordMissing`）→ `gone`；写操作内层拒绝：`fingerprintMismatch` → `incompatible`，`agent_session_item_revision_stale` → `stale`，`agent_session_already_resolved` → `resolved`，`agent_session_ownership_unknown`（`sessionNotAttached`、`noLiveOwner`）→ `gone`，其他拒绝 → `rejected`。`sendChat` 的 `SendResult` 同样只有能证明没生效的才是确定失败，`unknown` 不重发。
 
 **可用性**：
 
-- 启动时和之后每个成功的轮询周期，若当前不是 `available`，调一次 `agentSession.availability`（T0 确认后若不可用，改用对绑定会话的 `history`；没有绑定的 Chat 时不探测）。
+- 启动时和之后每个成功的轮询周期，若当前不是 `available`，调一次 `agentSession.agents`（无参、只读）：返回结果即 `available`，`method_not_found`/`invalid_argument` 等即 `incompatible`，连不上即 `unreachable`。
 - `unreachable` 是暂时的：下一个周期重探，恢复后自动变回 `available`。
 - `incompatible`（`method_not_found`、指纹不匹配、我们的参数被 `invalid_argument` 拒绝）保持到元数据里的 `runtimeId` 变化（`orcad` 换了版本或重启）再重探，避免对不兼容的运行时反复试写。
 - 不是 `available` 时，Chat 仍出现在选择卡上（数据来自 CLI 快照），可以选中、读 `/history`（回退 CLI 的 `agent read`）；发消息、审批、提问、取消、关闭回固定文案：`unreachable` 为“暂时连不上 Orca 的 Chat 接口，请稍后再试”，`incompatible` 为“当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作”。
 
 ### 回合与忙闲
 
-绑定目标是 Chat 时，每个成功的轮询周期调一次 `readChatTurn`。规则写在 `server/live-replies.ts`，与终端分支并列：
+绑定目标是 Chat 时，每个成功的轮询周期调一次 `readChatTurn`。规则写在 `server/live-replies.ts`，与终端分支并列。T0 实测的取值：等审批、等提问期间 `working` 为真、`latestTurn.turn.state` 仍是 `running`、`actionablePromptIds` 非空；普通工作期间 `working` 为真、`actionablePromptIds` 为空；两次轮询之间（上一条排队消息刚发出、新回合还没开）也可能 `working` 为真而 `latestTurn` 还是上一个回合。所以忙不忙看 `working`，等没等提示看 `actionablePromptIds`。
 
 - **已发出、未观察到**：`sendChat` 调用前记下当前 `turn?.turnId`（基线）和周期计数；之后第一次看到 `working` 为真、或 `turn.turnId` 与基线不同时清除。5 个成功周期仍没看到，就清除并记日志（与终端的兜底一致，防止永久忙）。确定没送达时撤销。
-- **忙**：`working` 为真，或存在“已发出、未观察到”，或本进程正在对它发送（与终端共用同一终端/会话的发送串行化），或 `actionablePromptIds` 非空。
-- **回合开始**：看到一个新的 `turn.turnId`，且它不是已结束的状态。开新回复卡。
-- **回合结束**：当前跟踪的回合 `turn.state` 变成终态（`completed`、`interrupted`、`failed` 等，T0 列全），或者 `turn.turnId` 变成了另一个值。前一种用本回合最后一段助手文本作最终正文；后一种说明两次轮询之间旧回合已结束，若 `items` 里还能找到旧回合的助手文本就用，找不到就封口为“已结束，正文请看 /history”。`interrupted` 标为“已取消”。然后发完成提醒，在 `finally` 里推进队列。每个 `turnId` 只结束一次（内存里记已结束的 `turnId`，与提醒去重键 `chat:<sessionId>:<turnId>` 一起防重复）。
+- **忙**：`working` 为真，或存在“已发出、未观察到”，或本进程正在对它发送（与终端共用同一终端/会话的发送串行化），或 `actionablePromptIds` 非空。等审批/等提问本来就让 `working` 为真，`actionablePromptIds` 只是额外保证提示还没结算时不推进队列。
+- **回合开始**：看到一个新的 `turn.turnId`，且 `turn.state` 仍是 `running`。开新回复卡。
+- **回合结束**：当前跟踪的回合 `turn.state` 变成 `!== "running"`（`completed`/`interrupted`/`unverifiable`；没有 `failed` 状态，失败是 `completed` + `outcome:"failure"`），或者 `turn.turnId` 变成了另一个值。前一种用本回合最后一段助手文本作最终正文，`outcome` 为 `cancellation` 标“已取消”、`failure` 标“失败”；后一种说明两次轮询之间旧回合已结束，若 `items` 里还能按 `turnScope.turnItemId === 旧 latestTurn.itemId` 找到旧回合的助手文本就用，找不到就封口为“已结束，正文请看 /history”。然后发完成提醒，在 `finally` 里推进队列。每个 `turnId` 只结束一次（内存里记已结束的 `turnId`，与提醒去重键 `chat:<sessionId>:<turnId>` 一起防重复）。
 - `turn` 变成 null（`/clear`）不算回合结束：若有回复卡还开着，封口为“会话已清空”，不发完成提醒，不推进队列。
-- **推进队列**：`!working && actionablePromptIds.length === 0 && 无“已发出、未观察到” && 未在发送`，在每个成功周期检查（与终端的节拍推进一致）。
+- **推进队列**：`!working && actionablePromptIds.length === 0 && 无“已发出、未观察到” && 未在发送`，在每个成功周期检查（与终端的节拍推进一致）。等提示期间 `working` 为真，队列自然不推进。
 
 回复卡显示本回合的助手文本（截到卡片上限）和最近 5 个工具调用的名称与状态，内容变化才更新，频率不超过每秒一次；回合进行中带一个“取消”按钮。
 
@@ -161,7 +163,7 @@ interface OrcaPort {
 ### 取消与忙时处置
 
 - 取消只通过回复卡上的“取消”按钮，不新增文字命令（终端里以 `/` 开头的未知文字仍按原样转发，行为不变）。按钮 value 用同样的短 token，映射到 `(sessionId, turnId)`；`cancelChat` 带这个 `turnId`，只取消这一回合。回合已结束时回“这一轮已经结束了”。
-- 忙时处置对 Chat：`queue` 用本进程的队列；`steer` 直接 `sendChat`（行为由 T0 确认后写进帮助文案）；`interrupt` 先对当前回合 `cancelChat`，等这个 `turnId` 进入终态（最多 3 个成功周期）再发，没等到就入队并提示，与终端一致。
+- 忙时处置对 Chat：`queue` 用本进程的队列；`steer` 直接 `sendChat`——T0 实测对运行中的回合直接 `send`（不带 `delivery`）Orca 就把它当 steer 注入当前回合，`delivery:"queue-if-active"` 才会排队另起一条；`interrupt` 先对当前回合 `cancelChat`（实测带 `turnId` 只取消该回合，成功返回 `cancelled:true`，回合变 `interrupted`/`outcome:"cancellation"`；对已结束或不存在的回合返回 `cancelled:false`），等这个 `turnId` 进入终态（最多 3 个成功周期）再发，没等到就入队并提示，与终端一致。
 
 ### 选择、启动、关闭、历史、状态
 
@@ -174,7 +176,9 @@ interface OrcaPort {
 
 ### 会话是否还在
 
-不以“快照里没有这一行”判定 Chat 消失（隐藏也会让行消失）。判定依据是 RPC：`readChatTurn` 返回 null（`recordMissing`）或写操作得到 `gone`。此时按“绑定丢失”处理：回复卡封口，审批/提问卡过期，清队列，解除绑定，回选择卡（Chat 没有 shell 可以留下，这一点与终端的“agent 离开”不同）。可用性不是 `available` 时不做判定，保留绑定。
+不以“快照里没有这一行”判定 Chat 消失（隐藏会让行消失，刚建还没发过消息也不会出现）。判定依据是 RPC：读操作外层错误 `agent_session_identity_required`（`recordMissing`）或写操作内层拒绝 `agent_session_ownership_unknown`（`sessionNotAttached`/`noLiveOwner`），两者都映射成 `gone`。此时按“绑定丢失”处理：回复卡封口，审批/提问卡过期，清队列，解除绑定，回选择卡（Chat 没有 shell 可以留下，这一点与终端的“agent 离开”不同）。可用性不是 `available` 时不做判定，保留绑定。
+
+T0 实测的一个限制：`close` 之后 journal 还在，`history`/`options`/`handoffStatus`/`conversationOutline` 仍返回旧内容，`cancel`/`setOption` 仍回 `ok`，只有 `respondTo*` 回 `noLiveOwner`；对已关闭的会话再 `send` 会把会话重新拉起（快照里也再次出现）。所以“关闭”只能靠写操作是否 `ownership_unknown` 判定，历史读得到不等于会话还在；只读可用时不要仅凭读操作解绑。
 
 启动时若绑定的是 Chat：可用时调 `readChatTurn` 核对，不存在就解绑；不可用时保留绑定，提示当前只读。
 
@@ -214,21 +218,32 @@ interface OrcaPort {
 
 ### T0：补齐未验证项
 
-Status: pending
+Status: done
 Acceptance: C0
-Targets: 不改仓库。脚本放 `/tmp/orca-chat-t0/`，可复用 `/tmp/orca-chat-probe/`（注意它跳过了心跳，但 `currentRequests` 只读了第一片）。
+Targets: 不改仓库。脚本与录音在 `/tmp/orca-chat-t0/`（`p1`–`p8` 的 `.mjs`、`rec/`、若干 `.log`）；夹具在 `test/fixtures/orca/chat/`。本机 Orca 1.4.268，运行时已就绪。
 
-- [ ] `agentSession.availability` 在 1.4.268 上的参数与返回。
-- [ ] `latestTurn.turn.state` 的全部取值；history 条目里是否带 `turnId`（用于找旧回合的正文）。
-- [ ] 提问与审批等待时 `working`、`actionablePromptIds`、CLI 快照 `state` 的取值。
-- [ ] 工作中直接 `send`（不带 `delivery`、带 `delivery: "queue-if-active"`）的行为。
-- [ ] 带 `turnId` 的 `cancel`：对当前回合、对已结束回合的结果。
-- [ ] 各拒绝码的真实形状：过期 revision、已处理 item、不存在的 sessionId、故意算错的指纹、`close` 误带 envelope。
-- [ ] `agent launch --surface chat` 不带 `--prompt` 能否启动；对不支持 Chat 的 agent 的报错。
-- [ ] 录制 T1 夹具：`history`、`currentRequests`（含一次多片，可用很长的 Bash 命令触发审批）、各写操作的成功与拒绝响应、`availability`。去掉家目录路径和 token。
-- [ ] 结论写进 Evidence，并修正上文对应章节。
+- [x] `agentSession.availability` 在 1.4.268 上的参数与返回。
+- [x] `latestTurn.turn.state` 的全部取值；history 条目里是否带 `turnId`（用于找旧回合的正文）。
+- [x] 提问与审批等待时 `working`、`actionablePromptIds`、CLI 快照 `state` 的取值。
+- [x] 工作中直接 `send`（不带 `delivery`、带 `delivery: "queue-if-active"`）的行为。
+- [x] 带 `turnId` 的 `cancel`：对当前回合、对已结束回合的结果。
+- [x] 各拒绝码的真实形状：过期 revision、已处理 item、不存在的 sessionId、故意算错的指纹、`close` 误带 envelope。
+- [x] `agent launch --surface chat` 不带 `--prompt` 能否启动；对不支持 Chat 的 agent 的报错。
+- [x] 录制 T1 夹具：`history`、`currentRequests`（含一次多片，用很长的 Bash 命令触发审批）、各写操作的成功与拒绝响应、无副作用的探测（`agentSession.agents`、`createSupport`；`availability` 在 1.4.268 上不存在）。去掉家目录路径和 token。
+- [x] 结论写进 Evidence，并修正上文对应章节。
 
-Evidence:
+Evidence（1.4.268 实测；每条给出录音标签，夹具见下）：
+
+1. **可用性**：`agentSession.availability` 不存在，`p1/availability-empty` 与 `availability-with-session` 都回外层 `method_not_found`（"Unknown method"）；`p1/subscribeAvailability` 回 `method_not_supported`。无副作用的探测是 `agentSession.agents`（`p1/agents-empty`，参数 `{}` 有效，多一个键即 `invalid_argument`）。另有一个只读查询 `agentSession.createSupport`（`p1/createSupport-*`）：claude/codex/opencode 为 `{supported:true, seedOptions:{permissionMode:"full-access"}}`，claude-agent-teams/cline/未知 agent 为 `{supported:false, reason:"agent"}`。**改动**：“事实依据 · 读操作”把 `availability` 换成 `agents`；“设计 · 可用性”的探测方式同步。
+2. **回合状态与条目归属**：`turn.state` 只有 `running`/`completed`/`interrupted`/`unverifiable`（Orca 源码 `AGENT_JOURNAL_TURN_LIFECYCLE_STATES`；实测到前三个），`turn.outcome` 有 `success`/`failure`/`cancellation`/`superseded`（实测到 `success`、`cancellation`）。没有 `failed` 状态。找某一回合的助手正文要按 `turnScope.turnItemId === latestTurn.itemId`（`history-turn-completed`、`history-many-turns`、`p4/final-history`），条目本身不带 `turnId`；用户消息一般是 `turnScope.kind:"thread"`。**改动**：“事实依据 · 读操作”和“设计 · 回合结束”。
+3. **等待时的取值**：等审批（`p3/approval-history`）与等提问（`p3/question-history`）都是 `working:true`、`latestTurn.turn.state:"running"`、`actionablePromptIds` 非空；CLI 快照 `state` 是 `blocked`（`p3/approval-ps`、`approval-agent-list`，等提问相同），不是 `waiting`。`history-between-turns` 与 `history-sent-turn-not-open` 说明：上一条消息刚发出、新回合还没开时也会 `working:true`、`latestTurn` 还是旧回合或 null。**改动**：“设计 · 回合与忙闲”补上取值并把忙闲/推进条件说清（`working` 覆盖等待，`actionablePromptIds` 只保证未结算不推进）。
+4. **进行中直接 send**：`p4/steer-send` 不带 `delivery` → 返回 `value.queued`，消息作为用户条目进了当前回合（`history-steered`）；`p4/queued-send` 带 `delivery:"queue-if-active"` → 进 `queuedMessages` 等下一轮（`history-queued-message`）；空闲时两者立刻发出（`p4/idle-queued-send`）。**改动**：“事实依据 · 写操作”和“设计 · 忙时处置”。
+5. **cancel 带 turnId**：`p2/cancel-current-turn` → `cancelled:true`，回合变 `interrupted`／`outcome:"cancellation"`；`p2/cancel-unknown-turn`、`cancel-finished-turn`、`cancel-idle-no-turn-id` 一律 `ok:true` + `cancelled:false`，不报错；`p2/cancel-wrong-fingerprint` → 内层 `agent_session_operation_conflict`/`fingerprintMismatch`；`p2/cancel-replay-same-operation` → `replayed:true`。**改动**：“事实依据 · 写操作”“设计 · 忙时处置”。
+6. **拒绝码**：过期 revision `p3/approval-respond-stale-revision-ahead` → `agent_session_item_revision_stale`/`promptMoved`；已处理 item `p3/approval-respond-already-resolved` → `agent_session_already_resolved`/`promptAlreadyResolved`；不存在的 sessionId——读是外层 `agent_session_identity_required`/`recordMissing`（`p1/missing-history` 等），写是内层 `agent_session_ownership_unknown`/`sessionNotAttached`（`p1/missing-send` 等）；指纹错 `p1/invalid-send-op-id-format`、`p2/cancel-wrong-fingerprint` → `agent_session_operation_conflict`/`fingerprintMismatch`；未知 item/option → `agent_session_operation_invalid`（`promptGone`/`optionRejected`）；`close` 误带 envelope `p1/invalid-close-with-envelope` → `invalid_argument`（"Unrecognized key: envelope"）。**改动**：“事实依据 · 写操作”把读、写两条路径的码分开；“设计 · 结果映射”补 `sessionNotAttached`/`noLiveOwner` → `gone`。
+7. **启动**：`p2/launch-no-prompt`、`p7/launch-no-prompt` 不带 `--prompt` 都能开出空 Chat（退出码 0，`outcome.kind:"structured"`）；`p5/launch-chat-claude-agent-teams`、`launch-chat-cline` 报 `agent_launch_surface_unavailable`（退出码 1）；`p5/launch-chat-no-such-agent` 报 `invalid_argument`。`p7` 还测得：不带 `--prompt` 的空 Chat 在 20 秒内都不出现在 `worktree ps`/`agent list`，发出第一条消息后才出现（`p8/ps-first-seen`）；`p8/agent-show-fresh` 对它有 `places:[]`。**改动**：“事实依据 · CLI”两条。
+8. **夹具**：`test/fixtures/orca/chat/` 共 58 个 JSON，来自上面录音（生成脚本 `/tmp/orca-chat-t0/gen*.mjs`，已断言不含家目录、用户名、主机名与 token）。分类：CLI 启动与快照 22 个（`launch-chat-*`、`launch-without-surface`、`ps-*`、`agent-list-*`、`agent-read-chat-*`、`agent-show-chat-*`）；history 14 个（`history-*`，含空、进行中、完成、取消、`/clear`、审批等待、提问等待、steer、排队、两回合之间、多回合、已关闭、工具调用失败）；`currentRequests` 9 个（含分片、restart、旧 version、无请求、detail 截断）；其余 13 个 `rpc-*.json`：`rpc-writes.json`（76 次写操作的请求与响应）、`rpc-fingerprints.json`（40 个被服务端核对过的指纹）、`rpc-edge-calls.json`（会话不存在/已关闭/参数不合法）、`rpc-transport-errors.json`（7 种传输层错误）、`rpc-agents`、`rpc-options`、`rpc-handoff-status`、`rpc-conversation-outline`、`rpc-create-support*`、错误码单响应。
+
+**未观测到**：`turn.state` 的 `unverifiable`、`outcome` 的 `failure`/`superseded`。设计按“终态 = `state !== "running"`、原因看 `outcome`”处理，不依赖某个具体终态。
 
 ### T1：RPC 传输与 Chat 读写
 
@@ -304,4 +319,4 @@ Evidence:
 
 ## 进度与交接
 
-设计第二版完成。下一步 T0。
+设计第二版完成；T0 实测完成（结论见 T0 的 Evidence），相关章节已按 1.4.268 的真实行为修正。下一步 T1。

@@ -1,0 +1,17 @@
+{
+  "id": "5a884c96-1cf5-48c6-a892-c48f2caf00ee",
+  "ok": true,
+  "result": {
+    "agents": [],
+    "truncated": false,
+    "hostScope": {
+      "hostIds": [
+        "local"
+      ],
+      "omittedHostIds": []
+    }
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

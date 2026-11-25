@@ -1,0 +1,96 @@
+{
+  "id": "05b3a10b-e987-441e-a494-5274ad7e5ec2",
+  "ok": true,
+  "result": {
+    "ok": true,
+    "page": {
+      "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+      "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+      "direction": "tail",
+      "items": [
+        {
+          "itemId": "orca:1795596019982-55c3b2048aaadffa6613b126ed8d66ab",
+          "revision": 0,
+          "sequence": 2,
+          "observedAt": 1795596020336,
+          "body": {
+            "kind": "message",
+            "role": "user",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Reply with exactly the word PONG1 and nothing else."
+              }
+            ],
+            "typedBy": {
+              "by": "agent"
+            }
+          },
+          "turnScope": {
+            "kind": "thread"
+          }
+        }
+      ],
+      "removedItemIds": [],
+      "submissions": [
+        {
+          "clientMessageId": "1795596019982-55c3b2048aaadffa6613b126ed8d66ab",
+          "fence": 1,
+          "payloadFingerprint": "1728fcd48c4d973a58229fe1c81b6e245ade42783fc88964410cf3a9d40ec065",
+          "dispatchState": "pending",
+          "providerItemId": null,
+          "reason": null,
+          "submittedAt": 1795596019988,
+          "resolvedAt": null,
+          "submittedSequence": 1,
+          "handoverRecorded": true,
+          "acceptedSequence": 1,
+          "origin": "client",
+          "source": {
+            "kind": "user"
+          },
+          "options": {
+            "fastMode": "false"
+          },
+          "handedOverAt": 1795596020336
+        }
+      ],
+      "window": {
+        "oldest": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 2
+        },
+        "newest": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 2
+        },
+        "nextCursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 2
+        }
+      },
+      "liveCursor": {
+        "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+        "sequence": 2
+      },
+      "hasOlder": false,
+      "hasNewer": false,
+      "latestTurn": null,
+      "actionablePromptIds": [],
+      "working": true,
+      "fence": 1,
+      "hostNow": 1795596020378,
+      "queuedMessages": [],
+      "queuePause": null,
+      "nextQueuedMessageId": null,
+      "backgroundTasks": null
+    },
+    "providerSession": {
+      "key": "session_id",
+      "id": "e3ef2db4-4b78-406e-bc2a-a3bf6821552d"
+    }
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

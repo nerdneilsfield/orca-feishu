@@ -1,0 +1,21 @@
+{
+  "id": "3f183a74-93a0-4df1-b9fe-791d6837bbab",
+  "ok": true,
+  "result": {
+    "marker": {
+      "contract": "agent-session.current-requests.v1",
+      "sessionId": "a11546c7-71b6-4225-81b9-270dfbbf740b",
+      "epoch": "dc36a376-3d91-41e1-b13a-b429a13ccfa9",
+      "publisher": "af801b5b-d2bc-42b2-b09e-2cea998faa2d",
+      "revision": 1,
+      "owner": "af801b5b-d2bc-42b2-b09e-2cea998faa2d:3",
+      "version": "a24d1e70-90c4-4958-8d12-09d07dd7e376"
+    },
+    "json": "",
+    "nextCursor": 0,
+    "restart": true
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

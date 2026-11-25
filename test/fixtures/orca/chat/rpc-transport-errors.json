@@ -1,0 +1,58 @@
+[
+  {
+    "label": "p6/oversized-frame",
+    "request": "frame of 1100472 bytes to agentSession.send",
+    "responseLines": [
+      "{\"id\":\"unknown\",\"ok\":false,\"error\":{\"code\":\"request_too_large\",\"message\":\"RPC request exceeds the maximum size\"},\"_meta\":{\"runtimeId\":\"78600b17-8150-401d-98ac-db0ce6e90e89\"}}"
+    ],
+    "ended": "peer"
+  },
+  {
+    "label": "p6/not-json",
+    "request": "不是 JSON 的一行",
+    "responseLines": [
+      "{\"id\":\"unknown\",\"ok\":false,\"error\":{\"code\":\"bad_request\",\"message\":\"Invalid JSON request\"},\"_meta\":{\"runtimeId\":\"78600b17-8150-401d-98ac-db0ce6e90e89\"}}"
+    ],
+    "ended": "idle"
+  },
+  {
+    "label": "p6/no-id",
+    "request": "JSON 对象，没有 id",
+    "responseLines": [
+      "{\"id\":\"unknown\",\"ok\":false,\"error\":{\"code\":\"bad_request\",\"message\":\"Missing request id\"},\"_meta\":{\"runtimeId\":\"78600b17-8150-401d-98ac-db0ce6e90e89\"}}"
+    ],
+    "ended": "idle"
+  },
+  {
+    "label": "p6/empty-id",
+    "request": "id 是空字符串",
+    "responseLines": [
+      "{\"id\":\"unknown\",\"ok\":false,\"error\":{\"code\":\"bad_request\",\"message\":\"Missing request id\"},\"_meta\":{\"runtimeId\":\"78600b17-8150-401d-98ac-db0ce6e90e89\"}}"
+    ],
+    "ended": "idle"
+  },
+  {
+    "label": "p6/no-method",
+    "request": "有 id 和令牌字段，没有 method",
+    "responseLines": [
+      "{\"id\":\"probe-1\",\"ok\":false,\"error\":{\"code\":\"bad_request\",\"message\":\"Missing RPC method\"},\"_meta\":{\"runtimeId\":\"78600b17-8150-401d-98ac-db0ce6e90e89\"}}"
+    ],
+    "ended": "idle"
+  },
+  {
+    "label": "p6/no-token",
+    "request": "有 id 和 method，没有令牌字段",
+    "responseLines": [
+      "{\"id\":\"probe-2\",\"ok\":false,\"error\":{\"code\":\"unauthorized\",\"message\":\"Missing auth token\"},\"_meta\":{\"runtimeId\":\"78600b17-8150-401d-98ac-db0ce6e90e89\"}}"
+    ],
+    "ended": "idle"
+  },
+  {
+    "label": "p6/wrong-token",
+    "request": "令牌不对",
+    "responseLines": [
+      "{\"id\":\"probe-3\",\"ok\":false,\"error\":{\"code\":\"unauthorized\",\"message\":\"Invalid auth token\"},\"_meta\":{\"runtimeId\":\"78600b17-8150-401d-98ac-db0ce6e90e89\"}}"
+    ],
+    "ended": "idle"
+  }
+]

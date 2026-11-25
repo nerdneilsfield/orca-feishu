@@ -1,0 +1,25 @@
+{
+  "id": "78d8d503-8750-4f6b-bf0d-02aed6016794",
+  "ok": true,
+  "result": {
+    "sessionId": "63f7cc96-c6fc-48a3-bfad-559178e8da30",
+    "humanMessagesOnly": true,
+    "cursor": {
+      "epoch": "bdf009d4-5bd8-42d9-9ceb-edf934895c3f",
+      "sequence": 10
+    },
+    "entries": [
+      {
+        "itemId": "orca:1795598400968-e91e389e3d8d6c51a1a0dd3d6025e1cd",
+        "sequence": 2,
+        "preview": "Reply with exactly the word PONG-CLOSED and nothing else.",
+        "imageCount": 0,
+        "reply": "PONG-CLOSED"
+      }
+    ],
+    "omittedEntries": 0
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

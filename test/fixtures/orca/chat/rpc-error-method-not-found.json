@@ -1,0 +1,11 @@
+{
+  "id": "96d7c3f2-afb6-43f7-bd82-58f30025ebdc",
+  "ok": false,
+  "error": {
+    "code": "method_not_found",
+    "message": "Unknown method: agentSession.availability"
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

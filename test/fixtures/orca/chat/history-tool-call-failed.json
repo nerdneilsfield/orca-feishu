@@ -1,0 +1,472 @@
+{
+  "id": "e18231ad-8e11-443d-b043-92bc0f3394b2",
+  "ok": true,
+  "result": {
+    "ok": true,
+    "page": {
+      "sessionId": "e2489cca-23ef-4505-8c3f-212404b8beb8",
+      "epoch": "127e9800-8249-4bff-ab42-f73b90a5bdd5",
+      "direction": "tail",
+      "items": [
+        {
+          "itemId": "orca:1795598162257-0a1a36bc535e54403dcf9fa5e11cdace",
+          "revision": 0,
+          "sequence": 2,
+          "observedAt": 1795598162986,
+          "body": {
+            "kind": "message",
+            "role": "user",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Reply with exactly the word PONG0 and nothing else."
+              }
+            ],
+            "typedBy": {
+              "by": "agent"
+            }
+          },
+          "turnScope": {
+            "kind": "thread"
+          }
+        },
+        {
+          "itemId": "legacy:claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:turn-lifecycle%3A5113ee79-d7e0-461d-b672-33ea9b8531d4",
+          "revision": 6,
+          "body": {
+            "kind": "turn",
+            "contextUsage": {
+              "used": {
+                "kind": "report",
+                "model": "claude-sonnet-5-5",
+                "usedTokens": 50280,
+                "windowTokens": 400000,
+                "percentage": 13,
+                "autoCompactAtTokens": 367000,
+                "categories": [
+                  {
+                    "name": "System prompt",
+                    "tokens": 2780
+                  },
+                  {
+                    "name": "System tools",
+                    "tokens": 14898
+                  },
+                  {
+                    "name": "MCP server instructions",
+                    "tokens": 1124
+                  },
+                  {
+                    "name": "MCP tools (deferred)",
+                    "tokens": 39580,
+                    "deferred": true
+                  },
+                  {
+                    "name": "System tools (deferred)",
+                    "tokens": 28032,
+                    "deferred": true
+                  },
+                  {
+                    "name": "Custom agents",
+                    "tokens": 402
+                  },
+                  {
+                    "name": "Memory files",
+                    "tokens": 3743
+                  },
+                  {
+                    "name": "Skills",
+                    "tokens": 9954
+                  },
+                  {
+                    "name": "Messages",
+                    "tokens": 17379
+                  },
+                  {
+                    "name": "Autocompact buffer",
+                    "tokens": 33000
+                  },
+                  {
+                    "name": "Free space",
+                    "tokens": 316720
+                  }
+                ],
+                "capturedAt": 1795598167493
+              },
+              "window": {
+                "tokens": 400000,
+                "capturedAt": 1795598167493
+              }
+            },
+            "turnId": "5113ee79-d7e0-461d-b672-33ea9b8531d4",
+            "state": "completed",
+            "outcome": "success",
+            "userItemId": "claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:5113ee79-d7e0-461d-b672-33ea9b8531d4",
+            "startedAt": 1795598165746,
+            "requestedAt": 1795598162986,
+            "completedAt": 1795598166787,
+            "durationMs": 3709
+          },
+          "sequence": 3,
+          "observedAt": 1795598165746,
+          "turnScope": {
+            "kind": "thread"
+          }
+        },
+        {
+          "itemId": "claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:block%3Amsg_011ChPPmtMc7VM9fJDUCpYNu%3A0",
+          "revision": 2,
+          "body": {
+            "kind": "message",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "PONG0"
+              }
+            ]
+          },
+          "sequence": 5,
+          "observedAt": 1795598165775,
+          "turnScope": {
+            "kind": "turn",
+            "turnItemId": "legacy:claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:turn-lifecycle%3A5113ee79-d7e0-461d-b672-33ea9b8531d4"
+          }
+        },
+        {
+          "itemId": "orca:1795598166905-4bd84c03baeb7848a088c30efd46c3de",
+          "revision": 0,
+          "sequence": 11,
+          "observedAt": 1795598166967,
+          "body": {
+            "kind": "message",
+            "role": "user",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "Use the Bash tool to run exactly `sleep 50`. Do not use run_in_background: wait for it to finish. When it has finished, reply with the single word DONE-A and nothing else."
+              }
+            ],
+            "typedBy": {
+              "by": "agent"
+            }
+          },
+          "turnScope": {
+            "kind": "thread"
+          }
+        },
+        {
+          "itemId": "legacy:claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:turn-lifecycle%3A1fca5398-4488-4787-9f68-146dbd42adb9",
+          "revision": 5,
+          "body": {
+            "kind": "turn",
+            "contextUsage": {
+              "used": {
+                "kind": "report",
+                "model": "claude-sonnet-5-5",
+                "usedTokens": 54623,
+                "windowTokens": 400000,
+                "percentage": 14,
+                "autoCompactAtTokens": 367000,
+                "categories": [
+                  {
+                    "name": "System prompt",
+                    "tokens": 2780
+                  },
+                  {
+                    "name": "System tools",
+                    "tokens": 14898
+                  },
+                  {
+                    "name": "MCP server instructions",
+                    "tokens": 1124
+                  },
+                  {
+                    "name": "MCP tools (deferred)",
+                    "tokens": 39580,
+                    "deferred": true
+                  },
+                  {
+                    "name": "System tools (deferred)",
+                    "tokens": 28032,
+                    "deferred": true
+                  },
+                  {
+                    "name": "Custom agents",
+                    "tokens": 402
+                  },
+                  {
+                    "name": "Memory files",
+                    "tokens": 3743
+                  },
+                  {
+                    "name": "Skills",
+                    "tokens": 9954
+                  },
+                  {
+                    "name": "Messages",
+                    "tokens": 21722
+                  },
+                  {
+                    "name": "Autocompact buffer",
+                    "tokens": 33000
+                  },
+                  {
+                    "name": "Free space",
+                    "tokens": 312377
+                  }
+                ],
+                "capturedAt": 1795598173622
+              },
+              "window": {
+                "tokens": 400000,
+                "capturedAt": 1795598173622
+              }
+            },
+            "turnId": "1fca5398-4488-4787-9f68-146dbd42adb9",
+            "state": "completed",
+            "outcome": "success",
+            "userItemId": "claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:1fca5398-4488-4787-9f68-146dbd42adb9",
+            "startedAt": 1795598170250,
+            "requestedAt": 1795598166967,
+            "completedAt": 1795598173584,
+            "durationMs": 6054
+          },
+          "sequence": 14,
+          "observedAt": 1795598170250,
+          "turnScope": {
+            "kind": "thread"
+          }
+        },
+        {
+          "itemId": "orca:claude-tool%3A2ec4980f-03f5-4d6d-8311-d7a4028b13a8%3Atoolu_018zmydoNxdNa78Xez874aH9",
+          "revision": 2,
+          "body": {
+            "kind": "tool-call",
+            "name": "Bash",
+            "input": {
+              "command": "sleep 50",
+              "description": "Wait 50 seconds",
+              "timeout": 120000
+            },
+            "callId": "toolu_018zmydoNxdNa78Xez874aH9",
+            "state": "failed",
+            "output": {
+              "head": "<tool_use_error>Blocked: standalone sleep 50. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.</tool_use_error>",
+              "byteLength": 279,
+              "digest": "56f15efcc47d79a55c8e5a580f07daa2e7639020bf44021228707a9f455d62de",
+              "truncated": false
+            }
+          },
+          "sequence": 16,
+          "observedAt": 1795598170620,
+          "turnScope": {
+            "kind": "turn",
+            "turnItemId": "legacy:claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:turn-lifecycle%3A1fca5398-4488-4787-9f68-146dbd42adb9"
+          }
+        },
+        {
+          "itemId": "claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:block%3Amsg_011ChPPnPjwzMX4NY8HKJCGT%3A0",
+          "revision": 2,
+          "body": {
+            "kind": "message",
+            "role": "reasoning",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "The tool blocked that call, and the user had asked me not to use run_in_background, so I won't try to get around the block. I need to report it plainly. The task isn't finished, so I shouldn't reply with DONE-A.\n\n"
+              }
+            ],
+            "state": "completed",
+            "completedAt": 1795598172685
+          },
+          "sequence": 19,
+          "observedAt": 1795598171431,
+          "turnScope": {
+            "kind": "turn",
+            "turnItemId": "legacy:claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:turn-lifecycle%3A1fca5398-4488-4787-9f68-146dbd42adb9"
+          }
+        },
+        {
+          "itemId": "claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:block%3Amsg_011ChPPnPjwzMX4NY8HKJCGT%3A1",
+          "revision": 2,
+          "body": {
+            "kind": "message",
+            "role": "assistant",
+            "blocks": [
+              {
+                "type": "text",
+                "text": "`sleep 50` 没有执行。Bash 工具拦截了单独的 `sleep` 命令，要求改用 Monitor 的 until 循环或 `run_in_background`。你要求不用后台运行，所以我没有绕过这个限制，也就没有输出 DONE-A。"
+              }
+            ]
+          },
+          "sequence": 22,
+          "observedAt": 1795598172708,
+          "turnScope": {
+            "kind": "turn",
+            "turnItemId": "legacy:claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:turn-lifecycle%3A1fca5398-4488-4787-9f68-146dbd42adb9"
+          }
+        }
+      ],
+      "removedItemIds": [],
+      "submissions": [
+        {
+          "clientMessageId": "1795598162257-0a1a36bc535e54403dcf9fa5e11cdace",
+          "fence": 1,
+          "payloadFingerprint": "ef23cfa46a2355eabe2ece0cbc2ba90dfc4c7509f789d42d4559d5af88596fd0",
+          "dispatchState": "accepted",
+          "providerItemId": "claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:5113ee79-d7e0-461d-b672-33ea9b8531d4",
+          "reason": null,
+          "submittedAt": 1795598162259,
+          "resolvedAt": 1795598165760,
+          "submittedSequence": 1,
+          "handoverRecorded": true,
+          "acceptedSequence": 1,
+          "origin": "client",
+          "source": {
+            "kind": "user"
+          },
+          "options": {
+            "fastMode": "false"
+          },
+          "handedOverAt": 1795598162986
+        },
+        {
+          "clientMessageId": "1795598166905-4bd84c03baeb7848a088c30efd46c3de",
+          "fence": 1,
+          "payloadFingerprint": "148d92283f9c4fb22b7cf83cf045b829b742327dcabe0875d5d8bdd28a7982b0",
+          "dispatchState": "accepted",
+          "providerItemId": "claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:1fca5398-4488-4787-9f68-146dbd42adb9",
+          "reason": null,
+          "submittedAt": 1795598166909,
+          "resolvedAt": 1795598170259,
+          "submittedSequence": 10,
+          "handoverRecorded": true,
+          "acceptedSequence": 10,
+          "origin": "client",
+          "source": {
+            "kind": "user"
+          },
+          "options": {
+            "model": "claude-sonnet-5-5",
+            "effort": "medium",
+            "fastMode": "false"
+          },
+          "handedOverAt": 1795598166967
+        }
+      ],
+      "window": {
+        "oldest": {
+          "epoch": "127e9800-8249-4bff-ab42-f73b90a5bdd5",
+          "sequence": 2
+        },
+        "newest": {
+          "epoch": "127e9800-8249-4bff-ab42-f73b90a5bdd5",
+          "sequence": 22
+        },
+        "nextCursor": {
+          "epoch": "127e9800-8249-4bff-ab42-f73b90a5bdd5",
+          "sequence": 2
+        }
+      },
+      "liveCursor": {
+        "epoch": "127e9800-8249-4bff-ab42-f73b90a5bdd5",
+        "sequence": 25
+      },
+      "hasOlder": false,
+      "hasNewer": false,
+      "latestTurn": {
+        "itemId": "legacy:claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:turn-lifecycle%3A1fca5398-4488-4787-9f68-146dbd42adb9",
+        "observedAt": 1795598170250,
+        "turn": {
+          "contextUsage": {
+            "used": {
+              "kind": "report",
+              "model": "claude-sonnet-5-5",
+              "usedTokens": 54623,
+              "windowTokens": 400000,
+              "percentage": 14,
+              "autoCompactAtTokens": 367000,
+              "categories": [
+                {
+                  "name": "System prompt",
+                  "tokens": 2780
+                },
+                {
+                  "name": "System tools",
+                  "tokens": 14898
+                },
+                {
+                  "name": "MCP server instructions",
+                  "tokens": 1124
+                },
+                {
+                  "name": "MCP tools (deferred)",
+                  "tokens": 39580,
+                  "deferred": true
+                },
+                {
+                  "name": "System tools (deferred)",
+                  "tokens": 28032,
+                  "deferred": true
+                },
+                {
+                  "name": "Custom agents",
+                  "tokens": 402
+                },
+                {
+                  "name": "Memory files",
+                  "tokens": 3743
+                },
+                {
+                  "name": "Skills",
+                  "tokens": 9954
+                },
+                {
+                  "name": "Messages",
+                  "tokens": 21722
+                },
+                {
+                  "name": "Autocompact buffer",
+                  "tokens": 33000
+                },
+                {
+                  "name": "Free space",
+                  "tokens": 312377
+                }
+              ],
+              "capturedAt": 1795598173622
+            },
+            "window": {
+              "tokens": 400000,
+              "capturedAt": 1795598173622
+            }
+          },
+          "turnId": "1fca5398-4488-4787-9f68-146dbd42adb9",
+          "state": "completed",
+          "outcome": "success",
+          "userItemId": "claude:2ec4980f-03f5-4d6d-8311-d7a4028b13a8:1fca5398-4488-4787-9f68-146dbd42adb9",
+          "startedAt": 1795598170250,
+          "requestedAt": 1795598166967,
+          "completedAt": 1795598173584,
+          "durationMs": 6054
+        }
+      },
+      "actionablePromptIds": [],
+      "working": false,
+      "fence": 2,
+      "hostNow": 1795598798351,
+      "queuedMessages": [],
+      "queuePause": null,
+      "nextQueuedMessageId": null,
+      "backgroundTasks": null
+    },
+    "providerSession": {
+      "key": "session_id",
+      "id": "2ec4980f-03f5-4d6d-8311-d7a4028b13a8"
+    }
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

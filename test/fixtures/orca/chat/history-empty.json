@@ -1,0 +1,41 @@
+{
+  "id": "d4a2bce3-f496-40b0-9ca8-59f8b0d0663f",
+  "ok": true,
+  "result": {
+    "ok": true,
+    "page": {
+      "sessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+      "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+      "direction": "tail",
+      "items": [],
+      "removedItemIds": [],
+      "submissions": [],
+      "window": {
+        "oldest": null,
+        "newest": null,
+        "nextCursor": {
+          "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+          "sequence": 0
+        }
+      },
+      "liveCursor": {
+        "epoch": "e8f91548-8a19-4ae2-b0d6-4dbce6478f43",
+        "sequence": 0
+      },
+      "hasOlder": false,
+      "hasNewer": false,
+      "latestTurn": null,
+      "actionablePromptIds": [],
+      "working": false,
+      "fence": 1,
+      "hostNow": 1795596019962,
+      "queuedMessages": [],
+      "queuePause": null,
+      "nextQueuedMessageId": null,
+      "backgroundTasks": null
+    }
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

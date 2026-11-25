@@ -1,0 +1,15 @@
+{
+  "id": "7f3a9f7e-961b-47c8-9a7d-12080fb7d2f4",
+  "ok": true,
+  "result": {
+    "orcaSessionId": "9dac9f41-5b44-4ad8-b5e5-898f3ea29657",
+    "kind": "chat",
+    "agent": "claude",
+    "source": "chat",
+    "entries": [],
+    "limited": false
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

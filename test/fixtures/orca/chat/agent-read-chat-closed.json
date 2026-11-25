@@ -1,0 +1,27 @@
+{
+  "id": "8883f7f8-0754-4a6a-9e79-7eb7c8dcf12d",
+  "ok": true,
+  "result": {
+    "orcaSessionId": "7898754e-c5e5-4ecd-ae77-ff324f0d55be",
+    "kind": "chat",
+    "agent": "claude",
+    "source": "chat",
+    "entries": [
+      {
+        "kind": "message",
+        "role": "user",
+        "text": "Reply with exactly the word PONG-VIS and nothing else."
+      },
+      {
+        "kind": "message",
+        "role": "assistant",
+        "text": "PONG-VIS"
+      }
+    ],
+    "limited": false,
+    "state": "done"
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

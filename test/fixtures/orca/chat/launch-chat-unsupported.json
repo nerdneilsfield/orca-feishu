@@ -1,0 +1,11 @@
+{
+  "id": "0bdcc479-f7cd-4211-950e-8dad1394e331",
+  "ok": false,
+  "error": {
+    "code": "agent_launch_surface_unavailable",
+    "message": "claude-agent-teams can't open as a chat here because this agent has no structured session. Start it in a terminal instead."
+  },
+  "_meta": {
+    "runtimeId": "78600b17-8150-401d-98ac-db0ce6e90e89"
+  }
+}

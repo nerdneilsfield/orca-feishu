@@ -153,6 +153,9 @@ node_modules/
 .cw/meter.jsonl
 package-lock.json
 
+# build output
+dist/
+
 # do not commit coutwerweight 
 .cw/
 .superpowers/

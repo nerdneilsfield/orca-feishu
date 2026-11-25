@@ -1,0 +1,50 @@
+# Publish @nerdneilsfield/orca-feishu to npm when a v* tag is pushed.
+#
+# One-time setup for the maintainer:
+#   1. On https://www.npmjs.com, create an Automation (or Granular) token that may publish
+#      the @nerdneilsfield scope.
+#   2. In GitHub → Settings → Secrets and variables → Actions, add it as the repository
+#      secret NPM_TOKEN.
+#   3. Alternatively, use npm trusted publishing: on the package's npm settings, add this
+#      repository and the workflow file name (publish.yml) as a trusted publisher, then
+#      delete NPM_TOKEN and the NODE_AUTH_TOKEN env below. --provenance still needs the
+#      id-token permission.
+#
+# To release: set "version" in package.json, commit, then push a tag "v<version>"
+# (the tag must match the package version, or this workflow fails).
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  id-token: write # npm --provenance
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      # No lockfile is committed on purpose (see .gitignore), so this is install, not ci.
+      - run: npm install
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Tag must match package.json version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          pkg="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$pkg" ]; then
+            echo "tag v$tag does not match package.json version $pkg" >&2
+            exit 1
+          fi
+      - run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

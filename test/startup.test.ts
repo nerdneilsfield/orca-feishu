@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readConfig, startBridge } from "../index.server.js";
+import { cliUsage, parseCliArgs, readConfig, runCli, startBridge } from "../index.server.js";
 import type { BridgeConfig, FeishuCard, FeishuPort, SessionController, Store, TerminalSummary } from "../server/contracts.js";
 import { emptyState } from "../server/contracts.js";
 import { fakeShell } from "./fake-shell.js";
@@ -103,19 +103,19 @@ describe("startup assembly with a restored binding", () => {
 
 describe("readConfig", () => {
   beforeEach(() => {
-    vi.stubEnv("FEISHU_APP_ID", "test-app");
-    vi.stubEnv("FEISHU_APP_SECRET", "test-secret");
-    vi.stubEnv("FEISHU_OWNER_OPEN_ID", "owner");
+    vi.stubEnv("ORCA_FEISHU_APP_ID", "test-app");
+    vi.stubEnv("ORCA_FEISHU_APP_SECRET", "test-secret");
+    vi.stubEnv("ORCA_FEISHU_OWNER_OPEN_ID", "owner");
     vi.stubEnv("HOME", "/home/someone");
-    vi.stubEnv("ORCA_CLI", "");
+    vi.stubEnv("ORCA_FEISHU_ORCA_CLI", "");
     vi.stubEnv("ORCA_USER_DATA_PATH", "");
-    vi.stubEnv("STATE_FILE", "");
-    vi.stubEnv("FEISHU_DOMAIN", "");
+    vi.stubEnv("ORCA_FEISHU_STATE_FILE", "");
+    vi.stubEnv("ORCA_FEISHU_DOMAIN", "");
   });
 
   it("requires the three Feishu variables", () => {
-    vi.stubEnv("FEISHU_OWNER_OPEN_ID", "");
-    expect(() => readConfig(process.env)).toThrow(/missing required env: FEISHU_OWNER_OPEN_ID/);
+    vi.stubEnv("ORCA_FEISHU_OWNER_OPEN_ID", "");
+    expect(() => readConfig(process.env)).toThrow(/missing required env: ORCA_FEISHU_OWNER_OPEN_ID/);
   });
 
   it("defaults: orcad's own CLI location and a state file next to it", () => {
@@ -126,22 +126,22 @@ describe("readConfig", () => {
       orcaCli: "/home/someone/.orca/cli/bin/orca-ide",
       stateFile: "/home/someone/.orca-feishu/state.json",
     });
-    vi.stubEnv("ORCA_CLI", "/opt/bin/orca");
-    vi.stubEnv("STATE_FILE", "/var/lib/bridge/state.json");
+    vi.stubEnv("ORCA_FEISHU_ORCA_CLI", "/opt/bin/orca");
+    vi.stubEnv("ORCA_FEISHU_STATE_FILE", "/var/lib/bridge/state.json");
     expect(readConfig(process.env)).toMatchObject({ orcaCli: "/opt/bin/orca", stateFile: "/var/lib/bridge/state.json" });
   });
 
   it.each([
     ["lark", "https://open.larksuite.com"],
     ["https://open.example.corp", "https://open.example.corp"],
-  ])("passes FEISHU_DOMAIN=%s through to the SDK", (value, expected) => {
-    vi.stubEnv("FEISHU_DOMAIN", value);
+  ])("passes ORCA_FEISHU_DOMAIN=%s through to the SDK", (value, expected) => {
+    vi.stubEnv("ORCA_FEISHU_DOMAIN", value);
     expect(readConfig(process.env).feishuDomain).toBe(expected);
   });
 
   it("omits the domain for the default (China) Feishu", () => {
     for (const value of ["", "feishu", " "]) {
-      vi.stubEnv("FEISHU_DOMAIN", value);
+      vi.stubEnv("ORCA_FEISHU_DOMAIN", value);
       expect(readConfig(process.env)).not.toHaveProperty("feishuDomain");
     }
   });
@@ -150,5 +150,67 @@ describe("readConfig", () => {
     expect(readConfig(process.env)).not.toHaveProperty("orcaUserDataPath");
     vi.stubEnv("ORCA_USER_DATA_PATH", "/tmp/orca-user-data");
     expect(readConfig(process.env)).toMatchObject({ orcaUserDataPath: "/tmp/orca-user-data" });
+  });
+});
+
+describe("cli", () => {
+  it("parseCliArgs reads the options and rejects unknown or positional args", () => {
+    expect(parseCliArgs(["--env-file", "/tmp/x.env"])).toEqual({ envFile: "/tmp/x.env" });
+    expect(parseCliArgs(["--help"])).toEqual({ help: true });
+    expect(parseCliArgs(["--version"])).toEqual({ version: true });
+    expect(() => parseCliArgs(["--nope"])).toThrow();
+    expect(() => parseCliArgs(["extra"])).toThrow();
+  });
+
+  it("--help lists every env var and the two default paths", () => {
+    const text = cliUsage();
+    for (const name of [
+      "ORCA_FEISHU_APP_ID", "ORCA_FEISHU_APP_SECRET", "ORCA_FEISHU_OWNER_OPEN_ID",
+      "ORCA_FEISHU_DOMAIN", "ORCA_FEISHU_ORCA_CLI", "ORCA_USER_DATA_PATH", "ORCA_FEISHU_STATE_FILE",
+    ]) {
+      expect(text).toContain(name);
+    }
+    expect(text).toContain(".orca/cli/bin/orca-ide");
+    expect(text).toContain(".orca-feishu/state.json");
+  });
+
+  it("--help and --version print and return 0", async () => {
+    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    try {
+      expect(await runCli(["--help"])).toBe(0);
+      expect(String(stdout.mock.calls[0]![0])).toContain("Usage: orca-feishu");
+      stdout.mockClear();
+      expect(await runCli(["--version"])).toBe(0);
+      expect(String(stdout.mock.calls[0]![0])).toMatch(/^\S+\n$/);
+    } finally {
+      stdout.mockRestore();
+    }
+  });
+
+  it("an unknown arg or an unreadable --env-file returns non-zero with a message", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    try {
+      expect(await runCli(["--nope"])).toBe(1);
+      expect(stderr.mock.calls.map((c) => String(c[0])).join("")).toContain("Usage: orca-feishu");
+      stderr.mockClear();
+      expect(await runCli(["--env-file", "/nonexistent/orca-feishu-missing.env"])).toBe(1);
+      expect(stderr.mock.calls.map((c) => String(c[0])).join("")).toContain("--env-file");
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it("with no config, startup fails with a non-zero code and names the required vars", async () => {
+    vi.stubEnv("ORCA_FEISHU_APP_ID", "");
+    vi.stubEnv("ORCA_FEISHU_APP_SECRET", "");
+    vi.stubEnv("ORCA_FEISHU_OWNER_OPEN_ID", "");
+    const errors: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args) => { errors.push(args.map(String).join(" ")); });
+    try {
+      expect(await runCli([])).toBe(1);
+      expect(errors.join("\n")).toContain("missing required env");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

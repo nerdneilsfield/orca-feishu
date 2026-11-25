@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { parseArgs } from "node:util";
 import { createCardBuilders } from "./server/cards";
 import { createFeishuChannel } from "./server/channel";
 import { targetKey } from "./server/contracts";
@@ -21,6 +21,19 @@ const POLL_MS = 2_000;
 /** 收尾的宽限期：在途的 CLI 调用最长 60 秒，不能让 Ctrl-C 等那么久。 */
 const SHUTDOWN_GRACE_MS = 10_000;
 
+// 打包时 tsup 用 define 注入真实版本；从源码直接跑（tsx cli.ts）时没有这个常量，退回占位值。
+declare const __CLI_VERSION__: string | undefined;
+const CLI_VERSION: string = typeof __CLI_VERSION__ === "string" ? __CLI_VERSION__ : "0.0.0-dev";
+
+/** orcad 启动时自己注册的 CLI 位置。 */
+export function defaultOrcaCliPath(): string {
+  return join(homedir(), ".orca", "cli", "bin", "orca-ide");
+}
+
+export function defaultStateFile(): string {
+  return join(homedir(), ".orca-feishu", "state.json");
+}
+
 /** 空或 "feishu" 用 SDK 默认（国内）；"lark" 为国际版；其余当作完整 URL（私有部署）。 */
 function resolveDomain(value: string | undefined): string | undefined {
   const v = value?.trim();
@@ -30,24 +43,22 @@ function resolveDomain(value: string | undefined): string | undefined {
 
 /** 缺任何必需项都明确报错，不退化为无鉴权或空运行。 */
 export function readConfig(env: NodeJS.ProcessEnv): BridgeConfig {
-  const missing = ["FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_OWNER_OPEN_ID"].filter(
+  const missing = ["ORCA_FEISHU_APP_ID", "ORCA_FEISHU_APP_SECRET", "ORCA_FEISHU_OWNER_OPEN_ID"].filter(
     (k) => !env[k],
   );
   if (missing.length > 0) {
     throw new Error(`orca-feishu: missing required env: ${missing.join(", ")}`);
   }
-  const feishuDomain = resolveDomain(env.FEISHU_DOMAIN);
+  const feishuDomain = resolveDomain(env.ORCA_FEISHU_DOMAIN);
   const orcaUserDataPath = env.ORCA_USER_DATA_PATH?.trim();
-  const home = homedir();
   return {
-    feishuAppId: env.FEISHU_APP_ID!,
-    feishuAppSecret: env.FEISHU_APP_SECRET!,
+    feishuAppId: env.ORCA_FEISHU_APP_ID!,
+    feishuAppSecret: env.ORCA_FEISHU_APP_SECRET!,
     ...(feishuDomain ? { feishuDomain } : {}),
-    ownerOpenId: env.FEISHU_OWNER_OPEN_ID!,
-    // orcad 启动时自己注册的 CLI 位置。
-    orcaCli: env.ORCA_CLI || join(home, ".orca", "cli", "bin", "orca-ide"),
+    ownerOpenId: env.ORCA_FEISHU_OWNER_OPEN_ID!,
+    orcaCli: env.ORCA_FEISHU_ORCA_CLI || defaultOrcaCliPath(),
     ...(orcaUserDataPath ? { orcaUserDataPath } : {}),
-    stateFile: env.STATE_FILE || join(home, ".orca-feishu", "state.json"),
+    stateFile: env.ORCA_FEISHU_STATE_FILE || defaultStateFile(),
   };
 }
 
@@ -141,10 +152,88 @@ async function main(): Promise<void> {
   process.on("SIGTERM", stop);
 }
 
-// 直接运行（npm start → tsx index.server.ts）时才启动；被测试 import 时不启动。
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((err: unknown) => {
-    logError("startup.failed", err);
-    process.exit(1);
+// ───────── 命令行 ─────────
+
+export function cliUsage(): string {
+  return [
+    "orca-feishu — drive Orca IDE agents from a private Feishu/Lark chat.",
+    "",
+    "Usage: orca-feishu [--env-file <path>] [--help] [--version]",
+    "",
+    "Options:",
+    "  --env-file <path>  Read KEY=value lines from <path> into the environment before starting.",
+    "  --help             Show this help and exit.",
+    "  --version          Show the version and exit.",
+    "",
+    "Environment variables:",
+    "  ORCA_FEISHU_APP_ID         required   Feishu/Lark app ID.",
+    "  ORCA_FEISHU_APP_SECRET     required   Feishu/Lark app secret.",
+    "  ORCA_FEISHU_OWNER_OPEN_ID  required   open_id of the one user the bot serves.",
+    '  ORCA_FEISHU_DOMAIN         optional   Default: Feishu (China). "lark" for Lark; any other value is a URL.',
+    `  ORCA_FEISHU_ORCA_CLI       optional   Default: ${defaultOrcaCliPath()}`,
+    "  ORCA_USER_DATA_PATH        optional   Default: ~/.orca. orcad's user data directory.",
+    `  ORCA_FEISHU_STATE_FILE     optional   Default: ${defaultStateFile()}`,
+    "",
+  ].join("\n");
+}
+
+export interface CliArgs {
+  envFile?: string;
+  help?: boolean;
+  version?: boolean;
+}
+
+/** 未知参数或多余的位置参数会让 parseArgs 抛错，由 runCli 转成非零退出。 */
+export function parseCliArgs(argv: readonly string[]): CliArgs {
+  const { values } = parseArgs({
+    args: [...argv],
+    options: {
+      "env-file": { type: "string" },
+      help: { type: "boolean" },
+      version: { type: "boolean" },
+    },
+    allowPositionals: false,
   });
+  return { envFile: values["env-file"], help: values.help, version: values.version };
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * 命令行入口：解析参数、可选先载入 env 文件，然后启动。返回进程退出码。
+ * 打包成 dist/cli.js 后由 cli.ts 无条件调用；不从别的模块里判断 argv[1]。
+ */
+export async function runCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+  let args: CliArgs;
+  try {
+    args = parseCliArgs(argv);
+  } catch (err) {
+    process.stderr.write(`orca-feishu: ${errorText(err)}\n\n${cliUsage()}`);
+    return 1;
+  }
+  if (args.help) {
+    process.stdout.write(cliUsage());
+    return 0;
+  }
+  if (args.version) {
+    process.stdout.write(`${CLI_VERSION}\n`);
+    return 0;
+  }
+  if (args.envFile !== undefined) {
+    try {
+      process.loadEnvFile(args.envFile);
+    } catch (err) {
+      process.stderr.write(`orca-feishu: cannot read --env-file ${args.envFile}: ${errorText(err)}\n`);
+      return 1;
+    }
+  }
+  try {
+    await main();
+  } catch (err) {
+    logError("startup.failed", err);
+    return 1;
+  }
+  return 0;
 }

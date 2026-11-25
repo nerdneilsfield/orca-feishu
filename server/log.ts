@@ -9,7 +9,7 @@ export function withMessageLog<T>(messageId: string, run: () => T): T {
 
 // 只输出诊断字段，不序列化 SDK/Axios 对象（其中可能含请求正文、请求头和凭证）。
 function redact(text: string, sensitive: readonly string[] = []): string {
-  for (const value of [process.env.FEISHU_APP_SECRET, ...sensitive]) {
+  for (const value of [process.env.ORCA_FEISHU_APP_SECRET, ...sensitive]) {
     if (value) text = text.split(value).join("[redacted]");
   }
   return text

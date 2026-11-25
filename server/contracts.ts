@@ -61,6 +61,39 @@ export interface StatusSnapshot {
   processRssBytes: number;
 }
 
+// ───────── Chat（Orca 托管的结构化会话）─────────
+// 终端之外的第二形态：走 `orcad` Unix socket 的 `agentSession.*` RPC，只用 CLI 启动。
+
+/** 可用性探测（`agentSession.agents`）的结果。 */
+export type ChatAvailability = "available" | "unreachable" | "incompatible";
+
+/**
+ * 一个回合视图里的根条目（去掉带 agentId 的子 agent 条目），同一 itemId 只留最高 revision。
+ * 回合开始前为空。工具的 input 是原始 JSON 的字符串，读不到时为 null。
+ */
+export type ChatItem =
+  | { itemId: string; kind: "user" | "assistant"; text: string }
+  | { itemId: string; kind: "tool"; name: string; input: string | null; status: string | null };
+
+export interface ChatTurnView {
+  working: boolean;
+  actionablePromptIds: string[];
+  /** latestTurn.turn；/clear 后为 null。 */
+  turn: { turnId: string; state: string } | null;
+  /** 本回合（latestTurn）的条目，按出现顺序。 */
+  items: ChatItem[];
+}
+
+export type ChatRequest =
+  | { itemId: string; revision: number; kind: "approval"; toolName: string; description: string; detail: string;
+      options: Array<{ id: string; label: string }> }
+  | { itemId: string; revision: number; kind: "question";
+      questions: Array<{ id: string; question: string; multiSelect: boolean; options: Array<{ id: string; label: string }> }> };
+
+export type ChatResult =
+  | { ok: true }
+  | { ok: false; reason: "not_connected" | "gone" | "stale" | "resolved" | "rejected" | "incompatible" | "unknown"; detail?: string };
+
 // ───────── Orca 端口 ─────────
 // 只暴露本项目用到的操作。Orca 没有事件流：适配层轮询快照，把相邻两份的差异变成事件。
 
@@ -83,6 +116,25 @@ export interface OrcaPort {
   readScreen(handle: string, maxLines: number): Promise<string[]>;
   /** agent read <sessionId> --limit n，n 最多 100；读不到时抛错，调用方回退 readScreen。 */
   readTranscript(sessionId: string, limit: number): Promise<TranscriptEntry[]>;
+
+  // ---- Chat 形态 ----
+  /** 用 `agentSession.agents`（无参、只读）探测 Chat 接口是否可用。 */
+  chatAvailability(): Promise<ChatAvailability>;
+  /** history tail，limit 200，按上面的规则投影；会话不存在（recordMissing）时返回 null，其他失败抛错。 */
+  readChatTurn(sessionId: string): Promise<ChatTurnView | null>;
+  /** 往前翻一页；before 是上一次返回的 olderCursor。 */
+  readChatHistory(sessionId: string, before: string | null, limit: number): Promise<{ items: ChatItem[]; olderCursor: string | null }>;
+  /** currentRequests 完整读取（分片拼接、restart 重读，最多重读 3 次）。 */
+  pendingChatRequests(sessionId: string): Promise<ChatRequest[]>;
+  sendChat(sessionId: string, text: string): Promise<SendResult>;
+  cancelChat(sessionId: string, turnId: string): Promise<ChatResult & { cancelled?: boolean }>;
+  respondApproval(sessionId: string, itemId: string, revision: number, optionId: string): Promise<ChatResult>;
+  respondQuestion(sessionId: string, itemId: string, revision: number, questionId: string, optionId: string): Promise<ChatResult>;
+  /** agent launch --agent=<id> --surface=chat --worktree=id:<id>。 */
+  launchChat(worktreeId: string, agent: string):
+    Promise<{ ok: true; target: { kind: "chat"; worktreeId: string; sessionId: string } } | { ok: false; reason: "unsupported" | "failed"; detail: string }>;
+  closeChat(sessionId: string): Promise<ChatResult>;
+
   onChange(handler: (change: StatusChange) => void): () => void;
   /**
    * 每个**成功的**轮询周期调用一次，先于这个周期的变化事件（失败的轮询不调用：
@@ -509,5 +561,7 @@ export interface BridgeConfig {
   ownerOpenId: string;
   /** orca-ide CLI 的路径。 */
   orcaCli: string;
+  /** Orca 运行时元数据目录（含 orca-runtime.json）；省略时适配层按 ORCA_USER_DATA_PATH、再按 ~/.orca。 */
+  orcaUserDataPath?: string;
   stateFile: string;
 }

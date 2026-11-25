@@ -247,12 +247,33 @@ Evidence（1.4.268 实测；每条给出录音标签，夹具见下）：
 
 ### T1：RPC 传输与 Chat 读写
 
-Status: pending
+Status: done
 Depends on: T0
 Acceptance: C1
 Targets: `server/orca-rpc.ts`（新）、`server/orca.ts`（新增 Chat 方法；快照与事件不动）、`server/contracts.ts`（新增 Chat 类型和 `OrcaPort` 方法；`Target`、`WorkspaceSummary.chats`、`StatusChange` 的改动放到 T2）、`server/log.ts`、`index.server.ts`（`ORCA_USER_DATA_PATH`）、`test/orca-rpc.test.ts`（新）、`test/orca.test.ts`、`test/fake-orca.ts`（为新方法补桩，保持类型检查通过）、`test/fixtures/orca/`
 
 Evidence:
+
+改了这些文件：`server/orca-rpc.ts`（新）、`server/orca.ts`、`server/contracts.ts`、`server/log.ts`、`index.server.ts`、`test/orca-rpc.test.ts`（新）、`test/fake-relay.ts`（新，测试用假 orcad socket）、`test/orca.test.ts`、`test/fake-orca.ts`、`test/startup.test.ts`。
+
+C1 各项 → 测试：
+
+- RPC 传输（`test/orca-rpc.test.ts`）：「写一行请求并带回 result；只读调用不带 envelope」；「跳过心跳行、按 id 匹配，只认自己那一条」；「没等到响应 -> unreachable/timeout，且已经写出（可能已生效）」；「对端在响应前断开 -> unreachable/closed」；「连不上 socket -> unreachable/connect，确定没送出去」；「服务端错误码：对不上的归 incompatible，其余归 error」；「元数据读不出来：固定文案、不同原始异常，且 fake token 不出现在错误与日志里」；「写操作补 envelope：操作号格式、fence、指纹都对得上；close 不带 envelope」；「指纹与 T0 录制的 40 个样例逐一一致」（用 `rpc-fingerprints.json` 全部 40 条）。
+- 投影（`test/orca.test.ts` · readChatTurn）：「完成的回合：只留本回合的根条目，用户消息（thread 作用域）不算」（用 `history-turn-completed`）；「等审批：working 为真、actionable 非空、条目里有工具，审批/提问条目本身不算 ChatItem」（`history-approval-wait`）；「回合刚开、还没有本回合条目：items 为空；turn 为 null 时（/clear）也为空」；「去掉子 agent 条目；同一 itemId 只留最高 revision；按首次出现排序」；「会话不存在（recordMissing）返回 null；其他失败抛错」。
+- `currentRequests`（`test/orca.test.ts` · readChatHistory 与 pendingChatRequests）：「currentRequests：随机 version 起步 restart，换 marker.version 重读并拼接」（用 `current-requests-restart` + `current-requests-approval`，断言第二条请求带 marker.version 且无 cursor）；「currentRequests：多片按 nextCursor 拼接」（`big-restart` + `big-piece-1` + `big-piece-2`，断言第三片 cursor 为 24576）；「currentRequests：一直 restart 就放弃（最多 3 次）」；history 一页与翻页：「history 一页：根条目全留，hasOlder 时给出不透明 cursor；翻页带 direction=before 与 cursor」。
+- 内外两层结果映射（`test/orca.test.ts` · 写操作与结果映射 / 可用性与启动）：「sendChat 成功；参数与指纹是单个 body」；「内层拒绝：stale / resolved / ownership_unknown / 指纹不匹配」；「提问应答带单一 answers，指纹域名为 agentSession.respondTo:question」；「cancelChat 带 turnId，读回 cancelled」；「外层失败：method_not_found -> incompatible；invalid_argument -> rejected；写出后断开 -> unknown」；「连不上运行时：sendChat -> not_connected，确定没送出去」；「close 参数只有 sessionId；closeChat 成功」；「chatAvailability：agents 成功即可用；method_not_found 不兼容；连接失败/其他错误不可达」；「launchChat：不带 --prompt 也能开；不支持 Chat 时 unsupported」；「launchChat 用 --flag=值 单参数形式」。
+- 其他 Targets：`server/log.ts` 脱敏正则加了 `authToken`/`auth_token`（RPC 测试的“token 不出现在日志里”覆盖）；`index.server.ts` 读 `ORCA_USER_DATA_PATH` 传给适配层（`test/startup.test.ts`「passes ORCA_USER_DATA_PATH through only when set」）；`test/fake-orca.ts` 给新方法补最小桩，类型检查通过。
+
+冒烟（脚本 `/tmp/orca-feishu-chat/t1-smoke/smoke.ts`，未进仓库；日志 `smoke.log`）：真实 `createOrcaPort`（默认 `~/.orca` 元数据、真实 CLI），在测试项目里操作。`chatAvailability()` = available；`launchChat(claude)` 开出 Chat（`sessionId 4d5a04a8…`）；`sendChat` 一句话 → 轮询到 `completed`，投影出的 `ChatTurnView.items` = 一条 assistant 文本 `T1-SMOKE`；`readChatHistory` 读到 user+assistant 两条、olderCursor 为 null；再 `sendChat` 一条等一个不会出现的旗标文件的 until 循环 → 等到 `working` + `running` 后 `cancelChat` → `cancelled:true`，回合变 `interrupted`；`closeChat` 成功。全部 PASS，最后 `agent list --json` 与 `terminal list --worktree=id:<测试项目>` 都为空。
+
+与计划不一致或我做的决定：
+
+1. RPC 把“没送出去”和“送出去没等到响应”分开：`kind` 仍是计划的 `unreachable`/`incompatible`/`error`，但 `unreachable` 带 `code`——`metadata`/`connect`（确定没送达）→ `not_connected`；`timeout`/`closed`（已写出，可能已生效）→ `unknown`。计划笼统写“`unreachable` → `not_connected`，超时也是 `unknown`”，但把超时并进 `unreachable` 会和前一条自相矛盾；按终端 `send` 的 `requestSent:false` 规则取严格解。
+2. `chatAvailability()` 是无状态探测（`Promise<ChatAvailability>`，计划代码块漏写 Promise）。计划“`incompatible` 保持到 `runtimeId` 变化再重探”的节流是调用方的状态机，验收在 C6/T4，T1 不建缓存。
+3. `ChatTurnView.items` 按计划注释取“本回合”的根条目（`turnScope.kind === "turn"` 且 `turnScope.turnItemId === latestTurn.itemId`），去掉带 `agentId` 的子 agent、同一 `itemId` 留最高 `revision`、按首次出现排序；`latestTurn` 为 null 时为空。`ChatItem` 不带 `turnScope`，只有投影到本回合，上层才能把文本/工具挂到回合上。由此“回合结束…若 `items` 里还能找到旧回合的助手文本”只在“跟踪的回合仍是 `latestTurn`”时命中，`turnId` 已换时走“找不到就封口”。
+4. `readChatTurn`：记录不存在（`agent_session_identity_required`/`recordMissing`）返回 null，其他失败抛错（调用方只在可用时调）。`readChatHistory`：记录不存在返回空页 + null cursor，其他失败抛错。`olderCursor` 是不透明字符串 `<sequence>@<epoch>`（RPC 的 cursor 是 `{epoch, sequence}` 对象）。
+5. `launchChat` 不 `pollOnce`：Chat 在发出第一条消息之前不进 `worktree ps`（T0），轮询无意义。
+6. `sendChat` 的 `SendResult`：内层 `ownership_unknown` → `not_found`；外层 `incompatible`、内层 `stale`/`resolved` 等能证明没生效的 → `rejected`；`timeout`/`closed`/其他服务端错误 → `unknown`。`close` 按 T0 实测（对不存在的会话也回 ok）只看外层 `ok`。
 
 ### T2：目标联合、状态迁移、Chat 的选择与对话
 

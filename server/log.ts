@@ -22,7 +22,7 @@ function redact(text: string, sensitive: readonly string[] = []): string {
       }
     })
     .replace(/(Bearer\s+)\S+/gi, "$1[redacted]")
-    .replace(/((?:app_secret|access_token|refresh_token|password)["']?\s*[:=]\s*["']?)[^\s,"'}]+/gi, "$1[redacted]")
+    .replace(/((?:app_secret|access_token|refresh_token|authToken|auth_token|password)["']?\s*[:=]\s*["']?)[^\s,"'}]+/gi, "$1[redacted]")
     .slice(0, 1500);
 }
 

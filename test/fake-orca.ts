@@ -1,4 +1,9 @@
 import type {
+  ChatAvailability,
+  ChatItem,
+  ChatRequest,
+  ChatResult,
+  ChatTurnView,
   OrcaPort,
   SendResult,
   StatusChange,
@@ -170,6 +175,41 @@ export class FakeOrca implements OrcaPort {
     if (this.transcript instanceof Error) throw this.transcript;
     return this.transcript.slice(-limit);
   }
+
+  // ---- Chat：最小的桩，T2 起再按需扩写 ----
+  async chatAvailability(): Promise<ChatAvailability> {
+    return "available";
+  }
+  async readChatTurn(_sessionId: string): Promise<ChatTurnView | null> {
+    return null;
+  }
+  async readChatHistory(_sessionId: string, _before: string | null, _limit: number): Promise<{ items: ChatItem[]; olderCursor: string | null }> {
+    return { items: [], olderCursor: null };
+  }
+  async pendingChatRequests(_sessionId: string): Promise<ChatRequest[]> {
+    return [];
+  }
+  async sendChat(_sessionId: string, _text: string): Promise<SendResult> {
+    return { ok: true };
+  }
+  async cancelChat(_sessionId: string, _turnId: string): Promise<ChatResult & { cancelled?: boolean }> {
+    return { ok: true };
+  }
+  async respondApproval(_sessionId: string, _itemId: string, _revision: number, _optionId: string): Promise<ChatResult> {
+    return { ok: true };
+  }
+  async respondQuestion(_sessionId: string, _itemId: string, _revision: number, _questionId: string, _optionId: string): Promise<ChatResult> {
+    return { ok: true };
+  }
+  async launchChat(worktreeId: string, _agent: string): Promise<
+    { ok: true; target: { kind: "chat"; worktreeId: string; sessionId: string } } | { ok: false; reason: "unsupported" | "failed"; detail: string }
+  > {
+    return { ok: true, target: { kind: "chat", worktreeId, sessionId: "sess-chat" } };
+  }
+  async closeChat(_sessionId: string): Promise<ChatResult> {
+    return { ok: true };
+  }
+
   onChange(handler: (change: StatusChange) => void): () => void {
     this.changeHandlers.add(handler);
     return () => { this.changeHandlers.delete(handler); };

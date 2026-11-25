@@ -108,6 +108,7 @@ describe("readConfig", () => {
     vi.stubEnv("FEISHU_OWNER_OPEN_ID", "owner");
     vi.stubEnv("HOME", "/home/someone");
     vi.stubEnv("ORCA_CLI", "");
+    vi.stubEnv("ORCA_USER_DATA_PATH", "");
     vi.stubEnv("STATE_FILE", "");
     vi.stubEnv("FEISHU_DOMAIN", "");
   });
@@ -143,5 +144,11 @@ describe("readConfig", () => {
       vi.stubEnv("FEISHU_DOMAIN", value);
       expect(readConfig(process.env)).not.toHaveProperty("feishuDomain");
     }
+  });
+
+  it("passes ORCA_USER_DATA_PATH through only when set", () => {
+    expect(readConfig(process.env)).not.toHaveProperty("orcaUserDataPath");
+    vi.stubEnv("ORCA_USER_DATA_PATH", "/tmp/orca-user-data");
+    expect(readConfig(process.env)).toMatchObject({ orcaUserDataPath: "/tmp/orca-user-data" });
   });
 });

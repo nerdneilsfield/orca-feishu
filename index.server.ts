@@ -36,6 +36,7 @@ export function readConfig(env: NodeJS.ProcessEnv): BridgeConfig {
     throw new Error(`orca-feishu: missing required env: ${missing.join(", ")}`);
   }
   const feishuDomain = resolveDomain(env.FEISHU_DOMAIN);
+  const orcaUserDataPath = env.ORCA_USER_DATA_PATH?.trim();
   const home = homedir();
   return {
     feishuAppId: env.FEISHU_APP_ID!,
@@ -44,6 +45,7 @@ export function readConfig(env: NodeJS.ProcessEnv): BridgeConfig {
     ownerOpenId: env.FEISHU_OWNER_OPEN_ID!,
     // orcad 启动时自己注册的 CLI 位置。
     orcaCli: env.ORCA_CLI || join(home, ".orca", "cli", "bin", "orca-ide"),
+    ...(orcaUserDataPath ? { orcaUserDataPath } : {}),
     stateFile: env.STATE_FILE || join(home, ".orca-feishu", "state.json"),
   };
 }
@@ -103,7 +105,7 @@ async function main(): Promise<void> {
     stateFile: config.stateFile,
   });
   const shutdown = await startBridge(config, {
-    orca: createOrcaPort({ cli: config.orcaCli, pollMs: POLL_MS }),
+    orca: createOrcaPort({ cli: config.orcaCli, pollMs: POLL_MS, userDataPath: config.orcaUserDataPath }),
     channel: createFeishuChannel(config),
     store: createFileStore(config.stateFile),
     shell: createShellPort({

@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { createOrcaPort, orcaChildEnv } from "../server/orca.js";
 import type { Exec, ExecResult } from "../server/orca.js";
 import type { StatusChange, TerminalRef } from "../server/contracts.js";
+import { FakeRelay, deadUserDataPath } from "./fake-relay.js";
 
 function fixture(name: string): any {
   return JSON.parse(readFileSync(new URL(`./fixtures/orca/${name}.json`, import.meta.url), "utf8"));
@@ -341,3 +342,238 @@ describe("getTerminalFresh 与子进程环境", () => {
     expect(child).toEqual({ PATH: "/bin" });
   });
 });
+
+function chatFixture(name: string): any {
+  return JSON.parse(readFileSync(new URL(`./fixtures/orca/chat/${name}.json`, import.meta.url), "utf8"));
+}
+// ───────── Chat：适配层的 RPC 投影与结果映射 ─────────
+
+const chatRelays: FakeRelay[] = [];
+const chatCleanups: Array<() => void> = [];
+afterEach(async () => {
+  for (const cleanup of chatCleanups.splice(0)) cleanup();
+  for (const relay of chatRelays.splice(0)) await relay.close();
+});
+
+/** 一个走假 orcad socket 的端口；CLI 交给 exec。 */
+async function chatPort(exec: Exec = async () => ({ stdout: "", stderr: "", failure: "other" })) {
+  const relay = new FakeRelay();
+  chatRelays.push(relay);
+  await relay.ready();
+  const port = createOrcaPort({ cli: "orca-ide", pollMs: 3_600_000, exec, userDataPath: relay.userDataPath });
+  return { port, relay };
+}
+function writeResult(label: string): any {
+  const writes = chatFixture("rpc-writes") as Array<{ label: string; response: any }>;
+  return writes.find((w) => w.label === label)!.response.result;
+}
+const errorReply = (code: string) => ({ kind: "error" as const, code, message: `${code} message` });
+
+describe("Chat：readChatTurn 投影", () => {
+  it("完成的回合：只留本回合的根条目，用户消息（thread 作用域）不算", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: chatFixture("history-turn-completed").result });
+    const view = await port.readChatTurn("9dac9f41-5b44-4ad8-b5e5-898f3ea29657");
+    expect(view).toEqual({
+      working: false, actionablePromptIds: [], turn: { turnId: "18a32c3f-90ba-4d65-871a-a8e6194a9c0f", state: "completed" },
+      items: [{ itemId: "claude:e3ef2db4-4b78-406e-bc2a-a3bf6821552d:block%3Amsg_011ChPM3w3varW4fDUEqdrt6%3A0", kind: "assistant", text: "PONG1" }],
+    });
+    expect(relay.requests[0]!.params).toEqual({ sessionId: "9dac9f41-5b44-4ad8-b5e5-898f3ea29657", direction: "tail", limit: 200 });
+  });
+
+  it("等审批：working 为真、actionable 非空、条目里有工具，审批/提问条目本身不算 ChatItem", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: chatFixture("history-approval-wait").result });
+    const view = await port.readChatTurn("a11546c7-71b6-4225-81b9-270dfbbf740b");
+    expect(view).toMatchObject({ working: true, turn: { state: "running" } });
+    expect(view!.actionablePromptIds).toHaveLength(1);
+    expect(view!.items).toEqual([{
+      itemId: "orca:claude-tool%3A87122ec3-a00d-480f-8abb-b60a818a2a1a%3Atoolu_01Vet25A3UgW7fwJtxpcH7PB",
+      kind: "tool", name: "Bash", input: expect.any(String), status: "running",
+    }]);
+  });
+
+  it("回合刚开、还没有本回合条目：items 为空；turn 为 null 时（/clear）也为空", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: chatFixture("history-turn-running").result });
+    const running = await port.readChatTurn("s");
+    expect(running!.turn).toEqual({ turnId: "a3baa2a7-7348-45a0-b1a9-3bb9ae627139", state: "running" });
+    expect(running!.items).toEqual([]);
+    relay.enqueue({ kind: "result", result: chatFixture("history-after-clear").result });
+    expect((await port.readChatTurn("s"))!.items).toEqual([]);
+  });
+
+  it("去掉子 agent 条目；同一 itemId 只留最高 revision；按首次出现排序", async () => {
+    const { port, relay } = await chatPort();
+    const message = (text: string, revision: number, over: Record<string, unknown> = {}) => ({
+      itemId: "a", revision, turnScope: { kind: "turn", turnItemId: "turn-1" },
+      body: { kind: "message", role: "assistant", blocks: [{ type: "text", text }] }, ...over,
+    });
+    relay.enqueue({ kind: "result", result: { page: {
+      working: false, actionablePromptIds: [], latestTurn: { itemId: "turn-1", turn: { turnId: "t1", state: "completed" } },
+      items: [
+        message("old", 1), message("sub", 9, { itemId: "b", agentId: "sub-1" }),
+        { itemId: "u", revision: 1, turnScope: { kind: "thread" }, body: { kind: "message", role: "user", blocks: [{ type: "text", text: "prompt" }] } },
+        message("new", 2),
+      ],
+    } } });
+    const view = await port.readChatTurn("s");
+    expect(view!.items).toEqual([{ itemId: "a", kind: "assistant", text: "new" }]);
+  });
+
+  it("会话不存在（recordMissing）返回 null；其他失败抛错", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue(errorReply("agent_session_identity_required"));
+    expect(await port.readChatTurn("s")).toBeNull();
+    relay.enqueue(errorReply("runtime_timeout"));
+    await expect(port.readChatTurn("s")).rejects.toThrow(/runtime_timeout/);
+  });
+});
+
+describe("Chat：readChatHistory 与 pendingChatRequests", () => {
+  it("history 一页：根条目全留，hasOlder 时给出不透明 cursor；翻页带 direction=before 与 cursor", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: chatFixture("history-turn-completed").result });
+    const page = await port.readChatHistory("s", null, 50);
+    expect(page.olderCursor).toBeNull();
+    expect(page.items.map((i) => i.kind)).toEqual(["user", "assistant"]);
+    expect(relay.requests[0]!.params).toEqual({ sessionId: "s", direction: "tail", limit: 50 });
+
+    relay.enqueue({ kind: "result", result: { page: {
+      working: false, actionablePromptIds: [], latestTurn: null, hasOlder: true,
+      window: { nextCursor: { epoch: "epoch-1", sequence: 10 } },
+      items: [{ itemId: "x", revision: 1, turnScope: { kind: "thread" }, body: { kind: "message", role: "assistant", blocks: [{ type: "text", text: "older" }] } }],
+    } } });
+    const older = await port.readChatHistory("s", "12@epoch-1", 200);
+    expect(older.olderCursor).toBe("10@epoch-1");
+    expect(relay.requests[1]!.params).toEqual({ sessionId: "s", direction: "before", cursor: { epoch: "epoch-1", sequence: 12 }, limit: 200 });
+  });
+
+  it("currentRequests：随机 version 起步 restart，换 marker.version 重读并拼接", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: chatFixture("current-requests-restart").result });
+    relay.enqueue({ kind: "result", result: chatFixture("current-requests-approval").result });
+    const requests = await port.pendingChatRequests("a11546c7-71b6-4225-81b9-270dfbbf740b");
+    expect(requests).toEqual([{
+      itemId: "orca:claude-prompt%3Aa11546c7-71b6-4225-81b9-270dfbbf740b%3A5860abb9-810c-4540-94b4-f1e0785d2f9c",
+      revision: 1, kind: "approval", toolName: "Bash", description: "Create empty file t0-approved.txt",
+      detail: "{\n  \"command\": \"touch t0-approved.txt\",\n  \"description\": \"Create empty file t0-approved.txt\"\n}",
+      options: [{ id: "allow", label: "Allow" }, { id: "allowForSession", label: "Allow for this session" }, { id: "deny", label: "Deny" }],
+    }]);
+    expect(relay.requests[1]!.params.version).toBe("a24d1e70-90c4-4958-8d12-09d07dd7e376");
+    expect(relay.requests[1]!.params.cursor).toBeUndefined();
+  });
+
+  it("currentRequests：多片按 nextCursor 拼接", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: chatFixture("current-requests-big-restart").result });
+    relay.enqueue({ kind: "result", result: chatFixture("current-requests-big-piece-1").result });
+    relay.enqueue({ kind: "result", result: chatFixture("current-requests-big-piece-2").result });
+    const requests = await port.pendingChatRequests("s");
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ kind: "approval", toolName: "Bash" });
+    expect(relay.requests[2]!.params.cursor).toBe(24576);
+  });
+
+  it("currentRequests：一直 restart 就放弃（最多 3 次）", async () => {
+    const { port, relay } = await chatPort();
+    for (let i = 0; i < 4; i++) relay.enqueue({ kind: "result", result: chatFixture("current-requests-restart").result });
+    await expect(port.pendingChatRequests("s")).rejects.toThrow(/restart/);
+  });
+});
+
+describe("Chat：写操作与结果映射", () => {
+  it("sendChat 成功；参数与指纹是单个 body", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: writeResult("p2/turn1-send") });
+    expect(await port.sendChat("s", "Reply with exactly the word PONG1 and nothing else.")).toEqual({ ok: true });
+    expect(relay.requests[0]!.method).toBe("agentSession.send");
+    expect(relay.requests[0]!.params).toMatchObject({ body: { kind: "message", role: "user", blocks: [{ type: "text", text: "Reply with exactly the word PONG1 and nothing else." }] } });
+  });
+
+  it("内层拒绝：stale / resolved / ownership_unknown / 指纹不匹配", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: writeResult("p3/approval-respond-stale-revision-ahead") });
+    expect(await port.respondApproval("s", "item", 6, "allow")).toMatchObject({ ok: false, reason: "stale" });
+    relay.enqueue({ kind: "result", result: writeResult("p3/approval-respond-already-resolved") });
+    expect(await port.respondApproval("s", "item", 2, "deny")).toMatchObject({ ok: false, reason: "resolved" });
+    relay.enqueue({ kind: "result", result: writeResult("p1/missing-send") });
+    expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "not_found" });
+    relay.enqueue({ kind: "result", result: writeResult("p1/invalid-send-op-id-format") });
+    expect(await port.respondApproval("s", "item", 1, "allow")).toMatchObject({ ok: false, reason: "incompatible" });
+  });
+
+  it("提问应答带单一 answers，指纹域名为 agentSession.respondTo:question", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: { ok: true, value: { revision: 2 } } });
+    expect(await port.respondQuestion("s", "item", 1, "q1", "q1:choice-3")).toEqual({ ok: true });
+    expect(relay.requests[0]!.method).toBe("agentSession.respondToQuestion");
+    expect(relay.requests[0]!.params).toMatchObject({ itemId: "item", expectedRevision: 1, answers: [{ questionId: "q1", optionIds: ["q1:choice-3"] }] });
+  });
+
+  it("cancelChat 带 turnId，读回 cancelled", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: writeResult("p2/cancel-current-turn") });
+    expect(await port.cancelChat("s", "a3baa2a7-7348-45a0-b1a9-3bb9ae627139")).toEqual({ ok: true, cancelled: true });
+    relay.enqueue({ kind: "result", result: writeResult("p2/cancel-unknown-turn") });
+    expect(await port.cancelChat("s", "11111111-1111-4111-8111-111111111111")).toEqual({ ok: true, cancelled: false });
+    expect(relay.requests[0]!.params).toMatchObject({ turnId: "a3baa2a7-7348-45a0-b1a9-3bb9ae627139" });
+  });
+
+  it("外层失败：method_not_found -> incompatible；invalid_argument -> rejected；写出后断开 -> unknown", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue(errorReply("method_not_found"));
+    expect(await port.cancelChat("s", "t")).toMatchObject({ ok: false, reason: "incompatible" });
+    relay.enqueue(errorReply("invalid_argument"));
+    expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "rejected" });
+    relay.enqueue({ kind: "close" });
+    expect(await port.respondApproval("s", "item", 1, "allow")).toMatchObject({ ok: false, reason: "unknown" });
+  });
+
+  it("连不上运行时：sendChat -> not_connected，确定没送出去", async () => {
+    const dead = deadUserDataPath();
+    chatCleanups.push(dead.cleanup);
+    const port = createOrcaPort({ cli: "orca-ide", pollMs: 3_600_000, userDataPath: dead.userDataPath });
+    expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "not_connected" });
+  });
+
+  it("close 参数只有 sessionId；closeChat 成功", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: { ok: true } });
+    expect(await port.closeChat("sess-9")).toEqual({ ok: true });
+    expect(relay.requests[0]!.params).toEqual({ sessionId: "sess-9" });
+  });
+});
+
+describe("Chat：可用性与启动", () => {
+  it("chatAvailability：agents 成功即可用；method_not_found 不兼容；连接失败/其他错误不可达", async () => {
+    const { port, relay } = await chatPort();
+    relay.enqueue({ kind: "result", result: chatFixture("rpc-agents").result });
+    expect(await port.chatAvailability()).toBe("available");
+    expect(relay.requests[0]!.method).toBe("agentSession.agents");
+    relay.enqueue(errorReply("method_not_found"));
+    expect(await port.chatAvailability()).toBe("incompatible");
+    relay.enqueue(errorReply("runtime_timeout"));
+    expect(await port.chatAvailability()).toBe("unreachable");
+  });
+
+  it("launchChat：不带 --prompt 也能开；不支持 Chat 时 unsupported", async () => {
+    const exec: Exec = async (args) => {
+      if (args[1] === "launch" && args.includes("--agent=claude")) return out(chatFixture("launch-chat-no-prompt"));
+      return out(chatFixture("launch-chat-unsupported"));
+    };
+    const { port } = await chatPort(exec);
+    expect(await port.launchChat(WORKTREE, "claude")).toEqual({
+      ok: true, target: { kind: "chat", worktreeId: WORKTREE, sessionId: "9dac9f41-5b44-4ad8-b5e5-898f3ea29657" },
+    });
+    expect(await port.launchChat(WORKTREE, "cline")).toMatchObject({ ok: false, reason: "unsupported" });
+  });
+
+  it("launchChat 用 --flag=值 单参数形式", async () => {
+    const calls: string[][] = [];
+    const { port } = await chatPort(async (args) => { calls.push(args); return out(chatFixture("launch-chat-no-prompt")); });
+    await port.launchChat(WORKTREE, "claude");
+    expect(calls[0]).toEqual(["agent", "launch", "--agent=claude", "--surface=chat", `--worktree=id:${WORKTREE}`, "--json"]);
+  });
+});
+

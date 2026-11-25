@@ -1,8 +1,14 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as os from "node:os";
 import { z } from "zod";
 import type {
   AgentState,
+  ChatAvailability,
+  ChatItem,
+  ChatRequest,
+  ChatResult,
+  ChatTurnView,
   HostStatus,
   OrcaPort,
   SendResult,
@@ -15,12 +21,13 @@ import type {
   WorkspaceSummary,
 } from "./contracts.js";
 import { logError, logInfo } from "./log.js";
+import { createOrcaRpc, type RpcResult } from "./orca-rpc.js";
 
 /** 一次 CLI 调用的原始结果。failure 只描述进程层面：没起来、被超时杀掉、或其他。退出码不参与判定。 */
 export interface ExecResult { stdout: string; stderr: string; failure?: "spawn" | "timeout" | "other" }
 export type Exec = (args: string[], timeoutMs: number) => Promise<ExecResult>;
 
-export interface OrcaPortOptions { cli: string; pollMs: number; exec?: Exec }
+export interface OrcaPortOptions { cli: string; pollMs: number; exec?: Exec; userDataPath?: string }
 
 const READ_TIMEOUT_MS = 15_000;
 /** 开终端、启动 agent、建 workspace（要跑 git）都可能比读操作慢。 */
@@ -171,7 +178,192 @@ const createdTerminalSchema = z.looseObject({ terminal: z.looseObject({ handle: 
 const launchSchema = z.looseObject({ outcome: z.looseObject({ kind: z.string(), handle: z.string().optional(), paneKey: z.string().optional() }) });
 const createdWorktreeSchema = z.looseObject({ worktree: z.looseObject({ id: z.string() }) });
 
+// ---- Chat：RPC 响应的形状 ----
+const chatTurnSchema = z.looseObject({ turnId: z.string(), state: z.string(), outcome: z.string().optional() });
+const chatItemSchema = z.looseObject({
+  itemId: z.string(),
+  revision: z.number().optional(),
+  /** 子 agent 的条目带它；根条目没有。 */
+  agentId: z.string().optional(),
+  body: z.looseObject({
+    kind: z.string(),
+    role: z.string().optional(),
+    blocks: z.array(z.looseObject({ type: z.string(), text: z.string().optional() })).optional(),
+    name: z.string().optional(),
+    input: z.unknown().optional(),
+    state: z.string().optional(),
+  }),
+  turnScope: z.looseObject({ kind: z.string().optional(), turnItemId: z.string().optional() }).optional(),
+});
+const journalCursorSchema = z.looseObject({ epoch: z.string(), sequence: z.number() });
+const chatPageSchema = z.looseObject({
+  working: z.boolean(),
+  actionablePromptIds: z.array(z.string()).optional(),
+  latestTurn: z.looseObject({ itemId: z.string(), turn: chatTurnSchema }).nullable().optional(),
+  items: z.array(z.unknown()).optional(),
+  window: z.looseObject({ nextCursor: journalCursorSchema.nullable().optional() }).optional(),
+  hasOlder: z.boolean().optional(),
+});
+const chatHistorySchema = z.looseObject({ page: chatPageSchema });
+const chatRequestsPageSchema = z.looseObject({
+  restart: z.boolean().optional(),
+  marker: z.looseObject({ version: z.string() }).optional(),
+  json: z.string().optional(),
+  nextCursor: z.number().nullable().optional(),
+});
+const chatRequestItemSchema = z.looseObject({
+  itemId: z.string(),
+  revision: z.number(),
+  body: z.looseObject({
+    kind: z.string(),
+    toolName: z.string().optional(),
+    description: z.string().optional(),
+    detail: z.string().optional(),
+    options: z.array(z.looseObject({ id: z.string(), label: z.string() })).optional(),
+    questions: z.array(z.looseObject({
+      id: z.string(), question: z.string(), multiSelect: z.boolean().optional(),
+      options: z.array(z.looseObject({ id: z.string(), label: z.string() })).optional(),
+    })).optional(),
+  }),
+});
+const chatLaunchSchema = z.looseObject({ outcome: z.looseObject({ kind: z.string(), sessionId: z.string().optional() }) });
+const mutationResultSchema = z.looseObject({
+  ok: z.boolean(),
+  refusal: z.looseObject({
+    code: z.string(),
+    message: z.string().optional(),
+    details: z.looseObject({ reason: z.string().optional() }).optional(),
+  }).optional(),
+  value: z.unknown().optional(),
+});
+const cancelledSchema = z.looseObject({ cancelled: z.boolean().optional() });
+
 interface Entry { worktreeId: string; summary: TerminalSummary }
+
+/** 把 page.items 里的根条目（去掉子 agent）按 itemId 去重成 ChatItem，保持首次出现的顺序。 */
+function projectChatItems(raw: unknown[]): ChatItem[] {
+  const best = new Map<string, { item: ChatItem; revision: number }>();
+  const order: string[] = [];
+  for (const entry of raw) {
+    const parsed = chatItemSchema.safeParse(entry);
+    if (!parsed.success || parsed.data.agentId) continue;
+    const item = toChatItem(parsed.data);
+    if (!item) continue;
+    const revision = parsed.data.revision ?? 0;
+    const existing = best.get(item.itemId);
+    if (existing && existing.revision >= revision) continue;
+    if (!existing) order.push(item.itemId);
+    best.set(item.itemId, { item, revision });
+  }
+  return order.map((key) => best.get(key)!.item);
+}
+
+function toChatItem(item: z.output<typeof chatItemSchema>): ChatItem | null {
+  const body = item.body;
+  if (body.kind === "message") {
+    if (body.role !== "user" && body.role !== "assistant") return null;
+    return { itemId: item.itemId, kind: body.role, text: (body.blocks ?? []).map((block) => block.text ?? "").join("") };
+  }
+  if (body.kind === "tool-call") {
+    return {
+      itemId: item.itemId, kind: "tool", name: body.name ?? "tool",
+      input: body.input === undefined ? null : JSON.stringify(body.input),
+      status: body.state ?? null,
+    };
+  }
+  return null;
+}
+
+/** 本回合（latestTurn）的条目：turnScope.turnItemId 指向当前回合的那些。 */
+function turnItems(page: z.output<typeof chatPageSchema>): ChatItem[] {
+  const latest = page.latestTurn;
+  if (!latest) return [];
+  const scoped = (page.items ?? []).filter((raw) => {
+    const parsed = chatItemSchema.safeParse(raw);
+    return parsed.success && parsed.data.turnScope?.kind === "turn" && parsed.data.turnScope.turnItemId === latest.itemId;
+  });
+  return projectChatItems(scoped);
+}
+
+function rpcErrorMessage(r: Extract<RpcResult, { ok: false }>): string {
+  return `${r.code}: ${r.message}`;
+}
+
+/** 外层 RPC 失败 → ChatResult。只有“请求没送出去”才敢报 not_connected；超时/对端关闭归 unknown。 */
+function chatFailure(r: Extract<RpcResult, { ok: false }>): Extract<ChatResult, { ok: false }> {
+  if (r.kind === "incompatible") return { ok: false, reason: "incompatible", detail: r.message };
+  if (r.kind === "unreachable" && (r.code === "metadata" || r.code === "connect")) return { ok: false, reason: "not_connected", detail: r.message };
+  return { ok: false, reason: "unknown", detail: rpcErrorMessage(r) };
+}
+
+function refusalFailure(code: string, reason: string | undefined, detail: string): Extract<ChatResult, { ok: false }> {
+  if (code === "agent_session_operation_conflict" && reason === "fingerprintMismatch") return { ok: false, reason: "incompatible", detail };
+  if (code === "agent_session_item_revision_stale") return { ok: false, reason: "stale", detail };
+  if (code === "agent_session_already_resolved") return { ok: false, reason: "resolved", detail };
+  if (code === "agent_session_ownership_unknown") return { ok: false, reason: "gone", detail };
+  return { ok: false, reason: "rejected", detail };
+}
+
+/** 写操作的统一解读：外层失败 → 失败；内层 refusal → 业务拒绝；其余成功。 */
+function chatMutation(r: RpcResult): { ok: true; value: unknown } | Extract<ChatResult, { ok: false }> {
+  if (!r.ok) return chatFailure(r);
+  const parsed = mutationResultSchema.safeParse(r.result);
+  if (!parsed.success) return { ok: false, reason: "unknown", detail: "unexpected result" };
+  if (parsed.data.ok) return { ok: true, value: parsed.data.value };
+  const refusal = parsed.data.refusal;
+  if (!refusal) return { ok: false, reason: "unknown", detail: "unexpected refusal" };
+  return refusalFailure(refusal.code, refusal.details?.reason, refusal.message ? `${refusal.code}: ${refusal.message}` : refusal.code);
+}
+
+/** sendChat 只有能证明没生效的才算确定失败。 */
+function sendFromFailure(f: Extract<ChatResult, { ok: false }>): SendResult {
+  const detail = f.detail === undefined ? {} : { detail: f.detail };
+  if (f.reason === "not_connected") return { ok: false, reason: "not_connected", ...detail };
+  if (f.reason === "gone") return { ok: false, reason: "not_found", ...detail };
+  if (f.reason === "unknown") return { ok: false, reason: "unknown", ...detail };
+  // incompatible / stale / resolved / rejected 都能证明这次没有生效。
+  return { ok: false, reason: "rejected", ...detail };
+}
+
+function parseChatRequests(json: string): ChatRequest[] {
+  let raw: unknown;
+  try { raw = JSON.parse(json); } catch { throw new Error("currentRequests returned invalid JSON"); }
+  if (!Array.isArray(raw)) throw new Error("currentRequests returned a non-array");
+  const out: ChatRequest[] = [];
+  for (const entry of raw) {
+    const parsed = chatRequestItemSchema.safeParse(entry);
+    if (!parsed.success) continue;
+    const { itemId, revision, body } = parsed.data;
+    if (body.kind === "approval") {
+      out.push({
+        itemId, revision, kind: "approval", toolName: body.toolName ?? "", description: body.description ?? "",
+        detail: body.detail ?? "", options: (body.options ?? []).map((o) => ({ id: o.id, label: o.label })),
+      });
+    } else if (body.kind === "question") {
+      out.push({
+        itemId, revision, kind: "question",
+        questions: (body.questions ?? []).map((q) => ({
+          id: q.id, question: q.question, multiSelect: q.multiSelect === true,
+          options: (q.options ?? []).map((o) => ({ id: o.id, label: o.label })),
+        })),
+      });
+    }
+  }
+  return out;
+}
+
+/** olderCursor 是不透明字符串：`<sequence>@<epoch>`。 */
+function encodeHistoryCursor(cursor: z.output<typeof journalCursorSchema>): string {
+  return `${cursor.sequence}@${cursor.epoch}`;
+}
+
+function parseHistoryCursor(value: string): { epoch: string; sequence: number } | null {
+  const at = value.indexOf("@");
+  if (at <= 0) return null;
+  const sequence = Number(value.slice(0, at));
+  const epoch = value.slice(at + 1);
+  return Number.isInteger(sequence) && sequence >= 0 && epoch !== "" ? { epoch, sequence } : null;
+}
 
 function sameTurn(a: TerminalSummary, b: TerminalSummary): boolean {
   return a.state === b.state && a.stateStartedAt === b.stateStartedAt && a.lastAssistantMessage === b.lastAssistantMessage;
@@ -179,6 +371,7 @@ function sameTurn(a: TerminalSummary, b: TerminalSummary): boolean {
 
 export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
   const exec = options.exec ?? defaultExec(options.cli);
+  const rpc = createOrcaRpc({ userDataPath: options.userDataPath });
 
   async function call(args: string[], timeoutMs: number): Promise<Call> {
     const r = await exec(args, timeoutMs);
@@ -443,6 +636,139 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
         out.push({ role: e.role, text, tools });
       }
       return out;
+    },
+
+    // ---- Chat 形态：走 RPC ----
+
+    async chatAvailability() {
+      const r = await rpc.call("agentSession.agents", {});
+      if (r.ok) return "available";
+      return r.kind === "incompatible" ? "incompatible" : "unreachable";
+    },
+
+    async readChatTurn(sessionId) {
+      // 每周期读 tail、limit 200；不读 before/after 增量，按 itemId 取最高 revision。
+      const r = await rpc.call("agentSession.history", { sessionId, direction: "tail", limit: 200 });
+      if (!r.ok) {
+        // 会话不存在（recordMissing）：返回 null，让上层按“绑定丢失”处理。
+        if (r.code === "agent_session_identity_required") return null;
+        throw new Error(rpcErrorMessage(r));
+      }
+      const parsed = chatHistorySchema.safeParse(r.result);
+      if (!parsed.success) throw new Error("agentSession.history returned an unexpected shape");
+      const page = parsed.data.page;
+      return {
+        working: page.working,
+        actionablePromptIds: page.actionablePromptIds ?? [],
+        turn: page.latestTurn ? { turnId: page.latestTurn.turn.turnId, state: page.latestTurn.turn.state } : null,
+        items: turnItems(page),
+      } satisfies ChatTurnView;
+    },
+
+    async readChatHistory(sessionId, before, limit) {
+      const n = Math.min(Math.max(1, Math.floor(limit)), 200);
+      const cursor = before === null ? null : parseHistoryCursor(before);
+      const params = cursor
+        ? { sessionId, direction: "before", cursor, limit: n }
+        : { sessionId, direction: "tail", limit: n };
+      const r = await rpc.call("agentSession.history", params);
+      if (!r.ok) {
+        if (r.code === "agent_session_identity_required") return { items: [], olderCursor: null };
+        throw new Error(rpcErrorMessage(r));
+      }
+      const parsed = chatHistorySchema.safeParse(r.result);
+      if (!parsed.success) throw new Error("agentSession.history returned an unexpected shape");
+      const page = parsed.data.page;
+      const next = page.window?.nextCursor ?? null;
+      return {
+        items: projectChatItems(page.items ?? []),
+        olderCursor: page.hasOlder === true && next ? encodeHistoryCursor(next) : null,
+      };
+    },
+
+    async pendingChatRequests(sessionId) {
+      // 随机 version 起步，restart 就换新 version 从头读，最多重读 3 次。
+      let version: string = randomUUID();
+      let cursor: number | undefined;
+      let restarts = 0;
+      let json = "";
+      for (let guard = 0; guard < 64; guard += 1) {
+        const r = await rpc.call("agentSession.currentRequests", { sessionId, version, ...(cursor === undefined ? {} : { cursor }) });
+        if (!r.ok) {
+          if (r.code === "agent_session_identity_required") return [];
+          throw new Error(rpcErrorMessage(r));
+        }
+        const parsed = chatRequestsPageSchema.safeParse(r.result);
+        if (!parsed.success) throw new Error("agentSession.currentRequests returned an unexpected shape");
+        const page = parsed.data;
+        if (page.restart === true) {
+          restarts += 1;
+          if (restarts > 3 || !page.marker) throw new Error("agentSession.currentRequests kept restarting");
+          version = page.marker.version;
+          cursor = undefined;
+          json = "";
+          continue;
+        }
+        json += page.json ?? "";
+        if (page.nextCursor === null || page.nextCursor === undefined) return parseChatRequests(json);
+        cursor = page.nextCursor;
+      }
+      throw new Error("agentSession.currentRequests did not finish");
+    },
+
+    async sendChat(sessionId, text) {
+      // 空字符串会被当成没有正文；先拦下。
+      if (text === "") return { ok: false, reason: "rejected", detail: "empty text" };
+      const r = await rpc.mutate({
+        method: "agentSession.send", sessionId,
+        fields: { body: { kind: "message", role: "user", blocks: [{ type: "text", text }] } },
+      });
+      const m = chatMutation(r);
+      return m.ok ? { ok: true } : sendFromFailure(m);
+    },
+
+    async cancelChat(sessionId, turnId) {
+      const m = chatMutation(await rpc.mutate({ method: "agentSession.cancel", sessionId, fields: { turnId } }));
+      if (!m.ok) return m;
+      const value = cancelledSchema.safeParse(m.value);
+      return { ok: true, cancelled: value.success && value.data.cancelled === true };
+    },
+
+    async respondApproval(sessionId, itemId, revision, optionId) {
+      // RPC 名与指纹域名不同：指纹用 `agentSession.respondTo:approval`。
+      const m = chatMutation(await rpc.mutate({
+        method: "agentSession.respondToApproval", fingerprintMethod: "agentSession.respondTo:approval", sessionId,
+        fields: { itemId, expectedRevision: revision, optionId },
+      }));
+      return m.ok ? { ok: true } : m;
+    },
+
+    async respondQuestion(sessionId, itemId, revision, questionId, optionId) {
+      const m = chatMutation(await rpc.mutate({
+        method: "agentSession.respondToQuestion", fingerprintMethod: "agentSession.respondTo:question", sessionId,
+        fields: { itemId, expectedRevision: revision, answers: [{ questionId, optionIds: [optionId] }] },
+      }));
+      return m.ok ? { ok: true } : m;
+    },
+
+    async launchChat(worktreeId, agent) {
+      // Chat 会话在发出第一条消息之前不出现在快照里，所以这里不轮询快照。
+      const c = await call(["agent", "launch", `--agent=${agent}`, "--surface=chat", `--worktree=id:${worktreeId}`, "--json"], WRITE_TIMEOUT_MS);
+      if (!c.ok) {
+        if (c.kind === "cli" && c.code === "agent_launch_surface_unavailable") return { ok: false, reason: "unsupported", detail: c.message };
+        return { ok: false, reason: "failed", detail: failureText(c) };
+      }
+      const parsed = chatLaunchSchema.safeParse(c.result);
+      if (!parsed.success || parsed.data.outcome.kind !== "structured" || !parsed.data.outcome.sessionId) {
+        return { ok: false, reason: "failed", detail: "agent launch did not open a chat session" };
+      }
+      return { ok: true, target: { kind: "chat", worktreeId, sessionId: parsed.data.outcome.sessionId } };
+    },
+
+    async closeChat(sessionId) {
+      // close 参数严格为 { sessionId }，不带 envelope。
+      const r = await rpc.call("agentSession.close", { sessionId });
+      return r.ok ? { ok: true } : chatFailure(r);
     },
 
     onChange(handler) {

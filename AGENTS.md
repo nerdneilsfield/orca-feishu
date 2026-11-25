@@ -6,7 +6,7 @@ Guidance for coding agents working in this repository. `CLAUDE.md` points here; 
 
 orca-feishu lets one Feishu/Lark user drive the coding agents running in [Orca IDE](https://github.com/stablyai/orca) from a private chat: pick a workspace and a terminal, send prompts, watch the reply, answer permission prompts, get told when a turn ends, and run shell commands on the host.
 
-It is a standalone Node process that runs on the same machine as `orcad`, Orca's headless runtime, and controls it through the `orca-ide` CLI with `--json`. The owner's Orca desktop app runs on a laptop that is often asleep; this process must not depend on it.
+It is a standalone Node process that runs on the same machine as `orcad`, Orca's headless runtime, and controls it through the `orca-ide` CLI with `--json`. It supports two agent kinds: agent CLIs in Orca terminals (driven through the CLI) and Orca-hosted Chat sessions (driven through `orcad`'s Unix socket RPC; the client is `server/orca-rpc.ts`). When the RPC is unavailable or incompatible, Chat falls back to read-only. The owner's Orca desktop app runs on a laptop that is often asleep; this process must not depend on it.
 
 The code was ported from paseo-feishu; the design and the verified facts about the Orca CLI are in `docs/plans/2026-11-24-orca-port.md`.
 
@@ -24,11 +24,13 @@ The code was ported from paseo-feishu; the design and the verified facts about t
 npm install
 npm run typecheck                         # tsc --noEmit
 npm test                                  # vitest run
+npm run build                             # tsup: bundle the CLI into dist/cli.js (the published bin)
+npm run dev                               # tsx cli.ts, run from source
 npx vitest run test/session.test.ts       # one file
 npx vitest run test/session.test.ts -t "queue"   # one test by name
 ```
 
-There is no build step and no linter.
+There is no linter.
 
 The Orca CLI on this machine is `~/.orca/cli/bin/orca-ide`, registered by `orcad` itself and matched to its version. A bare `orca` on Linux is usually the GNOME screen reader. Useful when working on the adapter:
 
@@ -72,6 +74,7 @@ Tests are vitest, in `test/`, one file per server module, against hand-written f
 - Only the configured owner's private chat is served. Do not loosen `channel.ts` checks to make something work.
 - `/shell` runs arbitrary commands as the user. The dangerous-command confirmation in `server/shell.ts` is a real guard, not ceremony.
 - `.cw/` and `package-lock.json` are git-ignored on purpose.
+- Never log or echo Orca's `authToken` (from `orca-runtime.json`). It authenticates every RPC call; `server/orca-rpc.ts` keeps it in a local variable and `server/log.ts` redacts it, and the Feishu chat is not covered by log redaction.
 
 ## Counterweight
 

@@ -1,20 +1,22 @@
 **English** | [简体中文](../zh-CN/setup.md)
 
-# Setup guide
+# Setup
 
-This guide takes you from nothing to a working bot: create a Feishu/Lark app, run orca-feishu next to `orcad`, and have a first conversation. Every setting, command and limit is listed in the [reference](./reference.md).
+This guide takes you from nothing to a working bot: create a Feishu/Lark app, install orca-feishu on the machine that runs `orcad`, have a first conversation, and then hand the process to systemd. For daily use see [Usage](./usage.md), for every setting see [Reference](./reference.md), and when something fails see [Troubleshooting](./troubleshooting.md).
 
-Feishu and Lark are one product under two names, Feishu in China and Lark elsewhere. The steps are the same. Only the developer console address and the `FEISHU_DOMAIN` setting differ.
+Feishu and Lark are one product under two names, Feishu in China and Lark elsewhere. The steps are the same. Only the developer console address and the `ORCA_FEISHU_DOMAIN` setting differ.
 
 ## Before you begin
 
-- Orca is installed on the machine that will run orca-feishu, and `orcad` is running there. `orcad` registers its CLI at `~/.orca/cli/bin/orca-ide`. Check it with `~/.orca/cli/bin/orca-ide status --json`. The Orca desktop app does not need to be open.
+- Orca is installed on the machine that will run orca-feishu, and `orcad` is running there. `orcad` registers its CLI at `~/.orca/cli/bin/orca-ide`. If `~/.orca/cli/bin/orca-ide status --json` returns a status, both the CLI and `orcad` work. The Orca desktop app does not need to be open.
 - Node.js 22 or later and npm are installed on that machine.
 - You have a Feishu/Lark account that can create a custom (self-built) app. If your organization reviews app releases, an administrator has to approve the version you publish in step 6.
 
+Chat mode needs no extra setup. orca-feishu reads the socket address and token of `orcad` from `~/.orca/orca-runtime.json`. That file holds a token: do not open it or paste its content anywhere.
+
 ## 1. Create the app
 
-Console labels below follow the official English documentation and may differ slightly after a console redesign.
+Create a separate Feishu/Lark app for this project. Do not share one app's credentials with other programs. Console labels below follow the official English documentation and may differ slightly after a console redesign.
 
 1. Open the developer console and create a custom app (also called an enterprise self-built app):
    - Feishu: <https://open.feishu.cn/app>
@@ -48,35 +50,42 @@ Alternatively, call the **Obtain user ID via email or mobile number** API, which
 
 ## 4. Install and start
 
-On the machine that runs `orcad`:
+On the machine that runs `orcad`, install globally (Node.js 22 or later):
 
 ```bash
-git clone https://github.com/nerdneilsfield/orca-feishu.git
-cd orca-feishu
-npm install
+npm install -g @nerdneilsfield/orca-feishu
 ```
 
-Set the variables in the shell that will start the process:
+This installs the command `orca-feishu`. `orca-feishu --help` prints its usage.
+
+All configuration comes from environment variables. The three required ones can be set in the shell that starts the process:
 
 ```bash
-export FEISHU_APP_ID=<App ID>
-export FEISHU_APP_SECRET=<App Secret>
-export FEISHU_OWNER_OPEN_ID=<your open_id>
+export ORCA_FEISHU_APP_ID=<App ID>
+export ORCA_FEISHU_APP_SECRET=<App Secret>
+export ORCA_FEISHU_OWNER_OPEN_ID=<your open_id>
 ```
 
-Add these only if they apply:
-
-- Lark: `FEISHU_DOMAIN=lark`. Without it the bot connects to Feishu.
-- The CLI is not at `~/.orca/cli/bin/orca-ide`: `ORCA_CLI=<path>`.
-- You want the state file elsewhere: `STATE_FILE=<path>`.
-
-Start it in the foreground:
+You can also write the variables into a file and load it with `--env-file`. Put one `KEY=value` per line, without `export` and without quotes. Set the file's mode to 600, because it holds the App Secret:
 
 ```bash
-npm start
+orca-feishu --env-file <path to file>
 ```
 
-The log shows `startup.config.loaded` and then `startup.ready` once the Feishu/Lark connection is up. If a required variable is missing, the log shows `missing required env: …` and the process exits with status 1.
+Set these only if they apply:
+
+- Lark: `ORCA_FEISHU_DOMAIN=lark`. Without it the bot connects to Feishu.
+- The CLI is not at `~/.orca/cli/bin/orca-ide`: `ORCA_FEISHU_ORCA_CLI=<path>`.
+- The user data directory of `orcad` is not `~/.orca`: `ORCA_USER_DATA_PATH=<directory>`.
+- You want the state file elsewhere: `ORCA_FEISHU_STATE_FILE=<path>`.
+
+[Reference](./reference.md#environment-variables) describes each variable. Start it in the foreground:
+
+```bash
+orca-feishu
+```
+
+The log shows `startup.config.loaded`, and `startup.ready` once the Feishu/Lark connection is up. If a required variable is missing, the log shows `orca-feishu: missing required env: …` and the process exits with status 1.
 
 If Orca cannot be reached at startup, the process still starts. Cards say "Orca 未连接" until a poll succeeds.
 
@@ -99,13 +108,11 @@ Permission, event and callback changes take effect only after you publish a new 
 
 1. In Feishu/Lark, open a private chat with your bot and send any text. This message is not forwarded anywhere.
 2. A card titled "Orca · 选择 workspace" lists the workspaces Orca knows about, five per page.
-3. Press **展开** on a workspace. The card now lists its terminals. Press **切换** on one. The card becomes "Orca · 当前终端".
-4. Send a text message. The bot answers "Orca 已受理（非任务完成），进展将在回复卡显示。" and the text appears in that terminal.
-5. The reply card follows the turn. When the agent finishes, the bot sends "`<terminal title>` · 已完成" and the reply card shows the final answer.
+3. Press **展开** on a workspace. The card now lists its terminals and Chats. Press **切换** on one. For a terminal the card becomes "Orca · 当前终端", for a Chat it becomes "Orca · 当前 Chat".
+4. Send a text message. The bot answers "Orca 已受理（非任务完成），进展将在回复卡显示。" and the text appears in that terminal or Chat.
+5. The reply card follows the turn. When the turn ends, the bot sends "`<title>` · 已完成" and the reply card shows the final answer.
 
-To start an agent from chat instead, press **启动 agent** on the terminal list, or **新开终端** for a plain shell. The [reference](./reference.md#cards) lists all cards.
-
-If no card arrives, see [Troubleshooting](#troubleshooting).
+To start an agent from chat, press **启动 agent** on the list; for a plain shell, press **新开终端**. [Usage](./usage.md) covers the rest.
 
 ## Run under systemd
 
@@ -120,12 +127,12 @@ chmod 600 ~/.config/orca-feishu/env
 Edit the file and add your values:
 
 ```ini
-FEISHU_APP_ID=<App ID>
-FEISHU_APP_SECRET=<App Secret>
-FEISHU_OWNER_OPEN_ID=<your open_id>
+ORCA_FEISHU_APP_ID=<App ID>
+ORCA_FEISHU_APP_SECRET=<App Secret>
+ORCA_FEISHU_OWNER_OPEN_ID=<your open_id>
 ```
 
-`EnvironmentFile=` reads plain `KEY=value` lines, without `export` and without quotes. Put `FEISHU_DOMAIN=lark` and any other variable from step 4 in the same file.
+`EnvironmentFile=` reads plain `KEY=value` lines, without `export` and without quotes. Put `ORCA_FEISHU_DOMAIN=lark` and any other variable from step 4 in the same file.
 
 Create `~/.config/systemd/user/orca-feishu.service`:
 
@@ -134,9 +141,8 @@ Create `~/.config/systemd/user/orca-feishu.service`:
 Description=orca-feishu: drive Orca agents from Feishu/Lark
 
 [Service]
-WorkingDirectory=%h/orca-feishu
 EnvironmentFile=%h/.config/orca-feishu/env
-ExecStart=/usr/bin/npm start
+ExecStart=/usr/bin/orca-feishu
 Restart=on-failure
 RestartSec=5
 
@@ -144,7 +150,7 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-Adjust two paths: `WorkingDirectory` is your checkout, and `ExecStart` needs the absolute path of npm (`command -v npm`). `%h` is your home directory. A systemd unit does not read your shell profile, so if Node comes from a version manager you probably also need a `PATH` line in the unit. This is an inference; it has not been tested here.
+`ExecStart` needs the absolute path of the globally installed `orca-feishu`. Find it with `command -v orca-feishu`. If Node comes from a version manager, the path differs with the manager and the Node version. `%h` is your home directory. A systemd unit does not read your shell profile, so if Node comes from a version manager you probably also need a `PATH` line in the unit so the command can find `node`. This is an inference; it has not been tested here.
 
 Start and watch it:
 
@@ -156,11 +162,26 @@ journalctl --user -u orca-feishu.service -f
 
 orca-feishu does not have to start after `orcad`. While Orca is unreachable, cards say "Orca 未连接", and the process recovers once a poll succeeds.
 
-A user service normally stops when your last login session ends. `loginctl enable-linger` is meant to keep it running without a login session. This guide has not tested that on any system.
+A user service normally stops when your last login session ends. `loginctl enable-linger` is meant to keep it running without a login session. This guide has not tested that on any system, so verify it yourself.
 
 Stopping orca-feishu does not stop agents, because they run inside `orcad`. A turn that finishes while orca-feishu is stopped is not announced.
 
-## Optional bot menu
+## Upgrade
+
+Install the latest version globally, then restart the process:
+
+```bash
+npm install -g @nerdneilsfield/orca-feishu@latest
+systemctl --user restart orca-feishu.service
+```
+
+Without systemd, stop the foreground process and run `orca-feishu` again.
+
+Older versions used `FEISHU_*`, `STATE_FILE` and `ORCA_CLI`. These are no longer read. When you upgrade, rename the variables in your environment file: `ORCA_FEISHU_APP_ID`, `ORCA_FEISHU_APP_SECRET`, `ORCA_FEISHU_OWNER_OPEN_ID`, `ORCA_FEISHU_DOMAIN`, `ORCA_FEISHU_STATE_FILE`, `ORCA_FEISHU_ORCA_CLI`. The default state file path did not change, so if you never set `STATE_FILE`, leave it alone.
+
+The state file carries a version number. When orca-feishu reads a version 2 file, it migrates it to version 3: the existing binding is recognized as a terminal binding, and the queue and everything else stay as they were. A version 1 file cannot be migrated, and the process exits with `state file is corrupt`; see [Troubleshooting](./troubleshooting.md#the-process-exits-right-after-starting).
+
+## Optional: bot menu
 
 In the developer console you can add bot menu items that send a command as text. Use the command itself as the menu name and choose **Send text message** as the action:
 
@@ -172,38 +193,6 @@ In the developer console you can add bot menu items that send a command as text.
 
 Some console versions send the menu name as the message and have no separate content field. If yours has one, put the same command text there. Publish a new version afterwards. orca-feishu does not read menu events: the text arrives as an ordinary private message.
 
-## Everyday use
-
-- **Send a prompt:** with a terminal bound, any text goes to it. A message sent while the agent is busy follows `/behavior`; see the [reference](./reference.md#when-the-agent-is-busy).
-- **Switch terminal:** send `/sessions`, or press **选择终端** on any navigation row.
-- **Check the binding:** send `/status`.
-- **Overview:** send `/overview`.
-- **Answer a prompt:** when an agent waits for input, an "Orca · 需要处理" card shows the terminal screen. Read it before pressing, because the key is sent as it is.
-- **Run a host command:** send `/shell <command>`.
-- **Other terminals:** when a terminal you are not bound to finishes a turn or waits for input, a short card appears with **切到这个终端**.
-
-Only text and rich-text messages are forwarded. Other message types are ignored without a reply.
-
-## Troubleshooting
-
-Start with the log: `journalctl --user -u orca-feishu.service` under systemd, otherwise the terminal where you ran `npm start`.
-
-| Symptom | Likely cause | What to do |
-| --- | --- | --- |
-| Exit with `missing required env: …` | The variables are not in the environment that starts the process | Export them in that shell, or fix `EnvironmentFile=`, then start again. |
-| Exit with `state file is corrupt` | The state file is not valid JSON, or was written by an older version with a different format | Move it aside with `mv` and start again. The binding is lost, so choose a terminal again. |
-| Exit with `could not resolve bot identity` or another Feishu/Lark error | Wrong App ID or App Secret, the Bot capability is off, or `FEISHU_DOMAIN` does not match your account | Recheck both values and the Bot capability. For a Lark account set `FEISHU_DOMAIN=lark`. |
-| Running, but messages get no reply | The version is not published, `im.message.receive_v1` is not subscribed, the method is not the long connection, or the sender is not `FEISHU_OWNER_OPEN_ID` | Recheck steps 5 and 6. A log line `feishu.message.rejected` with `reason` `sender_not_allowed` means the open_id is wrong. |
-| Cards arrive, buttons do nothing | `card.action.trigger` is not subscribed, or its method is not the long connection | Recheck items 3 and 4 in step 5. |
-| Picker says "Orca 未连接，操作不可用" | The `orca-ide` CLI cannot run, or `orcad` is not running | Run `~/.orca/cli/bin/orca-ide status --json` as the user that runs orca-feishu. Set `ORCA_CLI` if the CLI is elsewhere. |
-| Bot replies "Orca 未连接，消息未发送" | The last poll of Orca failed | Check that `orcad` is running. It recovers after the next successful poll. |
-| Bot replies "当前终端不可用（不存在或已关闭），消息未发送，请重新选择终端。" | The terminal was closed, or `orcad` restarted | Choose a terminal again with `/sessions`. |
-| Bot replies "发送结果不确定，请到 Orca 核对，未自动重发" | The send was attempted but no clear result came back | Look at the terminal in Orca and decide whether to send again. |
-| Toast "卡片已过期，请重新打开" | You pressed a button on an old card | Send `/sessions` or `/status` for a current card. |
-| Toast "提示已变化，请看最新的卡" | The prompt changed after the key card was sent | Use the newest card. |
-
-The log does not contain the App Secret or the text of your prompts. Error lines include the message of the underlying library error, so read a log before sharing it.
-
 ## Uninstall
 
 Stop the process with Ctrl-C, or stop and remove the service:
@@ -211,6 +200,7 @@ Stop the process with Ctrl-C, or stop and remove the service:
 ```bash
 systemctl --user disable --now orca-feishu.service
 rm ~/.config/systemd/user/orca-feishu.service
+npm uninstall -g @nerdneilsfield/orca-feishu
 ```
 
 Stopping orca-feishu does not affect any agent or terminal in Orca. It does not delete the state file or the `jobs/` directory next to it. Delete `~/.orca-feishu/` yourself if you want them gone.

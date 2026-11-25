@@ -6,69 +6,64 @@
 
 # orca-feishu
 
-orca-feishu is a Node process that lets you drive the coding agents running in [Orca](https://github.com/stablyai/orca) terminals from a private chat in Feishu or Lark.
+orca-feishu is a standalone Node process that runs on the same machine as `orcad`, the headless runtime of Orca IDE, and lets one Feishu or Lark user drive the agents in [Orca](https://github.com/stablyai/orca) from a private chat. From the chat you pick a workspace and a session, send prompts, read replies, answer an agent's approval requests and questions, get a message when a turn ends, and run shell commands on the host.
 
-## Why it exists
+It is meant for this setup: workspaces and agents live in `orcad` on a server, and the Orca desktop app sits on a laptop that is often closed. orca-feishu does not need the desktop app to be online.
 
-Orca's desktop app often runs on a laptop that is closed most of the time, while the workspaces and agents live on a server, inside `orcad`, Orca's headless runtime. orca-feishu runs on that server next to `orcad`. It talks to Orca through the `orca-ide` CLI, so it works with the laptop shut. You use your phone to see what an agent is doing, answer it, and start the next job.
+> **Status:** experimental. Terminal mode has been run against a real `orcad`, and the Chat-mode RPC was checked on Orca 1.4.268. The Feishu/Lark connection was replaced by a stand-in in those runs, so a real app with real messages and card buttons has not been run end to end.
 
-## Features
+## Two kinds of agent
 
-- Lists workspaces and their terminals as cards. Pick one terminal, and your text messages go to it.
-- Opens terminals, starts agent CLIs (claude, codex, and others), creates workspaces, and closes terminals from chat.
-- Keeps one reply card per turn up to date while the agent works, and sends a short message when the turn is done.
-- When an agent waits for input, shows the terminal screen with key buttons: 1 to 4, arrows, Tab, Enter, y, n, Esc.
-- Handles messages sent while the agent is busy in one of three ways: queue them, send them straight in, or interrupt first.
-- Tells you when a terminal you are not bound to finishes a turn or waits for input, with a button to switch to it.
-- Shows the recent conversation (`/history`), an overview of Orca and the host (`/overview`), and runs shell commands on the host (`/shell`) with a confirmation step for dangerous ones.
-- Serves exactly one Feishu/Lark user, in a private chat only. Works with Feishu (China) and Lark (international).
+orca-feishu drives two kinds of agent in Orca. The picker lists both under the same workspace and you use them the same way. They differ in what the reply card shows and how you answer an agent's prompt.
 
-> **Status:** experimental. The Orca side has been run against a real `orcad` with a stand-in for the Feishu/Lark connection. The Feishu/Lark side (a real app, real messages, card buttons) has not been run end to end.
+| | Terminal mode | Chat mode |
+| --- | --- | --- |
+| What the agent is | An agent CLI (claude, codex, and others) running in an Orca terminal | A structured session hosted by Orca |
+| How it is driven | The `orca-ide` CLI | The CLI plus `orcad`'s Unix socket RPC (an undocumented protocol) |
+| Reply card | The last 20 lines of the terminal screen | Assistant text and tool calls |
+| When the agent needs you | The screen is shown and you answer with key buttons | Approvals and single-choice questions get option buttons |
+| Cancel | No cancel button | A "取消" button on the reply card cancels that one turn |
+| History | The latest 100 messages | Can be paged back without a fixed limit |
+
+Chat mode depends on the undocumented RPC. When the RPC is unreachable, or does not match the installed Orca version, Chat sessions become read-only: you can still select them and read their history, but you cannot send messages, answer approvals, cancel, or close.
 
 ## Requirements
 
 - A machine with Orca installed and `orcad` running. The Orca desktop app does not need to be open.
-- Node.js 22 or later and npm.
-- A Feishu or Lark account that can create a custom (self-built) app, and its App ID, App Secret and your open_id.
+- Node.js 22 or later, and npm.
+- A Feishu or Lark account that can create a custom (self-built) app.
 
-## Quick start
+## Shortest path to a running bot
 
-```bash
-git clone https://github.com/nerdneilsfield/orca-feishu.git
-cd orca-feishu
-npm install
+1. In the Feishu/Lark developer console, create a custom app, add the Bot capability, grant the permissions, and collect the App ID, the App Secret and your own open_id. See [Setup](docs/en/setup.md#1-create-the-app).
+2. On the machine that runs `orcad`, install globally:
 
-export FEISHU_APP_ID=<App ID>
-export FEISHU_APP_SECRET=<App Secret>
-export FEISHU_OWNER_OPEN_ID=<your open_id>
-# Lark (international) only: export FEISHU_DOMAIN=lark
+   ```bash
+   npm install -g @nerdneilsfield/orca-feishu
+   ```
 
-npm start
-```
+3. Set the environment variables and start. For Lark (international), also set `ORCA_FEISHU_DOMAIN=lark`. You can instead put the variables in a file and load it with `orca-feishu --env-file <path>`.
 
-Then send any message to the bot in a private chat. It answers with a card for choosing a workspace. The [setup guide](docs/en/setup.md) covers creating the Feishu/Lark app, permissions, subscriptions and running under systemd.
+   ```bash
+   export ORCA_FEISHU_APP_ID=<App ID>
+   export ORCA_FEISHU_APP_SECRET=<App Secret>
+   export ORCA_FEISHU_OWNER_OPEN_ID=<your open_id>
+   orca-feishu
+   ```
 
-## Configuration
-
-| Variable | Required | Default | Purpose |
-| --- | --- | --- | --- |
-| `FEISHU_APP_ID` | yes | | App ID of the Feishu/Lark app |
-| `FEISHU_APP_SECRET` | yes | | App Secret of the app |
-| `FEISHU_OWNER_OPEN_ID` | yes | | open_id of the one user the bot serves |
-| `FEISHU_DOMAIN` | no | Feishu (China) | `lark` for Lark, or a full URL for a private deployment |
-| `ORCA_CLI` | no | `~/.orca/cli/bin/orca-ide` | Path of the `orca-ide` CLI |
-| `STATE_FILE` | no | `~/.orca-feishu/state.json` | Where the state is saved |
-
-The [reference](docs/en/reference.md) describes every variable, command, card and limit.
+4. With the process running, subscribe to the long-connection events and the card callback in the developer console, and publish the app version. See [Setup](docs/en/setup.md#5-turn-on-the-long-connection-and-subscribe).
+5. Open a private chat with the bot in Feishu/Lark and send any text. The bot answers with a card titled "Orca · 选择 workspace".
 
 ## Documentation
 
-- [Setup guide](docs/en/setup.md): Feishu/Lark app, installation, systemd, first conversation, troubleshooting.
-- [Reference](docs/en/reference.md): configuration, commands, cards, queue rules, state file, known limits.
+- [Setup](docs/en/setup.md): create the Feishu/Lark app, install, configure, first conversation, systemd, upgrade.
+- [Usage](docs/en/usage.md): tasks in order: pick a session, send messages, answer prompts, cancel, read history, manage terminals and Chats, run shell commands.
+- [Reference](docs/en/reference.md): environment variables, commands, cards and buttons, queue rules, reply texts, the state file, the differences between the two modes, known limits.
+- [Troubleshooting](docs/en/troubleshooting.md): find the cause and the fix by symptom.
 
 ## Derived from
 
-orca-feishu is derived from [paseo-feishu](https://github.com/nerdneilsfield/paseo-feishu). It keeps the chat interaction and replaces everything below it.
+orca-feishu is derived from [paseo-feishu](https://github.com/nerdneilsfield/paseo-feishu). It keeps the chat interaction and replaces everything below it with Orca. This repository is <https://github.com/nerdneilsfield/orca-feishu>.
 
 ## License
 

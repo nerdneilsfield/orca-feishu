@@ -488,4 +488,31 @@ Evidence:
 
 文档：`docs/en`、`docs/zh-CN` 的 reference/usage 补上“刚绑定的 Chat 忙闲未知时一律入队”的说明与固定文案。
 
+## 代码审阅处理（第四轮）
+
+基线 `6570736` 由 A、B 与内部复核者复审第三轮的修复。第三轮的大部分已修好，以下是仍成立的窄窗口与新问题，用户要求全部修；都是原地复查或把时序前移的小改动，不引入新的状态机。本轮由主 agent 实现、自查、冒烟。逐条如下。
+
+**1. 排队分支写盘后不复查（B 新问题）。** `routeText` 的 Chat 排队分支（`queueInstead`）在 `await enqueueSave()` 之后只按绑定发回复，不复查会话是否开始关闭、绑定是否已切走。写盘期间发生 `/close` 或切换时，这条会静默留在已关闭或旧会话的队列里、且没有回复。修法：写盘后复查 `closingChats` 与 `isCurrentScope`；命中就用 `revertChatQueue` 把它从队列移除、记 `rejected`，回复“会话已关闭，这条消息未发送。”或“会话已切换，这条消息未发送。”。`interrupt` 打断失败改走队列的那条（`notInterrupted`）同样复查。测试：`test/session.test.ts`「忙时排队：受理后在落盘处被按住、期间绑定切走：这条不会静默留在旧会话的队列里」。
+
+**2. 出队在写盘后不复查忙闲与代次（A、B、内部复核残留一）。** `flushQueueOnce` 在 `claimInFlight` 写盘之后只复查关闭与目标键；写盘期间切走再切回、或会话又开始忙时会照发，把队首并进正在跑的回合。修法：`claimInFlight` 之后复查绑定代次仍等于出队开始时（`snapshot.generation`）；真正 `sendChat` 之前（写队列内）再复查代次、不在关闭中、`liveReplies.isBusy(cur)` 为假（含状态未知）；任一不满足就把在途记录放回队首。测试：`test/session.test.ts`「出队写盘期间会话又变忙（新回合开跑）：队首放回队列，不并进新的回合」。
+
+**3. 启动窗口：绑定 Chat 时核对之前被当成空闲（A 第 2、5 项）。** `startup()` 在 `await orca.readChatTurn()` 期间还没有绑定 Chat，`isBusy`/`chatStateUnknown` 都返回假；这期间一次成功轮询会把落盘队首发进正在跑的回合，手发的文字也会直发。修法：`startup()` 一开始（任何 await 之前）若绑定的是 Chat，就先以“状态未知”`liveReplies.bind(currentScope())`；核对读到视图后再作为基线绑定。测试：`test/session.test.ts`「启动核对还没读完（绑定 Chat）时发消息与出队：忙闲未知，进队列、不出队；核对完成后按视图处理」。
+
+**4. 启动核对的迟到结果装进别的绑定（A 新问题）。** 启动读 A 期间用户切到 B，A 的结果会盖住 B 的视图（之后打断 B 会拿 A 的 turnId）。修法：`startup()` 记下开始的代次，结束时代次变了就丢弃结果（`live-replies` 已由那次切换绑到新目标）。测试：`test/session.test.ts`「启动核对读到的是 A、期间用户切到了 B：迟到的结果不装到 B 上（B 的视图保留）」。
+
+**5. interrupt 的 turnId 在写队列里延迟解析（A 新问题）。** `waitChatInterrupt` 在写队列里（每个轮询周期）重新解析当前回合，受理时是 A、执行时可能解析到 B 并取消 B。修法：受理、决定走 `interrupt` 时就把 `liveReplies.chatTurnId` 记下来传给 `waitChatInterrupt`；执行时当前回合不是记下的那个（或受理时没有可取消的回合）就返回“打断没有生效”，不取消任何回合，入队并提示。测试：`test/session.test.ts`「interrupt 的 turnId 取受理时的那个：受理时还没有可取消的回合，之后新回合出现也不取消它」（原实现会 `cancelChat(tB)`）。
+
+**6. 读回合一直失败导致队列静默滞留（A、内部复核残留二）。** `readChatTurn` 持续报普通错误（例如 `agent_session_journal_unreadable`）而可用性探测仍成功时，状态一直未知、队列静默卡着。修法：保持阻止出队、不丢消息；`live-replies.ts` 的 `ChatBranch` 加 `readFailures`/`readFailureNotified`，状态未知且连续 3 个成功轮询周期读回合都失败时用 `notifyChatReadFailure` 发一次“读取会话状态失败（<错误码>），排队的消息暂不发送，请到 Orca 查看”，恢复（读到一次）后归零。测试：`test/live-replies.test.ts`「状态未知时接连 3 个成功周期读不到回合：提示一次并继续阻止出队；再失败不重复提示，恢复后不再提示」（`FakeOrca.chatTurns` 支持脚本化 `Error`）。
+
+**7. B 测试缺口。** 补两条单元测试：`test/session.test.ts`「steer：第一条在途、第二条并发、再 /close：关闭被挡下（还有一条在发），两条都发出，没有在关闭之后再落地」（`handleCloseChat` 在发送位置占用时拒关）；「启动时 RPC 不可达、恢复后 Chat 正在跑：恢复后首个周期不当成空闲出队，等这一轮结束才发」。
+
+验证：`npm run typecheck`、`npm test`（11 文件 363 个测试）、`npm run build` 全过。第 1–6 条新测试都在改回修复前会失败（逐条手工回退核验过）。真实冒烟复用并扩展 `/tmp/orca-feishu-chat/fix-smoke/smoke.ts`（未进仓库，日志 `smoke4.log`），只在测试项目 `99c60c7b-…::/tmp/orca-feishu-spike/repo` 里操作，全程 `PROBLEMS: none`：
+
+- a. 选中一个正在跑长回合的 Chat（旗标文件循环保证长回合），切走再切回后立刻手发一条：回复“正在读取会话状态，消息已排队…”，4 秒后仍在队列、没有被发进正在跑的这一轮；放开旗标后长回合结束才发出，SMOKE-RUNNING 是新回合（`turnScope: thread`）。
+- b. 阻塞的长回合期间重启 session：队列不出队，重启后立刻再发一条也进队列；长回合结束才逐条发出、三次提醒、队列清空，六回合都对。
+- b2（新增）. 长回合运行中重启 session，启动核对完成前立刻发一条：进队列（`已排队（第 1 条）…`），核对读到正在跑的回合后不出队，长回合结束才发出、各有回复卡与提醒，SMOKE-WINDOW 是新回合。真实运行里 `startup()` 的两次 RPC 在这次发送落盘之前就回来了，所以命中“已知忙”而不是“未知”，但同样进队列、没有被注入（“未知”窗口本身由单元测试覆盖）。
+- c / c3. ask 审批点允许、单选提问回答后“Orca · 已处理”、`/overview` 计数与橙色标题、按钮 value 只有 action/token；steer 下连发两条后立即 `/close`（chatY）：解绑、8 秒后不在 `agent list`、第二条没有成为新回合。
+- d. 回合进行中先 `/close` 再立刻发文字：拒发，关闭后 `agent list`/快照/journal 都没有它。
+- 结束时 `agent list` 与测试项目 `terminal list` 都为空。关闭的会话：chatX `6c114852`、chatY `5af20dcb`（均 `/close`）。测试仓库里的文件：`fix-smoke-c.txt`、`fix-smoke-sleep-release`、`diag-release`（未删）。
+
 

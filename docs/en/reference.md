@@ -129,7 +129,7 @@ They are sent only after the bot knows your chat, that is, once a binding record
 
 ## Busy handling and the queue
 
-A target counts as busy while it is working, or right after you sent it something that polling has not yet seen. A Chat that waits for an approval or a question is also busy, and so is a Chat that was just bound but whose turn state has not been read yet — while that is unknown, every `/behavior` queues the message and the bot answers "正在读取会话状态，消息已排队，读取完成后本轮结束后发送。". `/behavior` chooses what happens to a message sent in that time:
+A target counts as busy while it is working, or right after you sent it something that polling has not yet seen. A Chat that waits for an approval or a question is also busy, and so is a Chat that was just bound but whose turn state has not been read yet — while that is unknown, every `/behavior` queues the message and the bot answers "正在读取会话状态，消息已排队，读取完成后本轮结束后发送。". If that read keeps failing (several poll cycles in a row), the bot says once "读取会话状态失败（<code>），排队的消息暂不发送，请到 Orca 查看"; queued messages are kept and sent once the read recovers. `/behavior` chooses what happens to a message sent in that time:
 
 | Setting | Meaning | Bot confirms with |
 | --- | --- | --- |

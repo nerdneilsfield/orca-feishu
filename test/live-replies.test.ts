@@ -407,7 +407,7 @@ const view = (turnId: string | null, state: string, items: ChatItem[] = [], work
 /** 还没有回合的 Chat（刚建出来或 /clear 之后）：这些用例用它当绑定后的基线，回合都是之后才开始的。 */
 const noTurn = (): ChatTurnView => view(null, "running", [], false);
 
-function setupChat(turns: Array<ChatTurnView | null | "throw">, initial?: { view: ChatTurnView }) {
+function setupChat(turns: Array<ChatTurnView | null | "throw" | Error>, initial?: { view: ChatTurnView }) {
   const orca = new FakeOrca();
   orca.workspaces = [workspace([], { chats: [chat({ sessionId: CHAT_SESSION, title: "My Chat", state: "working" })] })];
   orca.chatTurns = turns;
@@ -1013,6 +1013,39 @@ describe("live replies: Chat 审阅修复（第二轮）", () => {
     expect(optionButtons(card)).toEqual([]);
     expect(markdown(card)).toContain("请到 Orca 里回答");
     expect(titleOf(card)).toBe("Orca · 提问");
+    t.live.close();
+  });
+});
+
+describe("live replies: Chat 读回合一直失败（审阅修复 第四轮）", () => {
+  const READ_FAILURE = new Error("agent_session_journal_unreadable: replay open failed");
+  const idle = (): ChatTurnView => ({ working: false, actionablePromptIds: [], turn: { turnId: "t0", state: "completed" }, items: [] });
+
+  it("状态未知时接连 3 个成功周期读不到回合：提示一次并继续阻止出队；再失败不重复提示，恢复后不再提示", async () => {
+    const t = setupChat([READ_FAILURE]);
+    // 绑定后还没读到过回合：忙闲未知（按忙处理）。
+    expect(t.live.chatStateUnknown(CHAT_SCOPE)).toBe(true);
+    expect(t.live.isBusy(CHAT_SCOPE)).toBe(true);
+    await t.chatCycle();
+    await t.chatCycle();
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
+    await t.chatCycle();
+    // 第 3 个成功周期：发一次提示，带上错误码。
+    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "读取会话状态失败（agent_session_journal_unreadable），排队的消息暂不发送，请到 Orca 查看");
+    // 仍然阻止出队：状态未知、按忙处理，消息不丢。
+    expect(t.live.chatStateUnknown(CHAT_SCOPE)).toBe(true);
+    expect(t.live.isBusy(CHAT_SCOPE)).toBe(true);
+    // 同一次故障只提示一次。
+    await t.chatCycle();
+    await t.chatCycle();
+    expect(t.feishu.sendText).toHaveBeenCalledTimes(1);
+
+    // 恢复：读到一次视图，状态不再未知，忙闲照视图算，也不再提示。
+    t.orca.chatTurns = [idle()];
+    await t.chatCycle();
+    expect(t.live.chatStateUnknown(CHAT_SCOPE)).toBe(false);
+    expect(t.live.isBusy(CHAT_SCOPE)).toBe(false);
+    expect(t.feishu.sendText).toHaveBeenCalledTimes(1);
     t.live.close();
   });
 });

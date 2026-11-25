@@ -109,6 +109,10 @@ interface ChatBranch {
    * 未知按忙处理：不能把队列或手发消息放进一个可能正在跑的回合。
    */
   pendingBaseline: boolean;
+  /** 状态未知期间，连续读回合失败的次数（成功一次就归零）。 */
+  readFailures: number;
+  /** 本次“一直读不到”的故障已经提示过一次了；恢复（读到一次）之后才能再提示。 */
+  readFailureNotified: boolean;
   /** 上一轮 pollChat 还没结束（读回合、读请求、发卡都算）。 */
   reading: boolean;
 }
@@ -159,6 +163,8 @@ export function createLiveReplies(deps: {
   const FINAL_WAIT_POLLS = 3;
   /** 已发出之后，快照一直没观察到这次发送：过这么多周期就按本轮结束收尾。 */
   const UNOBSERVED_POLLS = 5;
+  /** 状态未知时接连这么多个成功轮询周期都读不到回合：给用户发一次提示，别再让队列静默滞留。 */
+  const READ_FAILURE_NOTICE_POLLS = 3;
   const SCREEN_LINES = 20;
   const FINAL_TEXT_LIMIT = 12_000;
   /** 两次写卡之间的最小间隔。 */
@@ -781,6 +787,17 @@ export function createLiveReplies(deps: {
     return toast("success", "已取消这一轮");
   }
 
+  /** 读回合一直失败（会话状态未知）时给用户的一次提示。错误码取适配层错误信息 `code: message` 的前半段。 */
+  async function notifyChatReadFailure(chatId: string, err: unknown): Promise<void> {
+    const message = err instanceof Error ? err.message : String(err);
+    const code = message.split(":")[0]?.trim() || "unknown";
+    try {
+      await feishu.sendText(chatId, `读取会话状态失败（${code}），排队的消息暂不发送，请到 Orca 查看`);
+    } catch (sendErr) {
+      logError("live.chat.read.notice.failed", sendErr, { chatId });
+    }
+  }
+
   /** 每个成功轮询周期读一次绑定的 Chat；回合开始/结束、忙闲、可用性判定都在这里。 */
   async function pollChat(): Promise<void> {
     const branch = chat;
@@ -799,8 +816,19 @@ export function createLiveReplies(deps: {
         view = await orca.readChatTurn(branch.sessionId);
       } catch (err) {
         logError("live.chat.read.failed", err, { sessionId: idHint(branch.sessionId) });
+        branch.readFailures += 1;
+        // 状态一直未知、又接连读不到回合：队列会一直卡着。提示一次，别再让它静默滞留。
+        // 阻止出队由 isBusy（pendingBaseline）继续负责，消息不丢。
+        if (branch.pendingBaseline && branch.readFailures >= READ_FAILURE_NOTICE_POLLS && !branch.readFailureNotified
+          && !closed && chat === branch && s.target.kind === "chat") {
+          branch.readFailureNotified = true;
+          await notifyChatReadFailure(s.chatId, err);
+        }
         return;
       }
+      // 读到一次：故障结束，计数与“已提示”都归零。
+      branch.readFailures = 0;
+      branch.readFailureNotified = false;
       if (!valid(v) || chat !== branch) return;
       if (view === null) {
         // recordMissing：会话已经不在，交给 session 解绑。
@@ -984,7 +1012,7 @@ export function createLiveReplies(deps: {
       const branch: ChatBranch = {
         sessionId: next.target.sessionId, worktreeId: next.target.worktreeId, turn: null,
         sentAt: null, sentBaseline: null, unobserved: 0, ended: new Set(), lastView: null, baselineTurnId: null,
-        working: false, actionable: [], pendingBaseline: initial === undefined, reading: false,
+        working: false, actionable: [], pendingBaseline: initial === undefined, readFailures: 0, readFailureNotified: false, reading: false,
       };
       // 绑定前已经读到过视图（启动核对，或切换时读过）：把它当基线，不再是“未知”。
       if (initial) seedChatBaseline(branch, initial.view);

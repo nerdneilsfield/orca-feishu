@@ -203,8 +203,8 @@ export class FakeOrca implements OrcaPort {
   chatAvailabilityState: ChatAvailability = "available";
   /** chatAvailability() 被调过几次（每次都真探一次）。 */
   availabilityProbes = 0;
-  /** readChatTurn 的脚本：按先后取用，最后一条会一直返回；"throw" 表示抛错。 */
-  chatTurns: Array<ChatTurnView | null | "throw"> = [];
+  /** readChatTurn 的脚本：按先后取用，最后一条会一直返回；"throw" 或 Error 表示抛错。 */
+  chatTurns: Array<ChatTurnView | null | "throw" | Error> = [];
   chatTurnCalls = 0;
   /** 设置后 readChatTurn 先等它。 */
   chatReadGate: Promise<void> | null = null;
@@ -225,6 +225,7 @@ export class FakeOrca implements OrcaPort {
     if (this.chatReadGate) await this.chatReadGate;
     const scripted = this.chatTurns.length > 1 ? this.chatTurns.shift() : this.chatTurns[0];
     if (scripted === "throw") throw new Error("chat read failed");
+    if (scripted instanceof Error) throw scripted;
     return scripted ?? null;
   }
   /** readChatHistory 的脚本：按先后取用，最后一页会一直返回。 */

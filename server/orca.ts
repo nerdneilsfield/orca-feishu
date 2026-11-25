@@ -312,6 +312,18 @@ function chatFailure(r: Extract<RpcResult, { ok: false }>): Extract<ChatResult, 
   return { ok: false, reason: "unknown", detail: rpcErrorMessage(r) };
 }
 
+/** 这一个请求自己的问题（正文太长等），不代表本程序与运行时对不上。 */
+const REQUEST_REJECTED_CODES = new Set(["invalid_argument", "request_too_large"]);
+
+/**
+ * 带用户内容的写操作（send、respondTo*）的外层失败：invalid_argument 多半是这条内容被拒
+ * （T0：正文超过 256 KB 回 invalid_argument "Message is too large"），只算 rejected，不降级可用性。
+ */
+function chatContentFailure(r: Extract<RpcResult, { ok: false }>): Extract<ChatResult, { ok: false }> {
+  if (r.kind === "incompatible" && REQUEST_REJECTED_CODES.has(r.code)) return { ok: false, reason: "rejected", detail: rpcErrorMessage(r) };
+  return chatFailure(r);
+}
+
 function refusalFailure(code: string, reason: string | undefined, detail: string): Extract<ChatResult, { ok: false }> {
   if (code === "agent_session_operation_conflict" && reason === "fingerprintMismatch") return { ok: false, reason: "incompatible", detail };
   if (code === "agent_session_item_revision_stale") return { ok: false, reason: "stale", detail };
@@ -320,9 +332,15 @@ function refusalFailure(code: string, reason: string | undefined, detail: string
   return { ok: false, reason: "rejected", detail };
 }
 
-/** 写操作的统一解读：外层失败 → 失败；内层 refusal → 业务拒绝；其余成功。 */
-function chatMutation(r: RpcResult): { ok: true; value: unknown } | Extract<ChatResult, { ok: false }> {
-  if (!r.ok) return chatFailure(r);
+/**
+ * 写操作的统一解读：外层失败 → 失败；内层 refusal → 业务拒绝；其余成功。
+ * outerFailure：外层失败怎么归类，默认按协议层（method_not_found、鉴权失败等才算 incompatible）。
+ */
+function chatMutation(
+  r: RpcResult,
+  outerFailure: (r: Extract<RpcResult, { ok: false }>) => Extract<ChatResult, { ok: false }> = chatFailure,
+): { ok: true; value: unknown } | Extract<ChatResult, { ok: false }> {
+  if (!r.ok) return outerFailure(r);
   const parsed = mutationResultSchema.safeParse(r.result);
   if (!parsed.success) return { ok: false, reason: "unknown", detail: "unexpected result" };
   if (parsed.data.ok) return { ok: true, value: parsed.data.value };
@@ -434,9 +452,15 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
   const pollHandlers = new Set<() => void>();
   /** address 缺失的行，用 terminal list 补上的句柄。 */
   const handleByPane = new Map<string, string>();
-  /** Chat 接口的可用性缓存；`available` 之后不再重探（降级与 runtimeId 节流属于 T4）。 */
+  /**
+   * Chat 接口的可用性缓存。unreachable 每个成功的轮询周期重探；available 与 incompatible 只对探测时的那个
+   * 运行时成立：runtimeId 不变就保持（incompatible 不去反复试），变了（orcad 重启或换版本）就重探。
+   */
   let chatAvailabilityCache: ChatAvailability = "unreachable";
+  let probedRuntimeId: string | null = null;
   let availabilityProbing = false;
+  /** 在途探测的序号：结果回来时序号已经变了（其间降过级）就丢弃。 */
+  let probeSeq = 0;
 
   async function probeChatAvailability(): Promise<ChatAvailability> {
     const r = await rpc.call("agentSession.agents", {});
@@ -444,14 +468,31 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     return r.kind === "incompatible" ? "incompatible" : "unreachable";
   }
 
-  /** 每个成功的轮询周期：当前不是 available 就后台重探一次，不阻塞轮询。 */
+  /** 每个成功的轮询周期调用；探测在后台跑，不阻塞轮询。 */
   function refreshChatAvailability(): void {
-    if (availabilityProbing || chatAvailabilityCache === "available") return;
+    if (availabilityProbing) return;
+    const runtimeId = rpc.runtimeId();
+    if (chatAvailabilityCache !== "unreachable" && (runtimeId === null || runtimeId === probedRuntimeId)) return;
+    const seq = ++probeSeq;
+    probedRuntimeId = runtimeId;
     availabilityProbing = true;
     void probeChatAvailability()
-      .then((state) => { chatAvailabilityCache = state; })
+      .then((state) => { if (seq === probeSeq) chatAvailabilityCache = state; })
       .catch((err: unknown) => logError("orca.chat.availability.failed", err))
       .finally(() => { availabilityProbing = false; });
+  }
+
+  /** 写操作得到 incompatible：这个运行时与本程序对不上。保持到 runtimeId 变化，期间不再重探。 */
+  function markChatIncompatible(): void {
+    probeSeq += 1;
+    probedRuntimeId = rpc.runtimeId();
+    chatAvailabilityCache = "incompatible";
+  }
+
+  /** 写操作的失败结果：是 incompatible 就同时降级缓存，原样返回。 */
+  function noted<F extends Extract<ChatResult, { ok: false }>>(failure: F): F {
+    if (failure.reason === "incompatible") markChatIncompatible();
+    return failure;
   }
 
   function toSummary(row: z.output<typeof agentRowSchema>): TerminalSummary {
@@ -729,7 +770,9 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
       return {
         working: page.working,
         actionablePromptIds: page.actionablePromptIds ?? [],
-        turn: page.latestTurn ? { turnId: page.latestTurn.turn.turnId, state: page.latestTurn.turn.state } : null,
+        turn: page.latestTurn
+          ? { turnId: page.latestTurn.turn.turnId, state: page.latestTurn.turn.state, ...(page.latestTurn.turn.outcome ? { outcome: page.latestTurn.turn.outcome } : {}) }
+          : null,
         items: turnItems(page),
       } satisfies ChatTurnView;
     },
@@ -792,13 +835,13 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
         method: "agentSession.send", sessionId,
         fields: { body: { kind: "message", role: "user", blocks: [{ type: "text", text }] } },
       });
-      const m = chatMutation(r);
-      return m.ok ? { ok: true } : sendFromFailure(m);
+      const m = chatMutation(r, chatContentFailure);
+      return m.ok ? { ok: true } : sendFromFailure(noted(m));
     },
 
     async cancelChat(sessionId, turnId) {
       const m = chatMutation(await rpc.mutate({ method: "agentSession.cancel", sessionId, fields: { turnId } }));
-      if (!m.ok) return m;
+      if (!m.ok) return noted(m);
       const value = cancelledSchema.safeParse(m.value);
       return { ok: true, cancelled: value.success && value.data.cancelled === true };
     },
@@ -808,16 +851,16 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
       const m = chatMutation(await rpc.mutate({
         method: "agentSession.respondToApproval", fingerprintMethod: "agentSession.respondTo:approval", sessionId,
         fields: { itemId, expectedRevision: revision, optionId },
-      }));
-      return m.ok ? { ok: true } : m;
+      }), chatContentFailure);
+      return m.ok ? { ok: true } : noted(m);
     },
 
     async respondQuestion(sessionId, itemId, revision, questionId, optionId) {
       const m = chatMutation(await rpc.mutate({
         method: "agentSession.respondToQuestion", fingerprintMethod: "agentSession.respondTo:question", sessionId,
         fields: { itemId, expectedRevision: revision, answers: [{ questionId, optionIds: [optionId] }] },
-      }));
-      return m.ok ? { ok: true } : m;
+      }), chatContentFailure);
+      return m.ok ? { ok: true } : noted(m);
     },
 
     async launchChat(worktreeId, agent) {
@@ -837,7 +880,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     async closeChat(sessionId) {
       // close 参数严格为 { sessionId }，不带 envelope。
       const r = await rpc.call("agentSession.close", { sessionId });
-      return r.ok ? { ok: true } : chatFailure(r);
+      return r.ok ? { ok: true } : noted(chatFailure(r));
     },
 
     onChange(handler) {

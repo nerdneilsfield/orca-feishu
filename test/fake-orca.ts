@@ -58,6 +58,11 @@ export function workspace(agents: TerminalSummary[], over: Partial<WorkspaceSumm
   return { id: WORKTREE, name: "master", projectName: "proj", repoId: "r1", directory: "/tmp/proj", status: "idle", terminalCount: agents.length, agents, chats: [], ...over };
 }
 
+/** Chat 行的变化事件：适配层的 key 是 chat:<sessionId>。 */
+export function chatChange(previous: ChatSummary | null, next: ChatSummary | null, worktreeId = WORKTREE): StatusChange {
+  return { key: `chat:${(next ?? previous)!.sessionId}`, previous, next, worktreeId };
+}
+
 export const HOST = {
   hostname: "test-host", platform: "linux", cpuCount: 4, loadAvg: [0, 0, 0] as [number, number, number],
   totalMemBytes: 1_000_000, freeMemBytes: 500_000, uptimeSec: 100,
@@ -105,6 +110,7 @@ export class FakeOrca implements OrcaPort {
   // ---- 管理类调用：记录 + 可脚本化的结果（"throw" 表示 CLI 报错）----
   created: string[] = [];
   launched: Array<{ worktreeId: string; agent: string }> = [];
+  launchChats: Array<{ worktreeId: string; agent: string }> = [];
   closed: string[] = [];
   createdWorkspaces: Array<{ repoId: string; name: string }> = [];
   installedAgents: Array<{ id: string; name: string }> = [{ id: "claude", name: "Claude" }, { id: "codex", name: "Codex" }];
@@ -195,6 +201,8 @@ export class FakeOrca implements OrcaPort {
 
   // ---- Chat ----
   chatAvailabilityState: ChatAvailability = "available";
+  /** chatAvailability() 被调过几次（每次都真探一次）。 */
+  availabilityProbes = 0;
   /** readChatTurn 的脚本：按先后取用，最后一条会一直返回；"throw" 表示抛错。 */
   chatTurns: Array<ChatTurnView | null | "throw"> = [];
   chatTurnCalls = 0;
@@ -206,6 +214,7 @@ export class FakeOrca implements OrcaPort {
   chatSendGate: Promise<void> | null = null;
 
   async chatAvailability(): Promise<ChatAvailability> {
+    this.availabilityProbes++;
     return this.chatAvailabilityState;
   }
   chatAvailabilityCached(): ChatAvailability {
@@ -218,8 +227,12 @@ export class FakeOrca implements OrcaPort {
     if (scripted === "throw") throw new Error("chat read failed");
     return scripted ?? null;
   }
-  async readChatHistory(_sessionId: string, _before: string | null, _limit: number): Promise<{ items: ChatItem[]; olderCursor: string | null }> {
-    return { items: [], olderCursor: null };
+  /** readChatHistory 的脚本：按先后取用，最后一页会一直返回。 */
+  chatHistory: Array<{ items: ChatItem[]; olderCursor: string | null }> = [];
+  chatHistoryCalls: Array<{ sessionId: string; before: string | null; limit: number }> = [];
+  async readChatHistory(sessionId: string, before: string | null, limit: number): Promise<{ items: ChatItem[]; olderCursor: string | null }> {
+    this.chatHistoryCalls.push({ sessionId, before, limit });
+    return this.chatHistory.length > 1 ? this.chatHistory.shift()! : this.chatHistory[0] ?? { items: [], olderCursor: null };
   }
   /** pendingChatRequests 的脚本：按先后取用，最后一批会一直返回。 */
   chatRequestScripts: ChatRequest[][] = [];
@@ -254,13 +267,37 @@ export class FakeOrca implements OrcaPort {
     this.questions.push({ sessionId, itemId, revision, questionId, optionId });
     return this.questionResults.shift() ?? { ok: true };
   }
-  async launchChat(worktreeId: string, _agent: string): Promise<
+  /** launchChat 的脚本：按先后取用；"throw" 表示 CLI 报错。用完默认开出一个 Chat。 */
+  launchChatResults: Array<{ ok: true; sessionId: string } | { ok: false; reason: "unsupported" | "failed"; detail: string } | "throw"> = [];
+  async launchChat(worktreeId: string, agent: string): Promise<
     { ok: true; target: { kind: "chat"; worktreeId: string; sessionId: string } } | { ok: false; reason: "unsupported" | "failed"; detail: string }
   > {
-    return { ok: true, target: { kind: "chat", worktreeId, sessionId: "sess-chat" } };
+    this.launchChats.push({ worktreeId, agent });
+    const scripted = this.launchChatResults.shift();
+    if (scripted === "throw") throw new Error("agent launch failed");
+    if (scripted && !scripted.ok) return scripted;
+    // 刚开出来的空 Chat 在发出第一条消息之前不进快照（T0），所以这里不往 workspaces 里放。
+    return { ok: true, target: { kind: "chat", worktreeId, sessionId: scripted?.sessionId ?? "sess-chat" } };
   }
-  async closeChat(_sessionId: string): Promise<ChatResult> {
-    return { ok: true };
+  closedChats: string[] = [];
+  /** closeChat 的结果，按先后取用；用完都是 ok。 */
+  closeChatResults: ChatResult[] = [];
+  /** 设置后 closeChat 先等它：用来把一次关闭按在“等待中”。 */
+  closeChatGate: Promise<void> | null = null;
+  async closeChat(sessionId: string): Promise<ChatResult> {
+    this.closedChats.push(sessionId);
+    if (this.closeChatGate) await this.closeChatGate;
+    const result = this.closeChatResults.shift() ?? { ok: true };
+    if (result.ok) {
+      // 关掉之后适配层下一次轮询里这一行消失（先换快照，再发事件，和适配层一样）。
+      for (const w of this.workspaces) {
+        const gone = w.chats.find((c) => c.sessionId === sessionId);
+        if (!gone) continue;
+        w.chats = w.chats.filter((c) => c.sessionId !== sessionId);
+        this.emit(chatChange(gone, null, w.id));
+      }
+    }
+    return result;
   }
 
   onChange(handler: (change: StatusChange) => void): () => void {

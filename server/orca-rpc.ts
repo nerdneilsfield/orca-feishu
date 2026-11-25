@@ -35,6 +35,8 @@ export interface OrcaRpc {
    * `fingerprintMethod` 用于 RPC 名和指纹域名不同的情况（审批与提问）。
    */
   mutate(input: { method: string; sessionId: string; fields: Record<string, unknown>; fingerprintMethod?: string }): Promise<RpcResult>;
+  /** 元数据里的 runtimeId（orcad 每次启动换一个）；读不到元数据时为 null。只读文件，不发请求。 */
+  runtimeId(): string | null;
 }
 
 export interface OrcaRpcOptions {
@@ -186,6 +188,14 @@ export function createOrcaRpc(options: OrcaRpcOptions = {}): OrcaRpc {
         payloadFingerprint: fingerprint(fingerprintMethod ?? method, sessionId, fields),
       };
       return request(method, { envelope, ...fields });
+    },
+
+    runtimeId: () => {
+      try {
+        return readMetadata(userDataPath).runtimeId;
+      } catch {
+        return null;
+      }
     },
   };
 }

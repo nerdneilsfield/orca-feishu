@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createOrcaPort, orcaChildEnv } from "../server/orca.js";
 import type { Exec, ExecResult } from "../server/orca.js";
-import type { StatusChange, TerminalRef } from "../server/contracts.js";
-import { FakeRelay, deadUserDataPath } from "./fake-relay.js";
+import type { OrcaPort, StatusChange, TerminalRef } from "../server/contracts.js";
+import { FakeRelay, deadUserDataPath, metadataFile } from "./fake-relay.js";
 
 function fixture(name: string): any {
   return JSON.parse(readFileSync(new URL(`./fixtures/orca/${name}.json`, import.meta.url), "utf8"));
@@ -374,8 +374,9 @@ describe("Chat：readChatTurn 投影", () => {
     const { port, relay } = await chatPort();
     relay.enqueue({ kind: "result", result: chatFixture("history-turn-completed").result });
     const view = await port.readChatTurn("9dac9f41-5b44-4ad8-b5e5-898f3ea29657");
+    // 回合结束后带上 outcome：failure / cancellation 靠它和“已完成”区分。
     expect(view).toEqual({
-      working: false, actionablePromptIds: [], turn: { turnId: "18a32c3f-90ba-4d65-871a-a8e6194a9c0f", state: "completed" },
+      working: false, actionablePromptIds: [], turn: { turnId: "18a32c3f-90ba-4d65-871a-a8e6194a9c0f", state: "completed", outcome: "success" },
       items: [{ itemId: "claude:e3ef2db4-4b78-406e-bc2a-a3bf6821552d:block%3Amsg_011ChPM3w3varW4fDUEqdrt6%3A0", kind: "assistant", text: "PONG1" }],
     });
     expect(relay.requests[0]!.params).toEqual({ sessionId: "9dac9f41-5b44-4ad8-b5e5-898f3ea29657", direction: "tail", limit: 200 });
@@ -397,8 +398,11 @@ describe("Chat：readChatTurn 投影", () => {
     const { port, relay } = await chatPort();
     relay.enqueue({ kind: "result", result: chatFixture("history-turn-running").result });
     const running = await port.readChatTurn("s");
+    // 进行中没有 outcome。
     expect(running!.turn).toEqual({ turnId: "a3baa2a7-7348-45a0-b1a9-3bb9ae627139", state: "running" });
     expect(running!.items).toEqual([]);
+    relay.enqueue({ kind: "result", result: chatFixture("history-turn-interrupted").result });
+    expect((await port.readChatTurn("s"))!.turn).toEqual({ turnId: "a3baa2a7-7348-45a0-b1a9-3bb9ae627139", state: "interrupted", outcome: "cancellation" });
     relay.enqueue({ kind: "result", result: chatFixture("history-after-clear").result });
     expect((await port.readChatTurn("s"))!.items).toEqual([]);
   });
@@ -577,6 +581,136 @@ describe("Chat：可用性与启动", () => {
   });
 });
 
+
+describe("Chat：可用性的保持与重探 (C6)", () => {
+  const psExec: Exec = async (args) => (args[0] === "worktree" && args[1] === "ps" ? ps("chat/ps-no-chats") : { stdout: "", stderr: "", failure: "other" });
+  const AGENTS = chatFixture("rpc-agents").result;
+  const probes = (relay: FakeRelay): number => relay.requests.filter((r) => r.method === "agentSession.agents").length;
+  /** 轮询一次（getTerminalFresh 会先轮询）；它读不到终端，报错不管。 */
+  const poll = (port: OrcaPort): Promise<unknown> => port.getTerminalFresh(REF).catch(() => undefined);
+  /** 探测在后台：等它落地再数。 */
+  const settle = async (): Promise<void> => { await new Promise((r) => setTimeout(r, 20)); };
+  const restartRuntime = (relay: FakeRelay, runtimeId: string): void =>
+    metadataFile(relay.userDataPath, { runtimeId, transports: [{ kind: "unix", endpoint: relay.socketPath }] });
+
+  it("unreachable 每个成功轮询重探，恢复后自动 available；available 之后同一个运行时不重探", async () => {
+    const { port, relay } = await chatPort(psExec);
+    relay.enqueue({ kind: "close" });
+    await port.start();
+    await vi.waitFor(() => expect(probes(relay)).toBe(1));
+    await settle();
+    expect(port.chatAvailabilityCached()).toBe("unreachable");
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await poll(port);
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
+    expect(probes(relay)).toBe(2);
+    await poll(port);
+    await poll(port);
+    await settle();
+    expect(probes(relay)).toBe(2);
+    await port.close();
+  });
+
+  it("incompatible 保持到 runtimeId 变化：同一个运行时不重探；变了（orcad 重启）就重探，结果可能是 available 也可能是 incompatible", async () => {
+    const { port, relay } = await chatPort(psExec);
+    relay.enqueue(errorReply("method_not_found"));
+    await port.start();
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("incompatible"));
+    await settle();
+    await poll(port);
+    await poll(port);
+    await settle();
+    expect(probes(relay)).toBe(1);
+
+    restartRuntime(relay, "runtime-2");
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await poll(port);
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
+    expect(probes(relay)).toBe(2);
+
+    // available 也只对探测时的那个运行时成立：换成不兼容的运行时后，下一次成功轮询降级。
+    await settle();
+    restartRuntime(relay, "runtime-3");
+    relay.enqueue(errorReply("method_not_found"));
+    await poll(port);
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("incompatible"));
+    expect(probes(relay)).toBe(3);
+    await port.close();
+  });
+
+  it("写操作得到 incompatible（method_not_found、指纹不匹配）→ 降级并保持：runtimeId 不变时不重探", async () => {
+    const { port, relay } = await chatPort(psExec);
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await port.start();
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
+    await settle();
+
+    relay.enqueue(errorReply("method_not_found"));
+    expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "rejected" });
+    expect(port.chatAvailabilityCached()).toBe("incompatible");
+    relay.enqueue({ kind: "result", result: writeResult("p1/invalid-send-op-id-format") });
+    expect(await port.respondApproval("s", "item", 1, "allow")).toMatchObject({ ok: false, reason: "incompatible" });
+    relay.enqueue({ kind: "result", result: writeResult("p1/invalid-send-op-id-format") });
+    expect(await port.respondQuestion("s", "item", 1, "q1", "a")).toMatchObject({ ok: false, reason: "incompatible" });
+    relay.enqueue(errorReply("invalid_argument"));
+    expect(await port.cancelChat("s", "t")).toMatchObject({ ok: false, reason: "incompatible" });
+    relay.enqueue(errorReply("method_not_found"));
+    expect(await port.closeChat("s")).toMatchObject({ ok: false, reason: "incompatible" });
+    await poll(port);
+    await poll(port);
+    await settle();
+    expect(probes(relay)).toBe(1);
+    expect(port.chatAvailabilityCached()).toBe("incompatible");
+
+    // 运行时换了才重探；这次兼容，自动恢复。
+    restartRuntime(relay, "runtime-2");
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await poll(port);
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
+    await port.close();
+  });
+
+  it("带用户内容的写操作得到 invalid_argument（例如正文太长）：只拒绝这一次，可用性不变", async () => {
+    const { port, relay } = await chatPort(psExec);
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await port.start();
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
+    await settle();
+    // T0 录下的真实响应：30 万字符的正文 → invalid_argument "Message is too large"。
+    const tooLarge = chatFixture("rpc-edge-calls").find((e: { label: string }) => e.label === "p6/send-body-300kb").response.error;
+    expect(tooLarge.code).toBe("invalid_argument");
+    relay.enqueue({ kind: "error", code: tooLarge.code, message: tooLarge.message });
+    expect(await port.sendChat("s", "长".repeat(300_000))).toEqual({ ok: false, reason: "rejected", detail: `${tooLarge.code}: ${tooLarge.message}` });
+    relay.enqueue(errorReply("invalid_argument"));
+    expect(await port.respondApproval("s", "item", 0, "allow")).toMatchObject({ ok: false, reason: "rejected" });
+    relay.enqueue(errorReply("request_too_large"));
+    expect(await port.respondQuestion("s", "item", 1, "q1", "a")).toMatchObject({ ok: false, reason: "rejected" });
+    expect(port.chatAvailabilityCached()).toBe("available");
+    // 之后的写操作照常发出；协议层的问题（方法不存在）才降级。
+    relay.enqueue({ kind: "result", result: writeResult("p2/turn1-send") });
+    expect(await port.sendChat("s", "hi")).toEqual({ ok: true });
+    relay.enqueue(errorReply("method_not_found"));
+    expect(await port.respondApproval("s", "item", 1, "allow")).toMatchObject({ ok: false, reason: "incompatible" });
+    expect(port.chatAvailabilityCached()).toBe("incompatible");
+    await port.close();
+  });
+
+  it("写操作的其他失败（not_connected、unknown、业务拒绝）不改变可用性", async () => {
+    const { port, relay } = await chatPort(psExec);
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await port.start();
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
+    await settle();
+    relay.enqueue({ kind: "close" });
+    expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "unknown" });
+    relay.enqueue({ kind: "result", result: writeResult("p1/missing-send") });
+    expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "not_found" });
+    relay.enqueue({ kind: "result", result: writeResult("p3/approval-respond-already-resolved") });
+    expect(await port.respondApproval("s", "item", 2, "deny")).toMatchObject({ ok: false, reason: "resolved" });
+    expect(port.chatAvailabilityCached()).toBe("available");
+    await port.close();
+  });
+});
 
 describe("Chat 快照", () => {
   it("保留 Chat 行：workspace.chats 是会话摘要；变化事件的 key 是 chat:<sessionId>", async () => {

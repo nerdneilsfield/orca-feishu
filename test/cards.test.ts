@@ -1,11 +1,12 @@
 import { describe, expect, test } from "vitest";
-import type { CardBuilders, ReplyView, StatusSnapshot, TerminalSummary, WorkspaceSummary } from "../server/contracts.js";
+import type { CardBuilders, ChatSummary, ReplyView, StatusSnapshot, TerminalSummary, WorkspaceSummary } from "../server/contracts.js";
 import { TERMINAL_KEYS } from "../server/contracts.js";
 import { excerpt } from "../server/history.js";
 import { createCardBuilders, displayTitle } from "../server/cards.js";
 
 const builders = createCardBuilders();
 const PANE = "4fccc568-ada6-4537-9463-56d62622cf89:8cec0b9f-2f97-4430-bf65-dcb3a684313c";
+const CHAT_SUMMARY: ChatSummary = { sessionId: "s1", worktreeId: "r1::/tmp/proj", agent: "claude", title: "My Chat", state: "done", stateStartedAt: 1000, lastAssistantMessage: null };
 /** 需要处理卡上按钮的文字 → 键名。 */
 const LABEL_TO_KEY: Record<string, string> = { "1": "1", "2": "2", "3": "3", "4": "4", "↑": "up", "↓": "down", Tab: "tab", Enter: "enter", y: "y", n: "n", Esc: "esc" };
 
@@ -71,10 +72,13 @@ describe("schema 2.0", () => {
       builders.current({ terminal: terminal({ paneKey: PANE }), workspace: workspace() }),
       builders.attention({ terminal: terminal({ paneKey: PANE, state: "waiting" }), screen: ["❯ 1. red"], expired: false, seq: 0 }),
       builders.agentPicker({ workspace: workspace(), agents: [{ id: "claude", name: "Claude" }], pickerRevision: 1 }),
+      builders.surfacePicker({ workspace: workspace(), agent: "claude", pickerRevision: 1 }),
       builders.terminalEvent({ workspace: workspace(), terminal: terminal({ paneKey: PANE }), ended: true }),
+      builders.chatEvent({ workspace: workspace(), chat: CHAT_SUMMARY, ended: true }),
       builders.help({ commands: true }),
       builders.history({ terminal: terminal({ paneKey: PANE }), workspace: null, messages: [], hasOlder: false, screen: null }),
-      builders.overview({ workspaces: [], currentPaneKey: null, boundWorktreeId: null, boundChatId: null, status: status() }),
+      builders.chatHistory({ chat: CHAT_SUMMARY, workspace: null, messages: [], hasOlder: false, via: "rpc" }),
+      builders.overview({ workspaces: [], currentPaneKey: null, boundWorktreeId: null, boundChatId: null, chatAvailability: "available", status: status() }),
       builders.shellResult({ job: job(), output: "" }),
       builders.shellConfirm({ pending: { id: "p1", command: "rm -rf build", cwd: "/tmp", chatId: "c", risk: "删除文件", at: 0 }, connected: true }),
       builders.reply(reply()),
@@ -218,6 +222,29 @@ describe("启动 agent 卡", () => {
     expect(collectMarkdown(builders.agentPicker({ workspace: workspace(), agents: [], pickerRevision: 1 }))).toContain("还没有登记 agent CLI");
     expect(collectButtons(builders.agentPicker({ workspace: workspace(), agents: [], pickerRevision: 1 })).map(callbackValue).filter((v) => v["action"] === "pick_agent_kind")).toEqual([]);
   });
+
+  test("按钮是“选择”：点了先问形态，这时还没有启动", () => {
+    const card = builders.agentPicker({ workspace: workspace(), agents, pickerRevision: 5 });
+    expect(collectMarkdown(card)).toContain("选定后再选用终端还是 Chat");
+    const buttons = collectButtons(card).filter((b) => callbackValue(b)["action"] === "pick_agent_kind");
+    expect(buttons.map((b) => (b["text"] as { content: string }).content)).toEqual(["选择", "选择"]);
+  });
+
+  test("形态卡：终端 / Chat 两个按钮带 surface、agent、revision 和 workspace；surface 落在 value 前 128 个字符里", () => {
+    const card = builders.surfacePicker({ workspace: workspace(), agent: "claude", pickerRevision: 6 });
+    const text = collectMarkdown(card);
+    expect(text).toContain("在 **master** 里以哪种形态启动 `claude`？");
+    expect(text).toContain("不支持 Chat 的 agent 只能用终端");
+    const values = collectButtons(card).map(callbackValue);
+    expect(values).toEqual(expect.arrayContaining([
+      { action: "pick_surface", surface: "terminal", agent: "claude", pickerRevision: 6, worktreeId: "r1::/tmp/proj" },
+      { action: "pick_surface", surface: "chat", agent: "claude", pickerRevision: 6, worktreeId: "r1::/tmp/proj" },
+      { action: "launch_agent", worktreeId: "r1::/tmp/proj", pickerRevision: 6 },
+    ]));
+    // 同一张卡上两个按钮靠 surface 区分。
+    expect(new Set(values.filter((v) => v["action"] === "pick_surface").map((v) => JSON.stringify(v).slice(0, 128))).size).toBe(2);
+    expect(header(card)).toEqual({ title: "Orca · 启动 agent", template: "grey" });
+  });
 });
 
 describe("未绑定终端的短卡", () => {
@@ -234,6 +261,18 @@ describe("未绑定终端的短卡", () => {
   test("workspace 已经不在快照里时，用 worktreeId 顶上", () => {
     const card = builders.terminalEvent({ workspace: { id: "r1::/tmp/gone", name: "r1::/tmp/gone" }, terminal: terminal({ paneKey: PANE }), ended: true });
     expect(collectMarkdown(card)).toContain("**r1::/tmp/gone · Claude**");
+  });
+
+  test("未绑定 Chat 的短卡：写明 workspace、会话和状态，带“切到这个会话”按钮", () => {
+    const card = builders.chatEvent({ workspace: workspace(), chat: { ...CHAT_SUMMARY, state: "blocked" }, ended: false });
+    expect(collectMarkdown(card)).toContain("**master · My Chat**\nclaude · ⚠️ 等待处理 · Chat\nChat 在等人处理。");
+    expect(collectButtons(card).map(callbackValue)).toEqual([{ action: "switch_chat", sessionId: "s1", worktreeId: "r1::/tmp/proj" }]);
+    expect(header(card)).toEqual({ title: "Orca · Chat 需要处理", template: "orange" });
+    const ended = builders.chatEvent({ workspace: workspace(), chat: CHAT_SUMMARY, ended: true });
+    expect(collectMarkdown(ended)).toContain("claude · 空闲 · Chat\n轮次已结束。");
+    expect(header(ended)).toEqual({ title: "Orca · Chat 轮次已结束", template: "blue" });
+    // sessionId 落在 value 前 128 个字符里：不同会话的短卡靠它区分。
+    expect(JSON.stringify(callbackValue(collectButtons(ended)[0]!)).slice(0, 128)).toContain("s1");
   });
 });
 
@@ -316,6 +355,15 @@ describe("回复卡", () => {
     expect(blocks(createCardBuilders(() => NOW).reply({ title: "T", phase: "已完成", updatedAt: NOW, startedAt: null, text: "", incomplete: false, tool: null, screen: null }))[1]).toBe("暂无助手内容");
     expect(header(createCardBuilders(() => NOW).reply({ ...reply(), phase: "没见过的阶段" })).template).toBe("grey");
   });
+
+  test("Chat 回合已取消 / 失败：标题就是结论，已有的正文照常显示", () => {
+    const cancelled = createCardBuilders(() => NOW).reply({ ...reply(), updatedAt: NOW, title: "My Chat", phase: "已取消", text: "写到一半", tools: [] });
+    expect(blocks(cancelled)).toEqual(["**My Chat**", "写到一半", "最近更新：刚刚"]);
+    expect(header(cancelled)).toEqual({ title: "Orca · 已取消", template: "grey" });
+    const failed = createCardBuilders(() => NOW).reply({ ...reply(), updatedAt: NOW, title: "My Chat", phase: "失败", text: "" });
+    expect(blocks(failed)[1]).toBe("暂无助手内容");
+    expect(header(failed)).toEqual({ title: "Orca · 失败", template: "red" });
+  });
 });
 
 function reply(): ReplyView {
@@ -368,6 +416,25 @@ describe("历史、帮助、当前终端", () => {
       .toContainEqual({ latest: true, action: "history_page" });
   });
 
+  test("Chat 历史：角色与工具调用都列出；回退 CLI 时注明来源，没有更早就不放“更早”", () => {
+    const card = builders.chatHistory({
+      chat: CHAT_SUMMARY, workspace: workspace(), hasOlder: true, via: "cli",
+      messages: [{ role: "user", text: "跑一下测试", tools: [] }, { role: "assistant", text: "{\"command\":\"ls\"}", tools: ["Bash（completed）"] }],
+    });
+    const text = collectMarkdown(card);
+    expect(text).toContain("**My Chat**\nclaude · 空闲 · Chat · master");
+    expect(text).toContain("Chat 接口不可用，以下是 CLI 读到的最近 100 条。");
+    expect(text).toContain("**用户**\n跑一下测试");
+    expect(text).toContain("**助手** · 工具：Bash（completed）\n{\"command\":\"ls\"}");
+    expect(collectButtons(card).map(callbackValue)).toEqual(expect.arrayContaining([{ latest: false, action: "history_page" }, { latest: true, action: "history_page" }]));
+    expect(header(card).title).toBe("Orca · Chat 历史（摘录）");
+
+    const rpc = builders.chatHistory({ chat: CHAT_SUMMARY, workspace: null, messages: [], hasOlder: false, via: "rpc" });
+    expect(collectMarkdown(rpc)).not.toContain("Chat 接口不可用");
+    expect(collectMarkdown(rpc)).toContain("没有用户或助手消息");
+    expect(collectButtons(rpc).map(callbackValue).filter((v) => v["action"] === "history_page")).toEqual([{ latest: true, action: "history_page" }]);
+  });
+
   test("帮助卡的命令说明和本地导航", () => {
     expect(collectButtons(builders.help({ commands: false })).map(callbackValue)).toEqual([
       { action: "navigate", destination: "sessions" },
@@ -397,7 +464,7 @@ describe("状态总览", () => {
   const NOW = 1_800_060_000_000;
   const at = createCardBuilders(() => NOW);
   const overview = (workspaces: WorkspaceSummary[], over: Partial<Parameters<CardBuilders["overview"]>[0]> = {}) =>
-    at.overview({ workspaces, currentPaneKey: null, boundWorktreeId: null, boundChatId: null, status: status(), ...over });
+    at.overview({ workspaces, currentPaneKey: null, boundWorktreeId: null, boundChatId: null, chatAvailability: "available", status: status(), ...over });
 
   test("Orca、宿主机、全部 workspace 与 agent 的状态在一屏里", () => {
     const text = collectMarkdown(overview([
@@ -417,6 +484,12 @@ describe("状态总览", () => {
     expect(text).toContain("**修登录** · claude · 运行中 · **当前**");
     expect(text).toContain("**文档** · docs · done · **当前**");
     expect(header(overview([])).template).toBe("grey");
+  });
+
+  test("Chat 接口状态：可用时不醒目，连不上或不兼容时带警示", () => {
+    expect(collectMarkdown(overview([]))).toContain("Chat 接口：可用");
+    expect(collectMarkdown(overview([], { chatAvailability: "unreachable" }))).toContain("Chat 接口：⚠️ 暂时连不上 Orca 的 Chat 接口");
+    expect(collectMarkdown(overview([], { chatAvailability: "incompatible" }))).toContain("Chat 接口：⚠️ 当前 Orca 版本的 Chat 接口与本程序不兼容");
   });
 
   test("读不到 Orca、轮询失败、列表不全都如实说明，并把标题标成橙色", () => {
@@ -488,8 +561,9 @@ describe("Chat 卡片", () => {
 
   test("总览里统计 Chat，并把当前的那个标出来", () => {
     const card = builders.overview({
-      workspaces: [workspace([terminal({ paneKey: PANE })], { chats: [CHAT] })],
+      workspaces: [workspace([terminal({ paneKey: PANE })], { chats: [CHAT_SUMMARY] })],
       currentPaneKey: null, currentChatSessionId: "s1", boundWorktreeId: "r1::/tmp/proj", boundChatId: "c",
+      chatAvailability: "available",
       status: status(),
     });
     const text = collectMarkdown(card);

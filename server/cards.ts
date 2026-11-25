@@ -41,12 +41,14 @@ const KEYPAD: TerminalKey[] = ["1", "2", "3", "4", "up", "down", "tab", "enter",
 /** 轮次还在进行中的阶段；已完成显示最终正文；已结束什么都不显示。 */
 const IN_PROGRESS = new Set<string>([PHASE.WORKING, PHASE.TOOL, PHASE.WAITING]);
 
-/** 回复卡标题配色只表达「要不要你动手」，其余保持中性。 */
+/** 回复卡标题配色只表达「要不要你动手」，其余保持中性；失败用红色。 */
 const PHASE_TEMPLATE: Record<string, string> = {
   [PHASE.WORKING]: "blue",
   [PHASE.TOOL]: "blue",
   [PHASE.WAITING]: "orange",
   [PHASE.DONE]: "green",
+  [PHASE.CANCELLED]: "grey",
+  [PHASE.FAILED]: "red",
   [PHASE.ENDED]: "grey",
 };
 
@@ -185,6 +187,15 @@ function chatLine(chat: ChatSummary): string {
   return `**${displayTitle(chat.title, chat.agent ?? "Chat", OVERVIEW_TITLE_LIMIT)}**\n${oneLine(chat.agent ?? "agent")} · ${STATE_TEXT[chat.state]} · Chat`;
 }
 
+/** 历史里的每条消息一块：角色、工具名、正文。 */
+function messageElements(messages: HistoryMessage[]): Array<Record<string, unknown>> {
+  return messages.map((message) => {
+    const who = message.role === "user" ? "用户" : "助手";
+    const tools = message.tools.length > 0 ? ` · 工具：${message.tools.map(oneLine).join("、")}` : "";
+    return md(`**${who}**${tools}\n${message.text}`);
+  });
+}
+
 /** 总览里的一行 agent：标题、种类、状态，必要时带上所属 workspace。 */
 function agentLine(workspace: WorkspaceSummary, agent: TerminalSummary, currentPaneKey: string | null, withWorkspace: boolean): string {
   const marks = [
@@ -265,11 +276,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         elements.push(md("读不到对话记录，下面是终端画面的尾部。"));
         elements.push(screenBlock(screen, "（没有画面内容）"));
       }
-      for (const message of messages) {
-        const who = message.role === "user" ? "用户" : "助手";
-        const tools = message.tools.length > 0 ? ` · 工具：${message.tools.map(oneLine).join("、")}` : "";
-        elements.push(md(`**${who}**${tools}\n${message.text}`));
-      }
+      elements.push(...messageElements(messages));
       if (screen === null && !messages.length) elements.push(md("最近的对话记录里没有用户或助手消息。"));
       const value = { action: "history_page" };
       // 「更早」是主操作，放在第一个；没有更早时只留「回到最新」。画面没有可翻的，就不放按钮。
@@ -286,7 +293,23 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         body: { elements },
       };
     },
-    overview({ workspaces, currentPaneKey, currentChatSessionId, boundWorktreeId, boundChatId, status }) {
+    chatHistory({ chat, workspace, messages, hasOlder, via }) {
+      const where = workspace ? ` · ${oneLine(workspace.name)}` : "";
+      const elements: Array<Record<string, unknown>> = [md(`**${displayTitle(chat.title, "Chat")}**\n${oneLine(chat.agent ?? "agent")} · ${STATE_TEXT[chat.state]} · Chat${where}`)];
+      if (via === "cli") elements.push(md("Chat 接口不可用，以下是 CLI 读到的最近 100 条。"));
+      elements.push(...messageElements(messages));
+      if (!messages.length) elements.push(md("最近的对话记录里没有用户或助手消息。"));
+      const value = { action: "history_page" };
+      if (hasOlder) elements.push(...actionRows([button("更早", { latest: false, ...value }, "primary")]));
+      elements.push(...actionRows([button("回到最新", { latest: true, ...value })]));
+      elements.push(...navigation("history"));
+      return {
+        schema: SCHEMA,
+        header: { title: { tag: "plain_text", content: "Orca · Chat 历史（摘录）" }, template: "grey" },
+        body: { elements },
+      };
+    },
+    overview({ workspaces, currentPaneKey, currentChatSessionId, chatAvailability, boundWorktreeId, boundChatId, status }) {
       const { orca, orcaError, host, pollOk, lastPollAt, truncated, processRssBytes } = status;
       const currentChatId = currentChatSessionId ?? null;
       const elements: Array<Record<string, unknown>> = [];
@@ -301,6 +324,7 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       elements.push(md(pollOk
         ? `状态轮询：正常（${lastPollAt === null ? "—" : formatRelative(lastPollAt, now())}）`
         : "状态轮询：⚠️ 失败，下面的状态可能已过期，消息发不出去"));
+      elements.push(md(`Chat 接口：${chatAvailability === "available" ? "可用" : CHAT_AVAIL[chatAvailability]}`));
       if (truncated) elements.push(md("⚠️ 列表不全：还有 workspace 没有列出。"));
 
       // ── 宿主 ──
@@ -505,14 +529,14 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
 
     agentPicker({ workspace, agents, pickerRevision }) {
       const elements: Array<Record<string, unknown>> = [
-        md(`在 **${oneLine(workspace.name)}** 里启动哪个 agent CLI？新开的 agent 会自动成为当前终端。`),
+        md(`在 **${oneLine(workspace.name)}** 里启动哪个 agent CLI？选定后再选用终端还是 Chat，新开的会话会自动成为当前绑定。`),
       ];
       if (agents.length === 0) elements.push(md("这个 Orca 上还没有登记 agent CLI。请先在 Orca 桌面端安装。"));
       for (const a of agents) {
         // agent 放在 worktreeId 前面：SDK 按 value 前 128 个字符区分按钮。
         elements.push(splitRow(
           md(`**${oneLine(a.name)}**\n\`${oneLine(a.id)}\``),
-          button("启动", { action: "pick_agent_kind", agent: a.id, pickerRevision, worktreeId: workspace.id }, "primary"),
+          button("选择", { action: "pick_agent_kind", agent: a.id, pickerRevision, worktreeId: workspace.id }, "primary"),
         ));
       }
       elements.push(...actionRows([
@@ -524,6 +548,24 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         schema: SCHEMA,
         header: { title: { tag: "plain_text", content: "Orca · 启动 agent" }, template: "grey" },
         body: { elements },
+      };
+    },
+
+    surfacePicker({ workspace, agent, pickerRevision }) {
+      return {
+        schema: SCHEMA,
+        header: { title: { tag: "plain_text", content: "Orca · 启动 agent" }, template: "grey" },
+        body: { elements: [
+          md(`在 **${oneLine(workspace.name)}** 里以哪种形态启动 \`${oneLine(agent)}\`？`),
+          md("终端：在 workspace 里开一个终端，回复卡显示终端画面。\nChat：Orca 托管的对话，回复卡显示助手的文字和工具调用；不支持 Chat 的 agent 只能用终端。"),
+          // surface 放在最前面：SDK 按 value 前 128 个字符区分同一张卡上的按钮。
+          ...actionRows([
+            button("终端", { action: "pick_surface", surface: "terminal", agent, pickerRevision, worktreeId: workspace.id }, "primary"),
+            button("Chat", { action: "pick_surface", surface: "chat", agent, pickerRevision, worktreeId: workspace.id }),
+          ]),
+          ...actionRows([button("返回 agent 列表", { action: "launch_agent", worktreeId: workspace.id, pickerRevision })]),
+          ...navigation("sessions"),
+        ] },
       };
     },
 
@@ -607,6 +649,23 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
             md(`**${oneLine(workspace.name)} · ${displayTitle(terminal.title, "终端")}**\n${terminalMeta(terminal)}\n${ended ? "轮次已结束。" : "终端在等人操作。"}`),
             // paneKey 放在 worktreeId 前面：SDK 按 value 前 128 个字符区分按钮。
             ...actionRows([button("切到这个终端", { action: "switch_terminal", paneKey: terminal.paneKey, worktreeId: workspace.id }, "primary")]),
+          ],
+        },
+      };
+    },
+
+    chatEvent({ workspace, chat, ended }) {
+      return {
+        schema: SCHEMA,
+        header: {
+          title: { tag: "plain_text", content: ended ? "Orca · Chat 轮次已结束" : "Orca · Chat 需要处理" },
+          template: ended ? "blue" : "orange",
+        },
+        body: {
+          elements: [
+            md(`**${oneLine(workspace.name)} · ${displayTitle(chat.title, "Chat")}**\n${oneLine(chat.agent ?? "agent")} · ${STATE_TEXT[chat.state]} · Chat\n${ended ? "轮次已结束。" : "Chat 在等人处理。"}`),
+            // sessionId 放在 worktreeId 前面：SDK 按 value 前 128 个字符区分按钮。
+            ...actionRows([button("切到这个会话", { action: "switch_chat", sessionId: chat.sessionId, worktreeId: workspace.id }, "primary")]),
           ],
         },
       };

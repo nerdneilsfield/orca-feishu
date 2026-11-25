@@ -342,12 +342,53 @@ C5（`test/session.test.ts` · Chat interrupt）：「Chat 忙时 interrupt：�
 
 ### T4：启动、关闭、历史、提醒、可用性
 
-Status: pending
+Status: done
 Depends on: T3
 Acceptance: C6、C7（启动与关闭）
 Targets: `server/session.ts`、`server/history.ts`、`server/cards.ts`、`server/notifications.ts`、`server/channel.ts`（`pick_surface`、`switch_chat`）、`server/contracts.ts`、对应测试
 
 Evidence:
+
+改了这些文件：`server/contracts.ts`（`ChatTurnView.turn.outcome`、`PHASE.CANCELLED`/`FAILED`、`CHAT_UNAVAILABLE_TEXT`、`CardBuilders.surfacePicker`/`chatEvent`/`chatHistory`、`overview.chatAvailability`、`CardAction.pick_surface`/`switch_chat`）、`server/session.ts`（形态卡与 `pick_surface`、Chat 的 `/close`、`/history`、`switch_chat`、启动核对、`/overview`）、`server/history.ts`（`readChatHistoryPage`）、`server/notifications.ts`（未绑定 Chat 的短卡）、`server/live-replies.ts`（`outcome` → 已取消/失败；审批与取消先看可用性）、`server/cards.ts`（形态卡、Chat 短卡、Chat 历史卡、总览里的 Chat 接口状态）、`server/channel.ts`（两个新动作的校验），以及 Targets 之外的 `server/orca.ts`（可用性的保持与重探、写操作降级、`turn.outcome`）和 `server/orca-rpc.ts`（`runtimeId()`）；测试改了 `test/session.test.ts`、`test/notifications.test.ts`、`test/orca.test.ts`、`test/orca-rpc.test.ts`、`test/live-replies.test.ts`、`test/cards.test.ts`、`test/channel.test.ts`、`test/fake-orca.ts`。T2 的四项临时做法（未绑定 Chat 不提醒、`/close` 与 `/history` 回“稍后支持”、`available` 之后不重探）和 T3 的“拿不到 `outcome`”都已替换。
+
+C6 各项 → 测试：
+
+- **启动 Chat 并绑定**（`test/session.test.ts` · Chat 启动 (C6)）：「C6: 「启动 agent」→ claude → Chat：launchChat 后自动绑定；新 Chat 还没进快照也不解绑，消息照发」。
+- **`unsupported` 提示选终端**（同上）：「C6: agent 不支持 Chat：提示选终端，不自动改开终端；形态卡留着，再点“终端”照常启动」；「C6: Chat 开不出来：如实转告原因，不切换；CLI 没返回也一样」。终端的启动多了一步选形态，原用例改写为「A8: 「启动 agent」先列出已安装的 CLI，点一个先问形态，点“终端”才启动并自动绑定；agent 还没报到时显示启动中」；卡片见 `test/cards.test.ts`「形态卡：终端 / Chat 两个按钮带 surface、agent、revision 和 workspace；surface 落在 value 前 128 个字符里」。
+- **`/close`**（`test/session.test.ts` · Chat /close (C6)）：「C6: Chat 的 /close：closeChat 成功后解除绑定、清掉队列，之后不再往它发任何东西」；「C6: /close 等待期间队列不出队；等待期间切到别的目标时只报告，不动新绑定」；「C6: /close 关不掉（…）：如实转告，绑定和队列都保留」（`not_connected`、`incompatible`、`unknown`、`rejected` 各一份）；「C6: Chat 接口不可用时 /close 不发 RPC，回固定文案；有消息在发送时先不关；未绑定时有提示」。
+- **`/history` 分页与回退**（`test/session.test.ts` · Chat /history (C6)）：「C6: Chat 接口可用时走 RPC 分页：/history more 带上一页的 olderCursor；翻页按钮只认发出来的那张卡」；「C6: Chat 接口不可用时回退 agent read，在最近 100 条里向前翻，卡片注明来源」；「C6: 用 RPC 翻到一半接口不可用：位置不动并说明；恢复后接着翻」；卡片见 `test/cards.test.ts`「Chat 历史：角色与工具调用都列出；回退 CLI 时注明来源，没有更早就不放“更早”」。
+- **提醒卡切换**（`test/session.test.ts` · Chat 提醒与切换 (C6)）：「C6: 未绑定的 Chat 回合结束 → 带“切到这个会话”的短卡；点击后切换绑定，这张卡改成当前 Chat；同一次只提醒一次」；「C6: 会话已经不在就拒绝切换；快照里没有这一行时用 RPC 核对，隐藏的 Chat 也能切」；「C6: 群聊里点被转发的短卡：拒绝，绑定不变」。短卡的来源：`test/notifications.test.ts`「回合结束时发带“切到这个会话”的短卡；进入 blocked（等人审批或回答）时发需要处理的短卡；同一次只提醒一次」。卡片与校验：`test/cards.test.ts`「未绑定 Chat 的短卡：写明 workspace、会话和状态，带“切到这个会话”按钮」；`test/channel.test.ts`「pick_surface / switch_chat 的合法 value 透传（形态只有终端和 Chat）」，非法列表加了 7 种（缺字段、`surface` 不是 terminal/chat、大小写不对、agent 或 sessionId 为空、revision 非整数、带 `paneKey`）。
+- **`unreachable` 恢复后自动可用**（`test/orca.test.ts` · Chat：可用性的保持与重探 (C6)）：「unreachable 每个成功轮询重探，恢复后自动 available；available 之后同一个运行时不重探」；会话层：`test/session.test.ts`「C6: 启动时 Chat 接口不可用（%s）：保留绑定、提示只读、不出队；恢复后自动发出」。
+- **`incompatible` 在 `runtimeId` 不变时不重试写操作**（`test/orca.test.ts`）：「incompatible 保持到 runtimeId 变化：同一个运行时不重探；变了（orcad 重启）就重探，结果可能是 available 也可能是 incompatible」；「写操作得到 incompatible（method_not_found、指纹不匹配）→ 降级并保持：runtimeId 不变时不重探」；「带用户内容的写操作得到 invalid_argument（例如正文太长）：只拒绝这一次，可用性不变」；「写操作的其他失败（not_connected、unknown、业务拒绝）不改变可用性」；`runtimeId` 的读取：`test/orca-rpc.test.ts`「runtimeId 只读元数据、不发请求；元数据变了跟着变，读不出来为 null」。会话层不再出写：`test/session.test.ts`「C6: Chat 接口不可用时写操作回固定文案，都不发出：发消息、审批、取消、关闭」；`test/live-replies.test.ts`「Chat 接口不可用时审批、取消都回固定文案，不写；写出去才得到 incompatible / not_connected 也回固定文案」。
+- **隐藏导致的行消失不解绑**（`test/session.test.ts`）：「C6: 隐藏导致的行消失不解绑：绑定和队列都保留，也不发提醒」；`test/notifications.test.ts`「行消失（关闭或隐藏）不是轮次结束：不发短卡」。
+- **回合结论**：`test/live-replies.test.ts`「completed + outcome failure 标“失败”、cancellation 标“已取消”：提醒和回复卡的标题都是结论，已有的正文照常显示」；`test/orca.test.ts` · readChatTurn 投影（结束后带 `outcome`，进行中没有）；`test/cards.test.ts`「Chat 回合已取消 / 失败：标题就是结论，已有的正文照常显示」。
+- **其他**：`/overview`（`test/session.test.ts`「C6: /overview 带着 Chat 接口状态」、`test/cards.test.ts`「Chat 接口状态：可用时不醒目，连不上或不兼容时带警示」）；启动核对（`test/session.test.ts`「C6: 启动时绑定的是 Chat：接口可用就按 RPC 核对（在就保留，记录不在才解绑）」）。终端原有测试全部通过（共 303 个，T4 新增 40 个）。
+
+冒烟（脚本 `/tmp/orca-feishu-chat/t4-smoke/smoke.ts`，未进仓库；最后一次的日志 `smoke5.log`）：真实 `createOrcaPort` + 真实 session，飞书是打印卡片的假端口，只在测试项目里操作。
+
+1. 选择卡“启动 agent”→ claude → 形态卡（终端 / Chat）→ Chat：`launchChat` 后自动绑定，选择卡就地改成“当前 Chat”；之后 4 秒（几个轮询周期）这个空 Chat 不在快照里，绑定不动。
+2. 发六轮消息（一轮纯回复、两轮各三次 Bash、三轮短回复）：都是 `completed`／`outcome:"success"`，提醒“… · 已完成”。
+3. `/history` 走 RPC：`/history more` 翻了 3 页到最早一轮，页与页之间没有重复的消息，点“回到最新”回到第一页。
+4. 把可用性临时报成 `unreachable`：`/history` 回退 `agent read`，卡片注明来源、只有消息没有工具调用，`/history more` 翻到最早一条；恢复后仍是 `available`。
+5. 回合进行中点回复卡的“取消”：回合变 `interrupted`／`outcome:"cancellation"`，提醒“… · 已取消”。
+6. claude-agent-teams 选 Chat：回“这个 agent 不支持 Chat，请选终端。”，绑定不变，形态卡留着，没有多出终端或 Chat。
+7. 用 CLI 另开一个带初始 prompt 的 Chat：绑定仍在第一个；它回合结束时收到“Orca · Chat 轮次已结束”短卡（带“切到这个会话”），点击后绑定切换，短卡改成“当前 Chat”。
+8. `/close` 第二个、用选择卡选回第一个再 `/close`：都回“已关闭当前 Chat，已解除绑定”，并从快照里消失；`/overview` 显示“Chat 接口：可用”。
+
+最后一次的两个会话是 `ffdf4555…`、`44ff3b02…`；冒烟脚本本身出过三次错（检查时序、回退用的数据不够一页、一个变量没定义），前几次跑出的会话也都关掉了。结束时 `agent list --json` 与 `terminal list --worktree=id:<测试项目>` 都为空，没有开过终端。
+
+与计划不一致或我做的决定：
+
+1. **启动多一步**：点 agent CLI 只是打开形态卡，这时还没有启动任何东西；终端也要再点一次“终端”（计划写的就是“选完 CLI 后再选形态”，终端路径因此多一次点击）。`unsupported` 时形态卡保留，可以直接改点“终端”。
+2. **回复卡的结论写进标题**：新增 `PHASE.CANCELLED`、`PHASE.FAILED`，标题直接是“已取消”（灰）或“失败”（红），正文照常显示。T3 的做法是绿色的“已完成”加一行“原因：已取消”。没有 `outcome` 时仍按 T3 的规则用 `state === "interrupted"` 判已取消；`superseded` 没有处理，按“已完成”。
+3. **可用性状态机放在适配层**（T2 的缓存所在），并比计划多做了一条：`available` 也只对探测时的那个运行时成立，`runtimeId` 变了同样重探。计划只写了 `incompatible` 保持到 `runtimeId` 变化；`available` 不重探的话，升级后的不兼容要等一次写操作失败才会发现。为此给 `OrcaRpc` 加了 `runtimeId()`（元数据只在那个文件里读）。
+4. **启动核对先探一次**：T2 的核对读的是缓存，而缓存是第一次轮询之后在后台探的，启动那一刻多半还是 `unreachable`，实际是从不核对、也不提示。现在 `startup()` 对 Chat 绑定先调 `chatAvailability()`：可用就核对，不可用就保留绑定并发一句“现在只读”。
+5. **`/close` 的两道保护**（T0：对已关闭的会话 `send` 会把它拉起来）：关闭成功后立即解绑（连同队列）；有消息正在发送时先不关并说明，关闭期间占住发送位，队列不会出队。`closeChat` 回 `gone` 时按“已经不存在”解绑，与终端的 `not_found` 一致。
+6. **`/history` 的页**：RPC 每页 10 个 journal 条目（T0：`limit` 按 journal 条目数计，工具调用和回合条目都占名额），所以一页显示的内容可能少于 10 条；工具调用显示工具名、状态和 input 的摘录。位置是 RPC 的 cursor 时如果接口变得不可用，不回退（没有可以交给 CLI 的位置），提示重新 `/history`；回退之后的那一轮翻页不受接口恢复影响。
+7. **未绑定 Chat 的“需要处理”只认快照里的 `blocked`**（Chat 没有见过 `waiting`）；行消失（关闭或隐藏）不发短卡。两次快照之间跑完的短回合没有提醒，与终端一致，留给 T5 的差别表。
+8. **审批、取消在接口不可用时不再发 RPC**（T3 会发出去再报错），写出去才得到 `incompatible`／`not_connected` 时的提示也换成那两条固定文案。两条文案放在 `contracts.ts` 的 `CHAT_UNAVAILABLE_TEXT`，session、live-replies 和出队提示共用。
+9. **没有验证到的**：`outcome:"failure"` 在真实 orcad 上没有触发过（没有确定的办法造出失败回合），只有按 T0 夹具形状写的单元测试；`unreachable`／`incompatible` 的降级与恢复、`runtimeId` 变化都是对着假 orcad 测的。带用户内容的写操作（`send`、`respondTo*`）得到 `invalid_argument`／`request_too_large`（例如正文超过 256 KB）只把这一次判为 `rejected`，不降级，响应用的是 T0 录下的那条；`cancel`、`close` 没有用户内容，`invalid_argument` 只能是请求形状不对，仍按 `incompatible` 降级。读操作（`agents` 探测等）对 `invalid_argument` 的判定没有动。
+10. **没改的**：帮助卡里仍写“`/close` 关闭当前终端”“`/sessions` 选择终端”，T5 改文档时一并处理。
 
 ### T5：文档
 

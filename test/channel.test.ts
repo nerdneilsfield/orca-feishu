@@ -335,6 +335,24 @@ describe("cardAction 监听", () => {
     await feishu.stop();
   });
 
+  test("pick_surface / switch_chat 的合法 value 透传（形态只有终端和 Chat）", async () => {
+    const { feishu, fake } = setup();
+    const session = makeSession({
+      handleCardAction: vi.fn().mockResolvedValue({ toast: { type: "success", content: "ok" } }),
+    });
+    await feishu.start(session);
+    for (const value of [
+      { action: "pick_surface", surface: "terminal", worktreeId: "r1::/tmp/proj", agent: "claude", pickerRevision: 3 },
+      { action: "pick_surface", surface: "chat", worktreeId: "r1::/tmp/proj", agent: "claude", pickerRevision: 3 },
+      { action: "switch_chat", worktreeId: "r1::/tmp/proj", sessionId: "sess-1" },
+    ]) {
+      const res = await fake.handlers["cardAction"]?.(cardEvt(value));
+      expect(res).toEqual({ toast: { type: "success", content: "ok" } });
+      expect(session.handleCardAction).toHaveBeenCalledWith(expect.objectContaining({ action: value }));
+    }
+    await feishu.stop();
+  });
+
   test("非法/旧格式 value 一律拒绝且不调用 session、不泄露信息", async () => {
     const { feishu, fake } = setup();
     const session = makeSession();
@@ -371,6 +389,14 @@ describe("cardAction 监听", () => {
       { action: "pick_agent_kind", worktreeId: "r1::/tmp/proj", agent: "", pickerRevision: 1 },
       { action: "switch_terminal", worktreeId: "r1::/tmp/proj", paneKey: "" },
       { action: "launch_agent", worktreeId: "r1::/tmp/proj", pickerRevision: 1.5 },
+      // 形态只能是 terminal / chat；会话 id、agent id 不能为空。
+      { action: "pick_surface" },
+      { action: "pick_surface", surface: "web", worktreeId: "r1::/tmp/proj", agent: "claude", pickerRevision: 3 },
+      { action: "pick_surface", surface: "Chat", worktreeId: "r1::/tmp/proj", agent: "claude", pickerRevision: 3 },
+      { action: "pick_surface", surface: "chat", worktreeId: "r1::/tmp/proj", agent: "", pickerRevision: 3 },
+      { action: "pick_surface", surface: "chat", worktreeId: "r1::/tmp/proj", agent: "claude", pickerRevision: 1.5 },
+      { action: "switch_chat", worktreeId: "r1::/tmp/proj", sessionId: "" },
+      { action: "switch_chat", worktreeId: "r1::/tmp/proj", paneKey: "tab:leaf" },
     ]) {
       const res = (await fake.handlers["cardAction"]?.(cardEvt(bad))) as {
         toast: { type: string; content: string };

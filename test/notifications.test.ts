@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { registerNotifications } from "../server/notifications.js";
-import type { CardBuilders, FeishuCard, NotificationDeps, SessionController, TerminalSummary } from "../server/contracts.js";
-import { PANE, T0, WORKTREE, FakeOrca, terminal, workspace } from "./fake-orca.js";
+import type { CardBuilders, ChatSummary, FeishuCard, NotificationDeps, SessionController, TerminalSummary } from "../server/contracts.js";
+import { PANE, T0, WORKTREE, FakeOrca, chat, chatChange, terminal, workspace } from "./fake-orca.js";
 
 const OTHER = "tab-2:leaf-2";
 const other = (state: TerminalSummary["state"], n: number) =>
@@ -30,7 +30,10 @@ function setup(boundTargetKey: string | null = PANE) {
     sendCard: vi.fn(async (_chatId: string, _card: FeishuCard) => "msg-1"),
     updateCard: vi.fn(async () => {}),
   };
-  const cards = { terminalEvent: (input: Record<string, unknown>) => ({ kind: "terminalEvent", ...input }) } as unknown as CardBuilders;
+  const cards = {
+    terminalEvent: (input: Record<string, unknown>) => ({ kind: "terminalEvent", ...input }),
+    chatEvent: (input: Record<string, unknown>) => ({ kind: "chatEvent", ...input }),
+  } as unknown as CardBuilders;
   const stop = registerNotifications(orca, { session: () => session, feishu, cards } satisfies NotificationDeps);
   return { orca, feishu, apply, poll, startup, pumpQueue, stop, notified, setSession: (s: SessionController | null) => { session = s; } };
 }
@@ -130,6 +133,55 @@ describe("registerNotifications: 绑定终端与轮询", () => {
     t.orca.setRow(other("done", 100));
     await flush();
     expect(t.poll).not.toHaveBeenCalled();
+    expect(t.feishu.sendCard).not.toHaveBeenCalled();
+    t.stop();
+  });
+});
+
+describe("registerNotifications: 未绑定 Chat", () => {
+  const S = "chat-9";
+  const row = (state: ChatSummary["state"], n: number) => chat({ sessionId: S, title: "Chat 会话", state, stateStartedAt: T0 + n });
+
+  it("回合结束时发带“切到这个会话”的短卡；进入 blocked（等人审批或回答）时发需要处理的短卡；同一次只提醒一次", async () => {
+    const t = setup();
+    t.orca.emit(chatChange(null, row("working", 50)));
+    await flush();
+    expect(t.feishu.sendCard).not.toHaveBeenCalled();
+    t.orca.emit(chatChange(row("working", 50), row("blocked", 100)));
+    await flush();
+    expect(t.feishu.sendCard).toHaveBeenLastCalledWith("chat-1", {
+      kind: "chatEvent", workspace: { id: WORKTREE, name: "api" }, chat: row("blocked", 100), ended: false,
+    });
+    t.orca.emit(chatChange(row("blocked", 100), row("working", 150)));
+    await flush();
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
+    t.orca.emit(chatChange(row("working", 150), row("done", 200)));
+    await flush();
+    expect(t.feishu.sendCard).toHaveBeenLastCalledWith("chat-1", {
+      kind: "chatEvent", workspace: { id: WORKTREE, name: "api" }, chat: row("done", 200), ended: true,
+    });
+    // 同一次结束再投递一遍也不会再提醒。
+    t.orca.emit(chatChange(row("working", 150), row("done", 200)));
+    await flush();
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(2);
+    expect([...t.notified]).toEqual([`chat:${S}:blocked:${T0 + 100}`, `chat:${S}:done:${T0 + 200}`]);
+    t.stop();
+  });
+
+  it("行消失（关闭或隐藏）不是轮次结束：不发短卡", async () => {
+    const t = setup();
+    t.orca.emit(chatChange(row("working", 50), null));
+    await flush();
+    expect(t.feishu.sendCard).not.toHaveBeenCalled();
+    t.stop();
+  });
+
+  it("绑定的 Chat 的变化交给 live-replies，不发短卡", async () => {
+    const t = setup(`chat:${S}`);
+    t.orca.emit(chatChange(row("working", 50), row("done", 100)));
+    await flush();
+    expect(t.apply).toHaveBeenCalledTimes(1);
+    expect(t.apply.mock.calls[0]![0]).toMatchObject({ key: `chat:${S}`, next: { state: "done" } });
     expect(t.feishu.sendCard).not.toHaveBeenCalled();
     t.stop();
   });

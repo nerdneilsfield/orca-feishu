@@ -18,7 +18,7 @@ import type {
   TerminalSummary,
   ToastType,
 } from "./contracts.js";
-import { isTerminalSummary, PHASE, targetKey } from "./contracts.js";
+import { CHAT_UNAVAILABLE_TEXT, isTerminalSummary, PHASE, targetKey } from "./contracts.js";
 import { excerpt } from "./history.js";
 import { idHint, logError, logInfo } from "./log.js";
 
@@ -518,16 +518,22 @@ export function createLiveReplies(deps: {
     paint(t);
   }
 
+  /** 回合为什么结束：给提醒和回复卡的结论。outcome 只在回合结束后有；没有它时 interrupted 仍按已取消（T3 的规则）。 */
+  function chatEndPhase(turn: ChatTurnView["turn"] | undefined): string {
+    if (turn?.outcome === "failure") return PHASE.FAILED;
+    if (turn?.outcome === "cancellation" || (turn && turn.outcome === undefined && turn.state === "interrupted")) return PHASE.CANCELLED;
+    return PHASE.DONE;
+  }
+
   /** 一轮结束：封住卡、写最终正文、发完成提醒，最后推进队列。 */
   function finishChatTurn(branch: ChatBranch, t: ChatTurn | null, view: ChatTurnView | null): void {
     const s = scope!;
-    const cancelled = view?.turn?.state === "interrupted";
-    const reminder = `${chatTitle(branch)} · ${cancelled ? "已取消" : PHASE.DONE}`;
+    const phase = chatEndPhase(view?.turn);
+    const reminder = `${chatTitle(branch)} · ${phase}`;
     const text = chatAssistantText(view);
     const view2: ReplyView = {
       title: chatTitle(branch),
-      phase: PHASE.DONE,
-      ...(cancelled ? { reason: "已取消" } : {}),
+      phase,
       updatedAt: now(),
       startedAt: t?.startedAt ?? null,
       text: excerpt(text, FINAL_TEXT_LIMIT) || "已结束，正文请看 /history。",
@@ -556,6 +562,12 @@ export function createLiveReplies(deps: {
 
   function newToken(): string { return randomBytes(8).toString("hex"); }
   function toast(type: ToastType, content: string): CardResponse { return { toast: { type, content } }; }
+
+  /** Chat 接口不可用时写操作的固定回复；可用时返回 null。 */
+  function chatUnavailable(): CardResponse | null {
+    const state = orca.chatAvailabilityCached();
+    return state === "available" ? null : toast("error", `${CHAT_UNAVAILABLE_TEXT[state]}。`);
+  }
 
   /** 这个 scope 还是当前绑定的那个 Chat。 */
   function isCurrentChat(s: BindingScope): boolean {
@@ -658,6 +670,8 @@ export function createLiveReplies(deps: {
   async function respondChatRequest(s: BindingScope, token: string): Promise<CardResponse> {
     const branch = chat;
     if (closed || !branch || !isCurrentChat(s)) return toast("info", "这个会话已不是当前绑定");
+    const unavailable = chatUnavailable();
+    if (unavailable) return unavailable;
     let found: { card: ChatRequestCard; option: ChatOption } | null = null;
     for (const card of chatRequests.values()) {
       const option = card.options.find((o) => o.token === token);
@@ -690,7 +704,7 @@ export function createLiveReplies(deps: {
     }
     if (result.reason === "stale") return toast("warning", "请求已更新，请看最新的卡");
     if (result.reason === "gone") { deps.onChatGone(s); return toast("error", "这个 Chat 会话已不在"); }
-    if (result.reason === "incompatible") return toast("error", "当前 Orca 版本的 Chat 接口不兼容");
+    if (result.reason === "incompatible" || result.reason === "not_connected") return toast("error", `${CHAT_UNAVAILABLE_TEXT[result.reason === "incompatible" ? "incompatible" : "unreachable"]}。`);
     return toast("error", "处理失败，请稍后重试");
   }
 
@@ -700,6 +714,8 @@ export function createLiveReplies(deps: {
     const t = branch.turn;
     if (!t || t.sealed || chatCancelToken !== token) return toast("info", "这一轮已经结束了");
     if (!isCurrentChat(s)) return toast("info", "这个会话已不是当前绑定");
+    const unavailable = chatUnavailable();
+    if (unavailable) return unavailable;
     let result: ChatResult & { cancelled?: boolean };
     try {
       result = await orca.cancelChat(branch.sessionId, t.turnId);
@@ -708,7 +724,10 @@ export function createLiveReplies(deps: {
       return toast("error", "取消失败，请稍后重试");
     }
     if (!isCurrentChat(s) || chat !== branch) return toast("info", "这个会话已不是当前绑定");
-    if (!result.ok) return toast("error", "取消失败，请稍后重试");
+    if (!result.ok) {
+      if (result.reason === "incompatible" || result.reason === "not_connected") return toast("error", `${CHAT_UNAVAILABLE_TEXT[result.reason === "incompatible" ? "incompatible" : "unreachable"]}。`);
+      return toast("error", "取消失败，请稍后重试");
+    }
     if (result.cancelled === false) return toast("info", "这一轮已经结束了");
     return toast("success", "已取消这一轮");
   }
@@ -718,7 +737,7 @@ export function createLiveReplies(deps: {
     const branch = chat;
     const s = scope;
     if (!branch || !s || s.target.kind !== "chat") return;
-    // 不可用时不做任何判定（T4 处理降级文案）。
+    // 不可用时不做任何判定（读不到不等于会话不在），绑定保留。
     if (orca.chatAvailabilityCached() !== "available") return;
     const v = version;
     let view: ChatTurnView | null;

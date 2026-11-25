@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createOrcaRpc, fingerprint } from "../server/orca-rpc.js";
-import { deadUserDataPath, FakeRelay, FAKE_TOKEN } from "./fake-relay.js";
+import { deadUserDataPath, FakeRelay, FAKE_TOKEN, metadataFile, RUNTIME_ID } from "./fake-relay.js";
 
 const relays: FakeRelay[] = [];
 const cleanups: Array<() => void> = [];
@@ -32,6 +32,17 @@ describe("RPC 传输", () => {
     expect(sent.params).toEqual({});
     expect(sent.authToken).toBe(FAKE_TOKEN);
     expect(sent.id).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it("runtimeId 只读元数据、不发请求；元数据变了跟着变，读不出来为 null", async () => {
+    const r = await relay();
+    const rpc = createOrcaRpc({ userDataPath: r.userDataPath });
+    expect(rpc.runtimeId()).toBe(RUNTIME_ID);
+    metadataFile(r.userDataPath, { runtimeId: "runtime-2", transports: [{ kind: "unix", endpoint: r.socketPath }] });
+    expect(rpc.runtimeId()).toBe("runtime-2");
+    expect(r.requests).toHaveLength(0);
+    writeFileSync(join(r.userDataPath, "orca-runtime.json"), "{not json");
+    expect(rpc.runtimeId()).toBeNull();
   });
 
   it("跳过心跳行、按 id 匹配，只认自己那一条", async () => {

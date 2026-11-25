@@ -1,8 +1,10 @@
-import { QUEUE_LIMIT_PER_TERMINAL, RECORD_LIMIT, SHELL_JOB_LIMIT } from "./contracts.js";
+import { CHAT_UNAVAILABLE_TEXT, QUEUE_LIMIT_PER_TERMINAL, RECORD_LIMIT, SHELL_JOB_LIMIT } from "./contracts.js";
 import type {
   BindingScope,
   CardAction,
   CardResponse,
+  ChatAvailability,
+  ChatResult,
   ChatSummary,
   ChatTurnView,
   DeliveryState,
@@ -27,7 +29,7 @@ import type { PendingShellCommand, QueuedMessage, SendBehavior, ShellJob } from 
 import { targetKey } from "./contracts.js";
 import { describeRisk } from "./shell.js";
 import { createLiveReplies, isPromptState } from "./live-replies.js";
-import { readHistory, type HistoryPosition } from "./history.js";
+import { readChatHistoryPage, readHistory, type ChatHistoryPosition, type HistoryPosition } from "./history.js";
 import { logError, logInfo } from "./log.js";
 
 // channel 负责外部输入校验；这里负责绑定、去重、转发和卡片动作。
@@ -66,6 +68,11 @@ function chatSummaryOf(orca: OrcaPort, sessionId: string): ChatSummary | null {
 /** 刚开出来的终端还没进快照时，用调用返回的句柄拼一个“启动中”的摘要。 */
 function startingSummary(ref: TerminalRef, agent: string | null): TerminalSummary {
   return { paneKey: ref.paneKey, handle: ref.handle, title: agent ?? "shell", agent, state: null, stateStartedAt: null, sessionId: null, lastAssistantMessage: null, tool: null };
+}
+
+/** 快照里还没有这个 Chat 的行时（刚建还没发过消息、被隐藏）用的摘要：只知道它属于哪个 workspace。 */
+function startingChat(target: Extract<Target, { kind: "chat" }>, agent: string | null, state: ChatSummary["state"] = "done"): ChatSummary {
+  return { sessionId: target.sessionId, worktreeId: target.worktreeId, agent, title: agent ?? "Chat", state, stateStartedAt: null, lastAssistantMessage: null };
 }
 
 /** CLI 的错误详情压成一行、限长，用在给用户看的句子里。 */
@@ -108,7 +115,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   /** startup() 的进度：Orca 还没有成功的快照时留在 pending，每次轮询再试。 */
   let startupState: "pending" | "running" | "done" = "pending";
   const navigationCards = new Map<string, { generation: number; chatId: string }>();
-  let history: { position: HistoryPosition | null; messageId: string; chatId: string } | null = null;
+  /** position 是终端的翻页位置（只有画面时为 null）；chatPosition 是 Chat 的，终端为 null。 */
+  let history: { position: HistoryPosition | null; chatPosition: ChatHistoryPosition | null; messageId: string; chatId: string } | null = null;
   let historyChain: Promise<void> = Promise.resolve();
   /** 第二层选择卡上每个终端的引用：点“切换”时不必再跑一次 terminal list。 */
   let terminalRefs: ReadonlyMap<string, TerminalRef> = new Map();
@@ -407,10 +415,6 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         await safeSendText(chatId, switching ? "切换中，请稍后重新查询历史。" : "当前未绑定终端，请先选择终端。");
         return;
       }
-      if (scope.target.kind === "chat") {
-        await safeSendText(chatId, "Chat 的 /history 稍后支持。");
-        return;
-      }
       if (expected && (!history || history.messageId !== expected.messageId || history.chatId !== chatId)) {
         await safeSendText(chatId, "历史卡片已过期，请重新发送 /history。");
         return;
@@ -419,7 +423,18 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         await safeSendText(chatId, "尚无历史位置，请先发送 /history。");
         return;
       }
-      if (more && !history!.position) {
+      if (scope.target.kind === "chat") {
+        const position = more ? history!.chatPosition : null;
+        // 位置是 RPC 的 olderCursor：接口变得不可用后没有东西可以交给 CLI，位置不动，让用户重新 /history。
+        if (position?.source === "rpc" && orca.chatAvailabilityCached() !== "available") {
+          await safeSendText(chatId, "Chat 接口现在不可用，往前翻不了。请重新发送 /history，改用 CLI 读最近的历史。");
+          return;
+        }
+        if (position && (position.source === "rpc" ? position.olderCursor === null : position.end === 0)) {
+          await safeSendText(chatId, "没有更早的内容了。");
+          return;
+        }
+      } else if (more && !history!.position) {
         await safeSendText(chatId, "这次 /history 显示的是终端画面，没有更早的内容。");
         return;
       }
@@ -428,6 +443,20 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return;
       }
       try {
+        if (scope.target.kind === "chat") {
+          // 接口可用时走 RPC 往前翻；不可用时 readChatHistoryPage 自己回退 CLI 的 agent read。
+          const page = await readChatHistoryPage(orca, scope.target.sessionId, more ? history!.chatPosition : null);
+          if (!isCurrentScope(scope)) return;
+          const messageId = await feishu.sendCard(chatId, cards.chatHistory({
+            chat: chatSummaryOf(orca, scope.target.sessionId) ?? startingChat(scope.target, null),
+            workspace: workspaceOf(scope), messages: page.messages, hasOlder: page.hasOlder, via: page.position.source,
+          }));
+          if (!isCurrentScope(scope)) return;
+          if (history) navigationCards.delete(history.messageId);
+          history = { position: null, chatPosition: page.position, messageId, chatId };
+          rememberNavigation(messageId, chatId);
+          return;
+        }
         const terminal = await verifyBound(scope);
         if (!isCurrentScope(scope)) return;
         if (!terminal) {
@@ -442,7 +471,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }));
         if (!isCurrentScope(scope)) return;
         if (history) navigationCards.delete(history.messageId);
-        history = { position: page.position, messageId, chatId };
+        history = { position: page.position, chatPosition: null, messageId, chatId };
         rememberNavigation(messageId, chatId);
       } catch (err) {
         if (!isCurrentScope(scope)) return;
@@ -856,8 +885,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       return;
     }
     if (target.kind === "chat") {
-      if (orca.chatAvailabilityCached() !== "available") {
-        await notifyQueueRetry(chatId, key, next, "暂时连不上 Orca 的 Chat 接口");
+      const availability = orca.chatAvailabilityCached();
+      if (availability !== "available") {
+        await notifyQueueRetry(chatId, key, next, CHAT_UNAVAILABLE_TEXT[availability]);
         return;
       }
     } else {
@@ -961,6 +991,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         currentChatSessionId: bound?.kind === "chat" ? bound.sessionId : null,
         boundWorktreeId: bound?.worktreeId ?? null,
         boundChatId: state.binding?.chatId ?? null,
+        chatAvailability: orca.chatAvailabilityCached(),
         status,
       }),
       expectedGeneration,
@@ -1198,11 +1229,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       if (target.kind === "chat") {
         // Chat：可用性是硬前提；忙时按用户选的行为：queue 进本进程队列，steer 直接发（Orca 会注入当前回合），
         // interrupt 先取消当前回合并等它进入终态，再发。
-        if (orca.chatAvailabilityCached() !== "available") {
+        const availability = orca.chatAvailabilityCached();
+        if (availability !== "available") {
           await reject();
-          await safeSendText(targetChatId, orca.chatAvailabilityCached() === "incompatible"
-            ? "当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。"
-            : "暂时连不上 Orca 的 Chat 接口，请稍后再试。");
+          await safeSendText(targetChatId, `${CHAT_UNAVAILABLE_TEXT[availability]}。`);
           return;
         }
         const busy = liveReplies.isBusy(targetScope) || !claimedSend;
@@ -1462,6 +1492,18 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     await settleSwitch(pickerMessageId, expectedGeneration, (scope) => cards.current({ terminal: summary, workspace: workspaceOf(scope) }));
   }
 
+  /**
+   * 新开出来的 Chat 回来了：直接按返回的 sessionId 绑定，选择卡改成“当前 Chat”。
+   * 空 Chat 在发出第一条消息之前不进快照（T0），所以这里不核对快照；之后的轮询也不会把它当成消失。
+   */
+  async function adoptLaunchedChat(target: Extract<Target, { kind: "chat" }>, agent: string, pickerMessageId: string, expectedGeneration: number): Promise<void> {
+    const summary = chatSummaryOf(orca, target.sessionId) ?? startingChat(target, agent);
+    adoptTarget(state.binding?.chatId ?? "", target, pickerMessageId);
+    await settleSwitch(pickerMessageId, expectedGeneration, (scope) => cards.chatCurrent({
+      chat: summary, workspace: workspaceOf(scope), availability: orca.chatAvailabilityCached(),
+    }));
+  }
+
   async function handleSelect(evt: IncomingCardAction, action: Extract<CardAction, { action: "select_terminal" }>): Promise<CardResponse> {
     const binding = state.binding;
     if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== action.pickerRevision || binding.chatId !== evt.chatId) {
@@ -1518,7 +1560,43 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return toast("loading", "正在切换终端…");
   }
 
-  /** 第二层选择卡上选中一个 Chat：核对它还在（快照行或 RPC 读回合），就切过去。 */
+  /**
+   * 这个 Chat 还在不在：快照里有这一行就够了；不在快照里也不当成消失（刚建还没用过、隐藏都会这样），
+   * 可用时再读一次回合核对。读不到（recordMissing）才是不在。
+   */
+  async function chatStillThere(target: Extract<Target, { kind: "chat" }>): Promise<ChatSummary | null> {
+    const summary = chatSummaryOf(orca, target.sessionId);
+    if (summary || orca.chatAvailabilityCached() !== "available") return summary;
+    try {
+      const view = await orca.readChatTurn(target.sessionId);
+      return view === null ? null : startingChat(target, null, view.working ? "working" : "done");
+    } catch (err) {
+      logErr(`verify chat ${short(target.sessionId)}`, err);
+      return null;
+    }
+  }
+
+  /** 核对一个 Chat 还在就把绑定切过去，并把点的那张卡改成“当前 Chat”。核对要走 RPC，放在后台跑。 */
+  async function switchToChat(chatId: string, worktreeId: string, sessionId: string, cardMessageId: string, expectedGeneration: number): Promise<void> {
+    const target: Target = { kind: "chat", worktreeId, sessionId };
+    const summary = await chatStillThere(target);
+    if (closed || generation !== expectedGeneration) return;
+    if (!summary) {
+      switching = false;
+      await safeSendText(chatId, !orca.isReady()
+        ? "未切换：Orca 未连接，保留原绑定。"
+        : orca.chatAvailabilityCached() === "available"
+          ? "未切换：找不到这个 Chat 会话，保留原绑定。"
+          : "未切换：Chat 接口不可用，核对不了这个会话，保留原绑定。");
+      return;
+    }
+    adoptTarget(chatId, target, cardMessageId);
+    await settleSwitch(cardMessageId, expectedGeneration, (scope) => cards.chatCurrent({
+      chat: summary, workspace: workspaceOf(scope), availability: orca.chatAvailabilityCached(),
+    }));
+  }
+
+  /** 第二层选择卡上选中一个 Chat：核对它还在，就切过去。 */
   async function handleSelectChat(evt: IncomingCardAction, action: Extract<CardAction, { action: "select_chat" }>): Promise<CardResponse> {
     const binding = state.binding;
     if (!binding || binding.pickerMessageId !== evt.messageId || binding.pickerRevision !== action.pickerRevision || binding.chatId !== evt.chatId) {
@@ -1530,41 +1608,27 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (switching) return toast("loading", "正在切换，请稍候");
     if (closed) return toast("error", "服务已关闭");
     if (!orca.isReady()) return toast("error", "Orca 未连接，无法核对会话");
-    switching = true;
-    generation = ++scopeGeneration;
-    history = null;
-    const expectedGeneration = generation;
-    const prevChatId = binding.chatId;
-    runBackground(
-      (async () => {
-        // 快照里有这一行就够了；不在快照里也不当成消失（刚建、隐藏都会这样）。可用时再读一次回合核对。
-        let summary: ChatSummary | null = chatSummaryOf(orca, action.sessionId);
-        if (!summary && orca.chatAvailabilityCached() === "available") {
-          try {
-            const view = await orca.readChatTurn(action.sessionId);
-            if (view !== null) {
-              summary = {
-                sessionId: action.sessionId, worktreeId: action.worktreeId, agent: null, title: "Chat",
-                state: view.working ? "working" : "done", stateStartedAt: null, lastAssistantMessage: null,
-              };
-            }
-          } catch (err) {
-            logErr(`verify chat ${short(action.sessionId)}`, err);
-          }
-        }
-        if (closed || generation !== expectedGeneration) return;
-        if (!summary) {
-          switching = false;
-          await safeSendText(prevChatId, orca.isReady() ? "未切换：找不到这个 Chat 会话，保留原绑定。" : "未切换：Orca 未连接，保留原绑定。");
-          return;
-        }
-        adoptTarget(prevChatId, { kind: "chat", worktreeId: action.worktreeId, sessionId: action.sessionId }, evt.messageId);
-        await settleSwitch(evt.messageId, expectedGeneration, (scope) => cards.chatCurrent({
-          chat: summary!, workspace: workspaceOf(scope), availability: orca.chatAvailabilityCached(),
-        }));
-      })(),
-      "select_chat",
-    );
+    // 核对期间 live-replies 继续跟着原来的目标：切换失败时不用重新绑定，也就不会重开回复卡。
+    const expectedGeneration = beginSwitch();
+    runBackground(switchToChat(binding.chatId, action.worktreeId, action.sessionId, evt.messageId, expectedGeneration), "select_chat");
+    return toast("loading", "正在切换会话…");
+  }
+
+  /**
+   * 未绑定 Chat 短卡上的“切到这个会话”：会话还在就切过去，这张卡改成“当前 Chat”。
+   * 与“切到这个终端”一致：只能由绑定所在的那个聊天点，核对在后台，回调立刻回“正在切换”。
+   */
+  async function handleSwitchChat(evt: IncomingCardAction, action: Extract<CardAction, { action: "switch_chat" }>): Promise<CardResponse> {
+    if (closed) return toast("error", "服务已关闭");
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (state.binding === null || state.binding.chatId !== evt.chatId) return toast("error", "无操作权限");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，无法核对会话");
+    const bound = state.binding.target;
+    if (bound?.kind === "chat" && bound.sessionId === action.sessionId && bound.worktreeId === action.worktreeId) {
+      return toast("info", "已是当前会话，无需切换");
+    }
+    const expectedGeneration = beginSwitch();
+    runBackground(switchToChat(state.binding.chatId, action.worktreeId, action.sessionId, evt.messageId, expectedGeneration), "switch_chat");
     return toast("loading", "正在切换会话…");
   }
 
@@ -1632,8 +1696,39 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return toast("loading", "正在读取已安装的 agent…");
   }
 
-  /** 在 agent CLI 列表上点了一个：启动它并自动切过去。 */
+  /** 在 agent CLI 列表上点了一个：先问用哪种形态，这张卡换成“终端 / Chat”。这时还没有启动任何东西。 */
   async function handlePickAgentKind(evt: IncomingCardAction, action: Extract<CardAction, { action: "pick_agent_kind" }>): Promise<CardResponse> {
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (!isCurrentPicker(evt.messageId, action.pickerRevision, evt.chatId)) return toast("warning", "卡片已过期，请重新打开");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，启动不了 agent");
+    const chatId = state.binding!.chatId;
+    const expectedGeneration = generation;
+    const cardEpoch = nextCardEpoch();
+    runBackground(
+      (async () => {
+        const workspace = orca.listWorkspaces().find((w) => w.id === action.worktreeId);
+        if (closed || generation !== expectedGeneration) return;
+        if (!workspace) {
+          await safeSendText(chatId, "这个 workspace 已不可用，请重新打开选择卡。");
+          return;
+        }
+        try {
+          await paintSessionCard(cardEpoch, evt.messageId, cards.surfacePicker({ workspace, agent: action.agent, pickerRevision: action.pickerRevision }), expectedGeneration);
+        } catch (err) {
+          logErr(`updateCard ${short(evt.messageId)}`, err);
+          await safeSendText(chatId, "没能打开形态选择：卡片更新失败");
+        }
+      })(),
+      "pick_agent_kind",
+    );
+    return toast("loading", "正在打开…");
+  }
+
+  /**
+   * 形态卡上点了“终端”或“Chat”：启动它并自动切过去。
+   * Chat 开不出来（agent 不支持）时只提示选终端，不自动改开终端；形态卡留着，可以接着点“终端”。
+   */
+  async function handlePickSurface(evt: IncomingCardAction, action: Extract<CardAction, { action: "pick_surface" }>): Promise<CardResponse> {
     if (switching) return toast("loading", "正在切换，请稍候");
     if (!isCurrentPicker(evt.messageId, action.pickerRevision, evt.chatId)) return toast("warning", "卡片已过期，请重新打开");
     if (!orca.isReady()) return toast("error", "Orca 未连接，启动不了 agent");
@@ -1641,6 +1736,25 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const expectedGeneration = beginSwitch();
     runBackground(
       (async () => {
+        if (action.surface === "chat") {
+          let launched: Awaited<ReturnType<OrcaPort["launchChat"]>>;
+          try {
+            launched = await orca.launchChat(action.worktreeId, action.agent);
+          } catch (err) {
+            logErr("launchChat", err);
+            launched = { ok: false, reason: "failed", detail: "agent launch 没有返回" };
+          }
+          if (closed || generation !== expectedGeneration) return;
+          if (!launched.ok) {
+            switching = false;
+            await safeSendText(chatId, launched.reason === "unsupported"
+              ? "这个 agent 不支持 Chat，请选终端。"
+              : `没能把 ${action.agent} 开成 Chat（${detailLine(launched.detail)}），请稍后再试。`);
+            return;
+          }
+          await adoptLaunchedChat(launched.target, action.agent, evt.messageId, expectedGeneration);
+          return;
+        }
         let ref: TerminalRef | null = null;
         try {
           ref = await orca.launchAgent(action.worktreeId, action.agent);
@@ -1655,7 +1769,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }
         await adoptCreatedTerminal(ref, action.agent, evt.messageId, expectedGeneration);
       })(),
-      "pick_agent_kind",
+      "pick_surface",
     );
     return toast("loading", `正在启动 ${action.agent}…`);
   }
@@ -1700,7 +1814,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return toast("loading", "正在切换终端…");
   }
 
-  /** /close：关闭当前绑定的终端。关的是用户自己选的终端，不做二次确认。Chat 的 /close 在 T4。 */
+  /** /close：关闭当前绑定的终端或 Chat。关的是用户自己选的，不做二次确认。 */
   async function handleClose(chatId: string): Promise<void> {
     const target = state.binding?.target;
     if (!target) {
@@ -1708,7 +1822,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       return;
     }
     if (target.kind === "chat") {
-      await safeSendText(chatId, "Chat 的 /close 稍后支持。");
+      await handleCloseChat(chatId, target);
       return;
     }
     const ref: TerminalRef = { worktreeId: target.worktreeId, paneKey: target.paneKey, handle: target.handle };
@@ -1728,11 +1842,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       result = { ok: false, reason: "failed", detail: "terminal close 没有返回" };
     }
     if (result.ok) {
-      await closeBoundOrReport(chatId, ref, "已关闭当前终端");
+      await closeBoundOrReport(chatId, target, "已关闭当前终端");
       return;
     }
     if (result.reason === "not_found") {
-      await closeBoundOrReport(chatId, ref, "要关闭的终端已经不存在");
+      await closeBoundOrReport(chatId, target, "要关闭的终端已经不存在");
       return;
     }
     await safeSendText(chatId, result.reason === "still_running"
@@ -1741,17 +1855,64 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   /**
-   * 关掉的那个终端就是当前绑定时走正常的解绑；关闭期间已经切到别的目标时只处理那个终端的队列、
-   * 报一句结果，不动现在这个绑定。
+   * /close 对 Chat：走 RPC。
+   * T0：对已关闭的会话再 send 会把它重新拉起来，所以关闭成功后先解绑（连同队列），之后不会再往它发任何东西。
    */
-  async function closeBoundOrReport(chatId: string, target: TerminalRef, cause: string): Promise<void> {
-    const bound = state.binding?.target;
-    const stillBound = bound?.kind === "terminal" && bound.paneKey === target.paneKey && bound.worktreeId === target.worktreeId;
-    if (stillBound) {
-      await loseBinding(cause, { kind: "terminal", ...target });
+  async function handleCloseChat(chatId: string, target: Extract<Target, { kind: "chat" }>): Promise<void> {
+    if (switching) {
+      await safeSendText(chatId, "切换中，请稍后再关闭。");
       return;
     }
-    await dropQueue(target.paneKey, "终端已关闭");
+    const availability = orca.chatAvailabilityCached();
+    if (availability !== "available") {
+      await safeSendText(chatId, `没能关闭这个 Chat：${CHAT_UNAVAILABLE_TEXT[availability]}。绑定保留。`);
+      return;
+    }
+    const key = targetKey(target);
+    // 有消息正在发送时不关：它可能落在关闭之后，把会话重新拉起来。关闭期间也占住发送位，队列不会出队。
+    if (sending.has(key)) {
+      await safeSendText(chatId, "这个 Chat 还有一条消息没发完，请稍后再发 /close。");
+      return;
+    }
+    sending.add(key);
+    try {
+      let result: ChatResult;
+      try {
+        result = await orca.closeChat(target.sessionId);
+      } catch (err) {
+        logErr("closeChat", err);
+        result = { ok: false, reason: "unknown", detail: "closeChat 没有返回" };
+      }
+      if (result.ok) {
+        await closeBoundOrReport(chatId, target, "已关闭当前 Chat");
+        return;
+      }
+      // 会话本来就不在了：和终端的 not_found 一样，按已关闭处理。
+      if (result.reason === "gone") {
+        await closeBoundOrReport(chatId, target, "要关闭的 Chat 已经不存在");
+        return;
+      }
+      if (result.reason === "incompatible" || result.reason === "not_connected") {
+        await safeSendText(chatId, `没能关闭这个 Chat：${CHAT_UNAVAILABLE_TEXT[result.reason === "incompatible" ? "incompatible" : "unreachable"]}。绑定保留。`);
+        return;
+      }
+      await safeSendText(chatId, `没能关闭这个 Chat（${detailLine(result.detail ?? result.reason)}）。绑定保留。`);
+    } finally {
+      sending.delete(key);
+    }
+  }
+
+  /**
+   * 关掉的那个目标就是当前绑定时走正常的解绑；关闭期间已经切到别的目标时只处理那个目标的队列、
+   * 报一句结果，不动现在这个绑定。
+   */
+  async function closeBoundOrReport(chatId: string, target: Target, cause: string): Promise<void> {
+    const bound = state.binding?.target;
+    if (bound && targetKey(bound) === targetKey(target)) {
+      await loseBinding(cause, target);
+      return;
+    }
+    await dropQueue(targetKey(target), target.kind === "terminal" ? "终端已关闭" : "Chat 已关闭");
     await safeSendText(chatId, `${cause}；当前已绑定别的目标，没有改动它。`);
   }
 
@@ -1938,12 +2099,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return handleSelect(evt, action);
       case "select_chat":
         return handleSelectChat(evt, action);
+      case "switch_chat":
+        return handleSwitchChat(evt, action);
       case "new_terminal":
         return handleNewTerminal(evt, action);
       case "launch_agent":
         return handleLaunchAgent(evt, action);
       case "pick_agent_kind":
         return handlePickAgentKind(evt, action);
+      case "pick_surface":
+        return handlePickSurface(evt, action);
       case "switch_terminal":
         return handleSwitchTerminal(evt, action);
       case "chat_option": {
@@ -2019,8 +2184,20 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         const target = binding.target;
         const scope: BindingScope = { generation, target, chatId: binding.chatId };
         if (target.kind === "chat") {
-          // Chat：只在 Chat 接口可用时按 RPC 核对；不可用就保留绑定（T4 处理降级文案）。
-          if (orca.chatAvailabilityCached() === "available") {
+          // Chat：先探一次接口。可用就按 RPC 核对，记录不在才解绑（行消失不算，隐藏和刚建都会这样）；
+          // 不可用就保留绑定，告诉用户现在只读。
+          let availability: ChatAvailability;
+          try {
+            availability = await orca.chatAvailability();
+          } catch (err) {
+            logErr("probe chat binding", err);
+            startupState = "pending";
+            return;
+          }
+          if (closed) return;
+          if (availability !== "available") {
+            await safeSendText(binding.chatId, `上次绑定的 Chat 现在只读：${CHAT_UNAVAILABLE_TEXT[availability]}。仍可以选中它、看 /history；发消息、审批、取消、关闭现在都用不了。`);
+          } else {
             let view: ChatTurnView | null = null;
             let verified = true;
             try {

@@ -69,6 +69,12 @@ export interface StatusSnapshot {
 /** 可用性探测（`agentSession.agents`）的结果。 */
 export type ChatAvailability = "available" | "unreachable" | "incompatible";
 
+/** Chat 接口不可用时，写操作（发消息、审批、提问、取消、关闭）的固定回复。 */
+export const CHAT_UNAVAILABLE_TEXT: Record<Exclude<ChatAvailability, "available">, string> = {
+  unreachable: "暂时连不上 Orca 的 Chat 接口，请稍后再试",
+  incompatible: "当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作",
+};
+
 /**
  * 一个回合视图里的根条目（去掉带 agentId 的子 agent 条目），同一 itemId 只留最高 revision。
  * 回合开始前为空。工具的 input 是原始 JSON 的字符串，读不到时为 null。
@@ -80,8 +86,8 @@ export type ChatItem =
 export interface ChatTurnView {
   working: boolean;
   actionablePromptIds: string[];
-  /** latestTurn.turn；/clear 后为 null。 */
-  turn: { turnId: string; state: string } | null;
+  /** latestTurn.turn；/clear 后为 null。outcome（success / failure / cancellation / superseded）只在回合结束后有。 */
+  turn: { turnId: string; state: string; outcome?: string } | null;
   /** 本回合（latestTurn）的条目，按出现顺序。 */
   items: ChatItem[];
 }
@@ -200,6 +206,9 @@ export const PHASE = {
   TOOL: "正在使用工具",
   WAITING: "等待处理",
   DONE: "已完成",
+  /** Chat 回合没跑完就结束了，已有的正文照常显示：outcome 为 cancellation（或 state 为 interrupted）、failure。 */
+  CANCELLED: "已取消",
+  FAILED: "失败",
   /** agent 行消失，这一轮不会再有结果。 */
   ENDED: "已结束",
 } as const;
@@ -236,7 +245,7 @@ export interface LiveReplies {
   markSent(scope: BindingScope): void;
   /** 撤销 markSent：这次发送确定没送达（含 prompt_blocked），不会开新轮次。unknown 不撤销。 */
   unmarkSent(scope: BindingScope): void;
-  /** 绑定终端的那一行变了；next 为 null 表示行消失。别的终端的变化被忽略。 */
+  /** 绑定目标的那一行变了；next 为 null 表示行消失。别的目标的变化被忽略。Chat 绑定不看快照行。 */
   apply(change: StatusChange): void;
   /** 每个轮询周期一次：读画面，推进最终正文的等待。 */
   poll(): Promise<void>;
@@ -453,6 +462,8 @@ export interface CardBuilders {
   help(input: { commands: boolean }): FeishuCard;
   /** 对话记录的摘录；读不到对话记录时 screen 是终端画面尾部。 */
   history(input: { terminal: TerminalSummary; workspace: WorkspaceSummary | null; messages: HistoryMessage[]; hasOlder: boolean; screen: string[] | null }): FeishuCard;
+  /** Chat 的历史摘录。via 为 cli 表示 Chat 接口不可用、内容来自 CLI 读到的最近 100 条。 */
+  chatHistory(input: { chat: ChatSummary; workspace: WorkspaceSummary | null; messages: HistoryMessage[]; hasOlder: boolean; via: "rpc" | "cli" }): FeishuCard;
   /** 一屏状态：Orca、宿主机、全部 workspace 与 agent。不改变绑定。 */
   overview(input: {
     workspaces: WorkspaceSummary[];
@@ -460,6 +471,8 @@ export interface CardBuilders {
     currentChatSessionId?: string | null;
     boundWorktreeId: string | null;
     boundChatId: string | null;
+    /** Chat 接口（RPC）的可用性。 */
+    chatAvailability: ChatAvailability;
     status: StatusSnapshot;
   }): FeishuCard;
   /** shell 任务的输出。结果本身是卡片，不是一段裸文本。 */
@@ -489,11 +502,15 @@ export interface CardBuilders {
   }): FeishuCard;
   /** 点了“启动 agent”之后：在这个 workspace 里启动哪个 agent CLI。 */
   agentPicker(input: { workspace: WorkspaceSummary; agents: Array<{ id: string; name: string }>; pickerRevision: number }): FeishuCard;
+  /** 选了 agent CLI 之后：以终端还是 Chat 启动。 */
+  surfacePicker(input: { workspace: WorkspaceSummary; agent: string; pickerRevision: number }): FeishuCard;
   current(input: { terminal: TerminalSummary; workspace: WorkspaceSummary | null }): FeishuCard;
   /** Chat 的当前会话卡：agent、标题、状态、可用性。 */
   chatCurrent(input: { chat: ChatSummary; workspace: WorkspaceSummary | null; availability: ChatAvailability }): FeishuCard;
   /** 未绑定终端的短卡：轮次已结束，或者在等人操作，带“切到这个终端”按钮。 */
   terminalEvent(input: { workspace: Pick<WorkspaceSummary, "id" | "name">; terminal: TerminalSummary; ended: boolean }): FeishuCard;
+  /** 未绑定 Chat 的短卡：轮次已结束，或者在等人处理，带“切到这个会话”按钮。 */
+  chatEvent(input: { workspace: Pick<WorkspaceSummary, "id" | "name">; chat: ChatSummary; ended: boolean }): FeishuCard;
   /**
    * Chat 的审批卡：工具名、描述、detail（截断）；buttons 非空时给选项按钮（value 用短 token）。
    * note 非空时显示一句结论（已允许/已拒绝/已在别处处理等）且没有按钮。
@@ -537,7 +554,9 @@ export type CardAction =
   | { action: "new_terminal"; worktreeId: string; pickerRevision: number }
   | { action: "launch_agent"; worktreeId: string; pickerRevision: number }
   | { action: "pick_agent_kind"; worktreeId: string; agent: string; pickerRevision: number }
+  | { action: "pick_surface"; surface: "terminal" | "chat"; worktreeId: string; agent: string; pickerRevision: number }
   | { action: "switch_terminal"; worktreeId: string; paneKey: string }
+  | { action: "switch_chat"; worktreeId: string; sessionId: string }
   | { action: "chat_option"; o: number; t: string }
   | { action: "chat_cancel"; t: string };
 

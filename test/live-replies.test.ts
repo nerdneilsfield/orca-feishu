@@ -661,3 +661,78 @@ describe("live replies: Chat 取消 (C5)", () => {
     expect(t.orca.cancels).toHaveLength(0);
   });
 });
+
+describe("live replies: Chat 回合结论与可用性 (C6)", () => {
+  const withOutcome = (turnId: string, state: string, outcome: string | undefined, items: ChatItem[] = []): ChatTurnView =>
+    ({ working: false, actionablePromptIds: [], turn: outcome === undefined ? { turnId, state } : { turnId, state, outcome }, items });
+  const headerOf = (t: ReturnType<typeof setupChat>): string => (t.feishu.updateCard.mock.calls.at(-1)?.[1] as unknown as { header: { title: { content: string } } }).header.title.content;
+
+  it("completed + outcome failure 标“失败”、cancellation 标“已取消”：提醒和回复卡的标题都是结论，已有的正文照常显示", async () => {
+    const failed = setupChat([view("t1", "running", [item("写了一半")])]);
+    await failed.chatCycle();
+    failed.orca.chatTurns = [withOutcome("t1", "completed", "failure", [item("写了一半")])];
+    await failed.chatCycle();
+    expect(failed.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "My Chat · 失败");
+    expect(failed.cardText()).toContain("写了一半");
+    expect(headerOf(failed)).toBe("Orca · 失败");
+    expect(failed.settled).toHaveBeenCalledTimes(1);
+    failed.live.close();
+
+    const cancelled = setupChat([view("t1", "running", [item("写了一半")])]);
+    await cancelled.chatCycle();
+    cancelled.orca.chatTurns = [withOutcome("t1", "interrupted", "cancellation", [item("写了一半")])];
+    await cancelled.chatCycle();
+    expect(cancelled.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", "My Chat · 已取消");
+    expect(headerOf(cancelled)).toBe("Orca · 已取消");
+    cancelled.live.close();
+
+    // 没有 outcome（旧运行时）时 interrupted 仍按已取消；completed + success 和没有 outcome 的 completed 都是已完成。
+    for (const [end, expected] of [
+      [withOutcome("t1", "interrupted", undefined), "已取消"],
+      [withOutcome("t1", "completed", "success"), "已完成"],
+      [withOutcome("t1", "completed", undefined), "已完成"],
+    ] as const) {
+      const t = setupChat([view("t1", "running")]);
+      await t.chatCycle();
+      t.orca.chatTurns = [{ ...end }];
+      await t.chatCycle();
+      expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", `My Chat · ${expected}`);
+      t.live.close();
+    }
+  });
+
+  it("Chat 接口不可用时审批、取消都回固定文案，不写；写出去才得到 incompatible / not_connected 也回固定文案", async () => {
+    const t = setupChat([{ working: true, actionablePromptIds: ["p1"], turn: { turnId: "t1", state: "running" }, items: [] }]);
+    t.orca.chatRequestScripts = [[{
+      itemId: "ap-1", revision: 1, kind: "approval", toolName: "Bash", description: "Create file", detail: "{}",
+      options: [{ id: "allow", label: "Allow" }, { id: "deny", label: "Deny" }],
+    }]];
+    await t.chatCycle();
+    const token = optionButtons(lastSentCard(t))[0]!.t;
+    const cancelToken = sentCards(t).flatMap((c) => cancelButtons(c))[0]!.t;
+    for (const [state, expected] of [
+      ["unreachable", "暂时连不上 Orca 的 Chat 接口，请稍后再试"],
+      ["incompatible", "当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作"],
+    ] as const) {
+      t.orca.chatAvailabilityState = state;
+      expect((await t.live.respondChatRequest(CHAT_SCOPE, token)).toast).toEqual({ type: "error", content: `${expected}。` });
+      expect((await t.live.respondChatCancel(CHAT_SCOPE, cancelToken)).toast).toEqual({ type: "error", content: `${expected}。` });
+    }
+    expect(t.orca.approvals).toHaveLength(0);
+    expect(t.orca.cancels).toHaveLength(0);
+
+    // 可用性缓存放行了一次写，运行时回的才是对不上 / 连不上。
+    t.orca.chatAvailabilityState = "available";
+    t.orca.approvalResults = [{ ok: false, reason: "incompatible" }];
+    expect((await t.live.respondChatRequest(CHAT_SCOPE, token)).toast.content).toBe("当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。");
+    t.orca.approvalResults = [{ ok: false, reason: "not_connected" }];
+    expect((await t.live.respondChatRequest(CHAT_SCOPE, token)).toast.content).toBe("暂时连不上 Orca 的 Chat 接口，请稍后再试。");
+    t.orca.approvalResults = [{ ok: false, reason: "rejected", detail: "x" }];
+    expect((await t.live.respondChatRequest(CHAT_SCOPE, token)).toast.content).toBe("处理失败，请稍后重试");
+    t.orca.cancelResults = [{ ok: false, reason: "not_connected" }];
+    expect((await t.live.respondChatCancel(CHAT_SCOPE, cancelToken)).toast.content).toBe("暂时连不上 Orca 的 Chat 接口，请稍后再试。");
+    t.orca.cancelResults = [{ ok: false, reason: "unknown" }];
+    expect((await t.live.respondChatCancel(CHAT_SCOPE, cancelToken)).toast.content).toBe("取消失败，请稍后重试");
+    t.live.close();
+  });
+});

@@ -16,7 +16,7 @@ The code was ported from paseo-feishu; the design and the verified facts about t
 - Managing several workspaces and several terminals from chat must be convenient. This is the main feature Orca adds over the Paseo version.
 - Orca can do less than Paseo in places, and the owner accepts that: the desktop app comes first and Feishu is a temporary phone remote. Say what is missing in the plan's gap table and in user-facing text; do not fake it.
 - Use a mature, maintained library for anything one exists for. Check its current API (context7 or its source) before using it. Hand-write only when no library fits, and say why. Dependencies may be added or removed freely.
-- Reach Orca only through the `orca-ide` CLI. Not an Orca plugin (plugins run only in the desktop app and cannot write to or read from terminals on a remote runtime), and not `orcad`'s JSON-RPC socket (undocumented). Agents are CLIs (claude, codex, ...) in Orca terminals; Orca's "Chat" agent surface is out of scope.
+- Reach Orca through the `orca-ide` CLI, and for Chat sessions also through `orcad`'s Unix socket RPC (`server/orca-rpc.ts`; an undocumented protocol, see `docs/plans/2026-11-25-chat-support.md`). Not an Orca plugin (plugins run only in the desktop app and cannot write to or read from terminals on a remote runtime). Terminal-mode agents are CLIs (claude, codex, ...) in Orca terminals; Chat-mode agents are sessions Orca hosts.
 
 ## Commands
 
@@ -52,13 +52,13 @@ One Node process holds a long-lived Feishu WebSocket and translates between chat
 - `server/notifications.ts` turns host events (turn ended, needs attention) into chat messages and cards.
 - `server/history.ts` serves `/history`.
 - `server/store.ts` persists state (binding, dedup table, queue, shell jobs) with a temp-file-plus-rename write. `server/shell.ts` runs detached host shell commands and guards dangerous ones behind a confirmation card. `server/log.ts` redacts secrets.
-- The Orca adapter (`server/orca.ts`) is the only file that runs the CLI or knows its JSON.
+- The Orca adapter (`server/orca.ts`) is the only file that runs the CLI or knows its JSON. For Chat sessions it goes through `server/orca-rpc.ts`, the only file that talks to `orcad`'s Unix socket RPC.
 
 `server/contracts.ts` is the seam: the port interface, persisted state shape, card action union and card builder signatures. A change to the port or to `PersistedState` touches several files; change the contract first.
 
 How Orca differs from Paseo, which shapes the port:
 
-- The unit the chat binds to is a terminal in a workspace, identified by a handle (`term_<uuid>`) that stops being valid when `orcad` restarts. Paseo's unit was an agent with a stable id.
+- In terminal mode the unit the chat binds to is a terminal in a workspace, identified by a handle (`term_<uuid>`) that stops being valid when `orcad` restarts. Paseo's unit was an agent with a stable id. In Chat mode it is a Chat session, identified by its session id.
 - There is no event stream. The adapter polls `worktree ps --json` and turns differences between snapshots into status events.
 - Pass user-controlled CLI values as one argument, `--text=<value>`. With `--text <value>` the CLI parses a value starting with `--` as another flag (`--help` prints help).
 - Agent state is `working`, `waiting`, `blocked` or `done`. `waiting` and `blocked` both mean the CLI is showing a prompt. Orca does not expose the request or an approve/deny call; the answer is a key press sent with `terminal send`.

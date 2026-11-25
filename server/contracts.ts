@@ -40,8 +40,10 @@ export type SendResult =
    * 确定没有送达：CLI 明确拒绝或请求没有发出。可以重试。
    * 只有 `prompt_blocked` 特殊：Orca 是先写文本、再在发 Enter 前检查的，所以被拒时文本可能已经
    * 进了输入框，只是没有提交（`terminal-agent-prompt.ts:125,167`）。它不开新轮次，但不保证输入框是空的。
+   * `incompatible` 只有 Chat 会返回：运行时与本程序对不上（方法不存在、鉴权失败、指纹不匹配），
+   * 不是 Orca 拒绝了这条内容；要到运行时换了才可能恢复。
    */
-  | { ok: false; reason: "not_connected" | "not_found" | "prompt_blocked" | "rejected"; detail?: string }
+  | { ok: false; reason: "not_connected" | "not_found" | "prompt_blocked" | "rejected" | "incompatible"; detail?: string }
   /** 不能证明没有送达：超时、传输中断、输出无法解析、runtime_timeout。不得自动重发。 */
   | { ok: false; reason: "unknown"; detail?: string };
 
@@ -96,7 +98,12 @@ export type ChatRequest =
   | { itemId: string; revision: number; kind: "approval"; toolName: string; description: string; detail: string;
       options: Array<{ id: string; label: string }> }
   | { itemId: string; revision: number; kind: "question";
-      questions: Array<{ id: string; question: string; multiSelect: boolean; options: Array<{ id: string; label: string }> }> };
+      questions: Array<{ id: string; question: string; multiSelect: boolean; options: Array<{ id: string; label: string }> }> }
+  /**
+   * 等着处理、但本程序看不懂的请求：不认识的请求种类，或字段形状对不上。
+   * 不能当作没有：上层发一张“无法显示，请到 Orca 处理”的卡，同一个 itemId 只发一次。
+   */
+  | { itemId: string; kind: "unreadable" };
 
 export type ChatResult =
   | { ok: true }
@@ -238,7 +245,11 @@ export interface ReplyView {
  * 最终正文是什么，规则都在实现里；session 和 notifications 只问它。
  */
 export interface LiveReplies {
-  bind(scope: BindingScope | null): void;
+  /**
+   * 开始（或停止）跟进一个绑定。initial 是启动核对时已经读到的忙闲（只有 Chat 绑定、且核对过才有）：
+   * 在第一次轮询读到之前，忙的 Chat 不能被当成空闲把队列发出去。
+   */
+  bind(scope: BindingScope | null, initial?: { working: boolean; actionable: string[] }): void;
   /** 终端有 agent，且正在 working，或本进程刚发出、快照还没观察到。waiting、blocked 不算忙。 */
   isBusy(scope: BindingScope | null): boolean;
   /** 调用 CLI 发送**之前**登记这条消息：orca.send 返回前会先轮询一次，回来再登记就晚了。 */
@@ -530,6 +541,11 @@ export interface CardBuilders {
     hint: string | null;
   }): FeishuCard;
   /**
+   * Chat 有一个待处理请求本程序显示不了：没有按钮，只提示到 Orca 处理。
+   * note 非空时表示这个请求已经不在了（已在别处处理），标题带“已过期”。
+   */
+  chatUnreadable(input: { title: string; note: string | null }): FeishuCard;
+  /**
    * 需要处理卡：终端画面加按键按钮；expired 为 true 时去掉按钮。
    * seq 进到每个按钮的 value 里：SDK 按 value 的前 128 个字符去重，seq 不变的话同一个键在这张卡上只能按一次。
    */
@@ -557,7 +573,7 @@ export type CardAction =
   | { action: "pick_surface"; surface: "terminal" | "chat"; worktreeId: string; agent: string; pickerRevision: number }
   | { action: "switch_terminal"; worktreeId: string; paneKey: string }
   | { action: "switch_chat"; worktreeId: string; sessionId: string }
-  | { action: "chat_option"; o: number; t: string }
+  | { action: "chat_option"; t: string }
   | { action: "chat_cancel"; t: string };
 
 /** channel 已完成鉴权、私聊及消息类型校验。 */

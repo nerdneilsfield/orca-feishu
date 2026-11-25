@@ -479,6 +479,46 @@ describe("Chat：readChatHistory 与 pendingChatRequests", () => {
     expect(relay.requests[2]!.params.cursor).toBe(24576);
   });
 
+  it("审批条目的 toolName、description、detail 可以是 null（Orca 契约是 string | null）：当作没有，条目不被丢掉", async () => {
+    const { port, relay } = await chatPort();
+    // T0 录下的审批条目，把 Orca 契约里可为 null 的三个字段改成 null。
+    const recorded = JSON.parse(chatFixture("current-requests-approval").result.json);
+    const item = recorded[0];
+    relay.enqueue({ kind: "result", result: { json: JSON.stringify([{ ...item, body: { ...item.body, toolName: null, description: null, detail: null } }]), nextCursor: null } });
+    expect(await port.pendingChatRequests("s")).toEqual([{
+      itemId: item.itemId, revision: 1, kind: "approval", toolName: "", description: "", detail: "",
+      options: [{ id: "allow", label: "Allow" }, { id: "allowForSession", label: "Allow for this session" }, { id: "deny", label: "Deny" }],
+    }]);
+  });
+
+  it("currentRequests：解析不了的条目不静默跳过，作为 unreadable 返回（带 itemId），并记日志", async () => {
+    const { port, relay } = await chatPort();
+    const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      relay.enqueue({ kind: "result", result: { json: JSON.stringify([
+        { itemId: "ap-null", revision: 1, body: { kind: "approval", toolName: "Bash", options: null } },
+        { itemId: "new-kind", revision: 2, body: { kind: "permission", title: "Allow everything?" } },
+        { revision: 3, body: { kind: "approval", toolName: "Bash", options: [] } },
+        { itemId: "ok", revision: 1, body: { kind: "approval", toolName: "Bash", description: null, detail: null, options: [{ id: "allow", label: "Allow" }] } },
+      ]), nextCursor: null } });
+      const requests = await port.pendingChatRequests("s");
+      expect(requests.slice(0, 2)).toEqual([{ itemId: "ap-null", kind: "unreadable" }, { itemId: "new-kind", kind: "unreadable" }]);
+      // 连 itemId 都读不出来的条目也有一个稳定的键：同一个条目每次都是它，上层才只提醒一次。
+      expect(requests[2]).toMatchObject({ kind: "unreadable" });
+      expect(typeof requests[2]!.itemId).toBe("string");
+      expect(requests[3]).toEqual({ itemId: "ok", revision: 1, kind: "approval", toolName: "Bash", description: "", detail: "", options: [{ id: "allow", label: "Allow" }] });
+      const logged = logs.mock.calls.map((c) => String(c[0])).filter((line) => line.includes("orca.chat.request.unreadable"));
+      expect(logged).toHaveLength(3);
+      expect(logged.every((line) => !line.includes("Allow everything"))).toBe(true);
+      // 每个轮询周期都会重读这份列表：同一条目同一种对不上只记一次。
+      relay.enqueue({ kind: "result", result: { json: JSON.stringify([{ itemId: "new-kind", revision: 2, body: { kind: "permission" } }]), nextCursor: null } });
+      expect(await port.pendingChatRequests("s")).toEqual([{ itemId: "new-kind", kind: "unreadable" }]);
+      expect(logs.mock.calls.map((c) => String(c[0])).filter((line) => line.includes("orca.chat.request.unreadable"))).toHaveLength(3);
+    } finally {
+      logs.mockRestore();
+    }
+  });
+
   it("currentRequests：一直 restart 就放弃（最多 3 次）", async () => {
     const { port, relay } = await chatPort();
     for (let i = 0; i < 4; i++) relay.enqueue({ kind: "result", result: chatFixture("current-requests-restart").result });
@@ -646,7 +686,8 @@ describe("Chat：可用性的保持与重探 (C6)", () => {
     await settle();
 
     relay.enqueue(errorReply("method_not_found"));
-    expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "rejected" });
+    // 协议层对不上不是“Orca 拒绝了这条消息”：要能分开，队列才知道该留着等恢复。
+    expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "incompatible" });
     expect(port.chatAvailabilityCached()).toBe("incompatible");
     relay.enqueue({ kind: "result", result: writeResult("p1/invalid-send-op-id-format") });
     expect(await port.respondApproval("s", "item", 1, "allow")).toMatchObject({ ok: false, reason: "incompatible" });
@@ -707,6 +748,66 @@ describe("Chat：可用性的保持与重探 (C6)", () => {
     expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "not_found" });
     relay.enqueue({ kind: "result", result: writeResult("p3/approval-respond-already-resolved") });
     expect(await port.respondApproval("s", "item", 2, "deny")).toMatchObject({ ok: false, reason: "resolved" });
+    expect(port.chatAvailabilityCached()).toBe("available");
+    await port.close();
+  });
+
+  it("sendChat 的协议层不兼容（方法不存在、鉴权失败、指纹不匹配）→ incompatible；用户内容问题（invalid_argument、request_too_large）仍是 rejected", async () => {
+    const { port, relay } = await chatPort(psExec);
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await port.start();
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
+    await settle();
+    for (const reply of [errorReply("method_not_found"), errorReply("unauthorized"), { kind: "result" as const, result: writeResult("p1/invalid-send-op-id-format") }]) {
+      relay.enqueue(reply);
+      expect(await port.sendChat("s", "hi")).toMatchObject({ ok: false, reason: "incompatible" });
+    }
+    expect(port.chatAvailabilityCached()).toBe("incompatible");
+    await port.close();
+  });
+
+  it("读操作（history、currentRequests）得到 method_not_found：报错的同时降级为 incompatible，同一个运行时不再重探", async () => {
+    const { port, relay } = await chatPort(psExec);
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await port.start();
+    await vi.waitFor(() => expect(port.chatAvailabilityCached()).toBe("available"));
+    await settle();
+    relay.enqueue(errorReply("method_not_found"));
+    await expect(port.readChatTurn("s")).rejects.toThrow(/method_not_found/);
+    expect(port.chatAvailabilityCached()).toBe("incompatible");
+    relay.enqueue(errorReply("method_not_found"));
+    await expect(port.readChatHistory("s", null, 10)).rejects.toThrow(/method_not_found/);
+    relay.enqueue(errorReply("method_not_found"));
+    await expect(port.pendingChatRequests("s")).rejects.toThrow(/method_not_found/);
+    await poll(port);
+    await settle();
+    expect(probes(relay)).toBe(1);
+    expect(port.chatAvailabilityCached()).toBe("incompatible");
+    await port.close();
+  });
+
+  it("chatAvailability() 的结果回写缓存：启动核对说可用之后，紧接着出队读到的也是 available", async () => {
+    const { port, relay } = await chatPort(psExec);
+    // 每个成功轮询的后台探测连不上……
+    relay.enqueue({ kind: "close" });
+    await port.start();
+    await vi.waitFor(() => expect(probes(relay)).toBe(1));
+    await settle();
+    expect(port.chatAvailabilityCached()).toBe("unreachable");
+    // ……而主动探测连上了：缓存跟着变，并记下探测时的运行时（同一个运行时不再重复探测）。
+    relay.enqueue({ kind: "result", result: AGENTS });
+    expect(await port.chatAvailability()).toBe("available");
+    expect(port.chatAvailabilityCached()).toBe("available");
+    await poll(port);
+    await settle();
+    expect(probes(relay)).toBe(2);
+    expect(port.chatAvailabilityCached()).toBe("available");
+    // 运行时换了才重探。
+    restartRuntime(relay, "runtime-2");
+    relay.enqueue({ kind: "result", result: AGENTS });
+    await poll(port);
+    await vi.waitFor(() => expect(probes(relay)).toBe(3));
+    await settle();
     expect(port.chatAvailabilityCached()).toBe("available");
     await port.close();
   });

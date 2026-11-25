@@ -35,13 +35,17 @@ When the turn ends, the header becomes "Orca · 已完成" and the card shows th
 
 When a Chat turn ends with no text, the card says "已结束，正文请看 /history。".
 
+Selecting a Chat does not replay anything. The turn that had already ended is not announced. A turn that was already running when you selected the Chat gets no reply card while it runs; when it ends you get one card with the answer and the usual message. The same applies to the Chat that was bound before a restart.
+
 ## Send a message while the agent is busy
 
 If you send a message while the agent is still on the previous turn, `/behavior` decides what happens. Send `/behavior` to see the setting, and `/behavior queue`, `/behavior steer` or `/behavior interrupt` to change it. The setting applies to every target and survives a restart.
 
 - `queue` (default): the message waits and is sent when the turn ends. The bot answers "已排队（第 n 条），本轮结束后发送。发 /queue 可查看。".
 - `steer`: the message goes to the agent at once. Orca merges it into the running Chat turn; in a terminal it is typed into the running terminal.
-- `interrupt`: the running turn is stopped first, then the message is sent. In terminal mode the bot sends Esc; in Chat mode it cancels the current turn. If the stop does not take effect, the message is queued instead and the bot answers "打断没有生效，已排队，本轮结束后发送。".
+- `interrupt`: the running turn is stopped first, then the message is sent. In terminal mode the bot sends Esc; in Chat mode it cancels the current turn and sends only once that turn has ended and no other turn is running. If the stop does not take effect, or another turn has started in the meantime, the message is queued instead and the bot answers "打断没有生效，已排队，本轮结束后发送。". If the Chat interface turns out to be incompatible at that point, the message is queued as well and the bot answers "打断没有生效，已排队：当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。接口恢复且本轮结束后发送。".
+
+While an `interrupt` is still waiting for the turn to stop, the next message is queued. It does not start a second interrupt.
 
 In terminal mode, whether Esc stops a turn depends on the agent CLI.
 
@@ -63,11 +67,13 @@ Orca does not expose the content of a terminal request and has no approve or den
 
 An approval request appears as an "Orca · 等待审批" card: the tool name, a description, the detail (at most 2000 characters), and the option buttons Orca provides. Press one and Orca continues with it. The card then becomes "Orca · 已处理" and says "已允许" or "已拒绝".
 
-A single-choice question appears as an "Orca · 等待回答" card. Press an answer button, and the card notes "已回答：<option>".
+A single-choice question with options appears as an "Orca · 等待回答" card. Press an answer button, and the card becomes "Orca · 已处理" and notes "已回答：<option>".
 
 A question with several parts, with multiple choice, or with free text gets a card that only shows the content and the hint "这个问题不是单个单选（多问题、多选或可自由文本），请到 Orca 里回答。". Answer those in Orca.
 
 If the request was already handled on the Orca desktop, the card expires and notes "这个请求已经在别处处理了。".
+
+If a Chat is waiting for a request that this program cannot display, for example a kind of request a newer Orca introduced, you get an "Orca · 需要处理" card that says "有一个待处理请求无法显示，请到 Orca 处理。". Answer it in Orca; the Chat waits until then.
 
 ## Cancel a turn
 
@@ -93,7 +99,7 @@ These actions are on the second-level picker card ("Orca · 选择终端") or ar
 
 **Switch.** Press **切换** on another target in the picker. The bot first checks that the target still exists. If it does not, the bot answers "未切换" with the reason and keeps the old binding.
 
-**Close.** Send `/close` to close the current target. The bot does not ask for confirmation. The binding is removed, the target's queue is dropped, the bot lists the queued messages it dropped, and it sends a new picker. Closing a Chat needs the Chat interface to be available.
+**Close.** Send `/close` to close the current target. The bot does not ask for confirmation. The binding is removed, the target's queue is dropped, the bot lists the queued messages it dropped, and it sends a new picker. Closing a Chat needs the Chat interface to be available. While a Chat is being closed, a message sent to it is not delivered and the bot answers "这个 Chat 正在关闭，消息未发送。"; a second `/close` before the first one finishes answers "这个 Chat 正在关闭，请稍候。".
 
 **Create a workspace.** Send `/new <name>` to create a workspace in the project of the current target. A target must be bound, because it tells the bot which project to use. On success the bot answers "已创建 workspace「<name>」。发 /sessions 刷新后就能选它。". Some projects require a decision about running setup that the CLI cannot make. The bot then asks you to create the workspace in the Orca desktop app.
 

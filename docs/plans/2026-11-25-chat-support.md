@@ -429,3 +429,43 @@ Evidence:
 ## 进度与交接
 
 设计第二版完成；T0 实测完成（结论见 T0 的 Evidence），相关章节已按 1.4.268 的真实行为修正。下一步 T1。
+
+## 代码审阅处理（第二轮）
+
+基线 `592060e` 由 A（GPT-6.2）、B（Gemini 4）复核 `git diff master...orca-port`，提出 21 项，要求逐条修且测试“修复前会失败”。实现由 GLM-5.4 完成，改动未提交（22 个文件 + 新增 `test/publish.test.ts`）。主 agent 复跑 typecheck、`npm test`（11 文件 348 个测试）、真实冒烟，并逐条核对；**21 项均由前一个 agent 完成**，主 agent 没有再改产品代码，只修了冒烟脚本的两处假阳性（见文末）。各条修法与测试如下。
+
+1. 【A7、B1】绑定后的第一次 `readChatTurn` 只作基线。修法：`server/live-replies.ts` 的 `pollChat` 记下 `baselineTurnId`；第一次读取里已结束的回合进 `ended`，正在跑的只当基线——不开卡、不提醒、不触发 `onTurnSettled`，它之后结束（状态变化）才算。测试：`test/live-replies.test.ts`「绑定后的第一次读取只作基线：空闲 Chat 上一轮早已完成…」「绑定到一个回合正在跑的 Chat：第一次读取只记基线、不开卡…」；`test/session.test.ts`「选中一个上一轮早已完成的 Chat…」。
+2. 【B1 触发 B】基线未知不能当成 `null`。修法：`sentBaseline` 允许 `undefined`（发送早于第一次读取）；`markSent` 在 `lastView === null` 时置 `undefined`，第一次读取补上基线，`working`/running 即算观察到。测试：`test/live-replies.test.ts`「发送早于第一次读取（基线还不知道）…」「发送早于第一次读取，而第一次读取时新回合已经在跑…」；`test/session.test.ts`「选中后立刻连发两条（第一次读取之前）…」。
+3. 【A2】重启恢复的初始忙闲。修法：`startup()` 把核对的 `working`、`actionablePromptIds` 作为 `initial` 交给 `liveReplies.bind`；忙时 `isBusy` 为真，`pumpQueue`/启动时的 `flushQueue` 都不出队，只有确认空闲才推进。测试：`test/session.test.ts`「重启时 Chat 正在跑（启动核对读到 working）：队列不出队…」「重启时 Chat 已空闲…」；`test/live-replies.test.ts`「启动核对给的初始忙闲…」。
+4. 【A5、B4】`pollChat` 防重入。修法：加 `reading` 锁（覆盖读回合、读请求、发卡），上一轮没结束时跳过本次。测试：`test/live-replies.test.ts`「pollChat 防重入…」「上一轮还在读待处理请求时同样跳过…」。
+5. 【A4、B4 触发 B】审批/提问卡与所属会话绑定。修法：每张卡记录 `sessionId`；点击用它（不是当前绑定）并要求等于当前会话，否则回“卡片已过期，请看最新的卡”；`sendCard` 返回后若绑定已切走或卡已过期/处理，立刻把刚发出的卡写成过期、不登记 token；旧会话的 `reconcile` 循环每步复检 `chat !== branch`。测试：`test/live-replies.test.ts`「旧会话的循环不能再往当前映射里写…」「发卡期间绑定切走：sendCard 一返回就把刚发出去的卡置为过期…」。
+6. 【B3】审批条目接受 `null` 字段；解析不了的条目不再静默跳过。修法：`server/orca.ts` 的 `toolName`/`description`/`detail` 用 `nullableString`（null → 空串）；解析失败或未知 `body.kind` 记一次日志并作为 `unreadable` 返回，发一张“Orca · 需要处理”卡（同一 `itemId` 只发一次）。测试：`test/orca.test.ts`「审批条目的 toolName、description、detail 可以是 null…」「currentRequests：解析不了的条目不静默跳过…」；`test/live-replies.test.ts`「看不懂的待处理请求…」；`test/cards.test.ts`「显示不了的待处理请求…」。
+7. 【B8】纯自由文本的单选提问不给按钮。修法：`single` 还要求 `options.length > 0`，否则显示内容并提示“请到 Orca 里回答”。测试：`test/live-replies.test.ts`「单个、单选、但没有选项（纯自由文本）的提问…」。
+8. 【B2】协议层不兼容（`method_not_found`、指纹不匹配、鉴权失败）不映射成 `rejected`。修法：`SendResult` 加 `incompatible`；`sendChat`/`respondApproval`/`respondQuestion` 用 `chatContentFailure` 把 `invalid_argument`/`request_too_large`（用户内容）留作 `rejected`，其余按协议不兼容；`cancelChat` 无用户内容，`invalid_argument` 也算不兼容；队列路径把 `incompatible` 与 `not_connected` 一样留在队首等恢复，直发路径回不兼容的固定文案。测试：`test/orca.test.ts`「sendChat 的协议层不兼容…→ incompatible；用户内容问题…仍是 rejected」；`test/session.test.ts`「出队时接口不兼容…」「直发时接口不兼容…」。
+9. 【A6】任一读写方法得到 `incompatible` 都降级缓存。修法：读操作失败统一走 `readFailure`（`history` 的 `method_not_found` 也降级），`/history` 随之回退 CLI。测试：`test/orca.test.ts`「读操作（history、currentRequests）得到 method_not_found：报错的同时降级为 incompatible…」。
+10. 【B7】主动探测回写缓存。修法：`chatAvailability()` 走 `probeChat()`，写回 `chatAvailabilityCache` 与 `probedRuntimeId`。测试：`test/orca.test.ts`「chatAvailability() 的结果回写缓存…」。
+11. 【A3】interrupt 等待要求 A 结束且没有别的回合在跑。修法：`waitChatInterrupt` 返回 `interrupted`/`working`/`gone`/`incompatible`：A 已是 `latestTurn` 且结束 → 成功；已开始 B（running）→ 按“打断没有生效”入队。测试：`test/session.test.ts`「取消之后另一个回合已经开始…」「A 已结束、只是 working 还没落下…」。
+12. 【B5 触发 A】interrupt 等待期间的第二条串行化。修法：`interrupting` 还要 `claimedSend`；抢不到发送位的第二条直接进队列，不并发第二次取消。测试：`test/session.test.ts`「interrupt 等待期间又来一条…」；终端侧「终端 interrupt 等待期间的第二条…」。
+13. 【B5 触发 B】等待中会话不见了的处理。修法：`readChatTurn` 返回 `null` 或 `cancelChat` 返回 `gone` → 走绑定丢失（拒发、解绑、回选择卡），不排进死会话；`incompatible` 按第 8 条。测试：`test/session.test.ts`「等待中会话不在了（…）…」「等待中接口变得不兼容…」。
+14. 【A1】`/close` 进行中的发送路径。修法：`closingChats` 集合在 `/close` 受理时同步置位，直发/steer/interrupt 一律拒绝（回“这个 Chat 正在关闭，消息未发送。”），关闭期间 `sending` 占位使队列不出队；成功后解绑并清队列。测试：`test/session.test.ts`「/close 结果未回时发文字（忙时处置 queue/steer/interrupt）：不送达…」。
+15. 【B9】`/overview` 的等待/运行计数、置顶、标题颜色把 Chat 算进去。测试：`test/cards.test.ts`「待处理与运行中的计数、置顶和标题颜色把 Chat 也算进去，与第一层选择卡一致」。
+16. 【B10】提问卡回答后的标题。修法：改成与审批卡一致“Orca · 已处理”，中英文档同步。测试：`test/cards.test.ts`「提问卡回答之后的标题与审批卡一致：Orca · 已处理」。
+17. 【B6】预发布用 `next` 标签。修法：工作流按版本号是否含 `-` 选 `--tag next`/`latest`。测试：`test/publish.test.ts`「版本号带 -（预发布）时发到 next 标签…」。
+18. 【A8】发布不再重跑 `prepublishOnly`。修法：工作流 `npm publish … --ignore-scripts`（`prepublishOnly` 留给手动发布）；`NODE_AUTH_TOKEN` 只在 publish 那一步。测试：`test/publish.test.ts`「typecheck、test、build 在工作流里各跑一次…」「NODE_AUTH_TOKEN 只出现在 publish 这一步」。
+19. 【B10】`AGENTS.md` 与现状矛盾的三处。修法：改成“终端形态只用 CLI；Chat 形态用 CLI + `server/orca-rpc.ts` 直连 `orcad` 的 Unix socket（无文档协议，见本计划）”。
+20. 【B cut】删掉没被读取的 `chat_option` 选项序号 `o`（`contracts`、`channel`、`cards`、`live-replies` 与测试一起改，按钮靠 token 区分），以及 `live-replies.ts` 里同步检查之后、中间没有 `await` 的重复绑定复检。测试：`test/channel.test.ts`、`test/cards.test.ts` 相应更新（旧的带 `o` 的 value 仍被 zod 剥掉多余字段、可点）。
+21. 【B cut】用户文档同步。`docs/en`、`docs/zh-CN` 的 reference/usage/troubleshooting/setup 更新了 `/close` 进行中、interrupt 等待、不兼容与 `rejected` 的区分、需要处理卡、提问卡“已处理”、重启队列、预发布安装等描述；`README.md`/`docs/*/README.md` 的概述未被本次行为改变推翻，未改。
+
+验证：`npm run typecheck`、`npm test`（11 文件 348 个测试）、`npm run build` 全过。真实冒烟（`/tmp/orca-feishu-chat/fix-smoke/smoke.ts`，未进仓库；日志 `smoke2.log`）用真 `createOrcaPort` + 真 session，只在测试项目 `99c60c7b-…::/tmp/orca-feishu-spike/repo` 里操作：
+
+- a. CLI 开一个带初始 prompt 的 Chat 并等它结束，经选择卡选中：没有“已完成”卡或提醒；马上连发两条，第一条直发、第二条排队，都归属新回合，回复卡正文是 SMOKE-B/SMOKE-C 而不是旧回合的 SMOKE-A（第 1、2 条）。再开一个空 Chat 并切回：选中空闲 Chat 没有新卡、没有提醒（第 1 条）。
+- b. 用一个等旗标文件的 `while` 循环保证长回合真的在跑，期间重启 session（同一状态文件），排队两条：重启后第一次读取仍看到它在跑（基线），两条都不出队；放开旗标、这一轮结束后才依次发出，收到三次“已完成”提醒，队列清空（第 3 条）。
+- c. `setOption permissionMode=ask` 后触发审批，点“允许”成功、卡片写成“已处理”；`/overview` 的待处理计数、置顶和标题颜色把 Chat 算进去；按钮 value 只有 `action` 与 `token`（第 5、6、15、20 条）。单选提问回答后标题是“Orca · 已处理”（第 7、16 条）。
+- d. 回合进行中先发 `/close` 再发文字：文字被拒（“这个 Chat 正在关闭，消息未发送。”），关闭后解绑、队列为空，8 秒后 `agent list` 与快照里都没有它、journal 里也没有那条文字（第 14 条）。
+- e. 结束时 `agent list --json` 与测试项目的 `terminal list` 都为空；用例里新建的 Chat 全部关闭。测试仓库里新建的文件：`fix-smoke-c.txt`、`fix-smoke-sleep-release`、`diag-release`（后两个是冒烟用的旗标，未删）。
+
+主 agent 的判断：
+
+- 前一个 agent 的 21 项都做完且有“修复前会失败”的测试；主 agent 未改产品代码。唯一需要处理的是冒烟脚本自身的两处假阳性：`sleep 30` 的提示实际几秒就结束了（长回合不是真的长），以及“任何一张卡是否显示旧回合回答”的断言把会话标题也算进去了（标题里本就带 `SMOKE-A`）。改用等旗标文件的 `while` 循环保证长回合，并把断言限定在回复卡正文（去掉标题行）后，a–e 全部通过。
+- 与计划不一致处（沿用实现、不改）：第 2 条用了“第一次读取补基线”的第三种写法（等价于计划的第二种），行为正确；重启瞬时若核对接口不可用、`chatInitial` 为 `null`，`pumpQueue` 在第一次可用轮询里理论上仍可能先出队（窗口极窄，未在实测中触发），未为此加额外状态；`outcome:"failure"`/`unverifiable` 仍只有单元测试。
+

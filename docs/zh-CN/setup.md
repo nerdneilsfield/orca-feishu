@@ -177,6 +177,8 @@ systemctl --user restart orca-feishu.service
 
 不用 systemd 时，停掉前台进程再重新运行 `orca-feishu`。
 
+预发布版本（版本号里带 `-`，例如 `0.5.0-rc.1`）发布在 `next` 标签下，上面的命令不会安装它。要试用，用 `npm install -g @nerdneilsfield/orca-feishu@next`。
+
 旧版本使用的 `FEISHU_*`、`STATE_FILE` 和 `ORCA_CLI` 不再读取。升级时，把环境文件里的变量名改成新名字：`ORCA_FEISHU_APP_ID`、`ORCA_FEISHU_APP_SECRET`、`ORCA_FEISHU_OWNER_OPEN_ID`、`ORCA_FEISHU_DOMAIN`、`ORCA_FEISHU_STATE_FILE`、`ORCA_FEISHU_ORCA_CLI`。默认的状态文件路径没有变，所以没有设置过 `STATE_FILE` 的不用改它。
 
 状态文件有版本号。orca-feishu 读到版本 2 的状态文件时自动迁移到版本 3：已有的绑定被识别为终端绑定，队列和其他内容保持不变。版本 1 的文件无法迁移，进程会因 `state file is corrupt` 退出，处理办法见[排错](./troubleshooting.md#进程一启动就退出)。

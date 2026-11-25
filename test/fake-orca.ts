@@ -237,8 +237,11 @@ export class FakeOrca implements OrcaPort {
   /** pendingChatRequests 的脚本：按先后取用，最后一批会一直返回。 */
   chatRequestScripts: ChatRequest[][] = [];
   chatRequestCalls = 0;
+  /** 设置后 pendingChatRequests 先等它：用来把一轮 pollChat 按在“读请求中”。 */
+  chatRequestGate: Promise<void> | null = null;
   async pendingChatRequests(_sessionId: string): Promise<ChatRequest[]> {
     this.chatRequestCalls++;
+    if (this.chatRequestGate) await this.chatRequestGate;
     if (this.chatRequestScripts.length > 1) return this.chatRequestScripts.shift()!;
     return this.chatRequestScripts[0] ?? [];
   }
@@ -248,6 +251,8 @@ export class FakeOrca implements OrcaPort {
   questionResults: ChatResult[] = [];
   cancels: Array<{ sessionId: string; turnId: string }> = [];
   cancelResults: Array<ChatResult & { cancelled?: boolean }> = [];
+  /** 设置后 cancelChat 先等它：用来把 interrupt 等待按在“取消中”。 */
+  chatCancelGate: Promise<void> | null = null;
   async sendChat(sessionId: string, text: string): Promise<SendResult> {
     this.sentChats.push({ sessionId, text });
     if (this.chatSendGate) await this.chatSendGate;
@@ -257,6 +262,7 @@ export class FakeOrca implements OrcaPort {
   }
   async cancelChat(sessionId: string, turnId: string): Promise<ChatResult & { cancelled?: boolean }> {
     this.cancels.push({ sessionId, turnId });
+    if (this.chatCancelGate) await this.chatCancelGate;
     return this.cancelResults.shift() ?? { ok: true, cancelled: true };
   }
   async respondApproval(sessionId: string, itemId: string, revision: number, optionId: string): Promise<ChatResult> {

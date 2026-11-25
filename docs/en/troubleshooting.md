@@ -48,6 +48,7 @@ When the button does show a message, look it up:
 | "请求无效，请使用最新卡片重试" | The button's payload is not a known action | Send `/sessions` or `/status` for a new card. |
 | "提示已变化，请看最新的卡" | A terminal's prompt changed after this card was sent | Use the newest "Orca · 需要处理" card. |
 | "这个会话已不是当前绑定" | You pressed a card of a Chat that is no longer the target | Switch back to that Chat, or use the newest card. |
+| "卡片已过期，请看最新的卡" | The approval or question card you pressed is no longer valid: the request was handled, changed, or belongs to a Chat you switched away from | Use the newest card. After you switch back, the pending request gets a new card. |
 | "正在处理…" | The action took more than 2.5 seconds and continues in the background | Wait for the card to update. |
 
 ## The bot says "Orca 未连接"
@@ -75,7 +76,7 @@ The "Chat 接口" line of `/overview` and the "Orca · 当前 Chat" card show th
 
 **Unreachable.** orca-feishu cannot read `orca-runtime.json`, cannot reach the Unix socket recorded in it, or a request timed out. Check that `orcad` is running and that `ORCA_USER_DATA_PATH` points to the real user data directory of `orcad` (default `~/.orca`). The interface is probed on every successful poll and recovers without action.
 
-**Incompatible.** The RPC of Orca lacks a method this program uses, or rejects the request format. This usually follows an Orca upgrade that changed the interface. orca-feishu does not retry while the runtime ID of `orcad` stays the same. Restarting `orcad`, or restarting it after an Orca upgrade, triggers a new probe. If it is still incompatible, the Chat stays read-only: use an Orca version that matches this program, or operate the Chat in Orca. The first line of `/overview` shows the Orca version.
+**Incompatible.** The RPC of Orca lacks a method this program uses, or rejects the request format. This usually follows an Orca upgrade that changed the interface. Any call can be the one that shows it, the history read included: `/history` then falls back to the CLI. orca-feishu does not retry while the runtime ID of `orcad` stays the same. Restarting `orcad`, or restarting it after an Orca upgrade, triggers a new probe. If it is still incompatible, the Chat stays read-only: use an Orca version that matches this program, or operate the Chat in Orca. The first line of `/overview` shows the Orca version.
 
 **Meanwhile.** Operate the Chat in the Orca desktop app, or use terminal mode.
 
@@ -86,6 +87,24 @@ The "Chat 接口" line of `/overview` and the "Orca · 当前 Chat" card show th
 **Cause.** Orca refused the text. A Chat message over the length limit is refused this way; on Orca 1.4.268 the limit was measured at about 256 KB. Only this message is affected. The Chat does not become read-only.
 
 **What to do.** Shorten the message and send it again.
+
+If the bot says "当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。这条消息未发送。" instead, the text was not refused: the Chat interface does not match this Orca. See "A Chat reports the interface as unreachable or incompatible".
+
+## A Chat card says a request cannot be displayed
+
+**Symptom.** The card is titled "Orca · 需要处理" and says "有一个待处理请求无法显示，请到 Orca 处理。". It has no buttons.
+
+**Cause.** The Chat is waiting for a request that this program does not know how to show, for example a kind of request a newer Orca introduced, or one whose fields have a different shape.
+
+**What to do.** Answer the request in the Orca desktop app. The Chat waits until then; the card then notes "这个请求已经在别处处理了。". The log line `orca.chat.request.unreadable` names the fields that did not match.
+
+## The bot says the Chat is being closed
+
+**Symptom.** "这个 Chat 正在关闭，消息未发送。" after a text, or "这个 Chat 正在关闭，请稍候。" after a second `/close`.
+
+**Cause.** You sent the message while a `/close` of that Chat had not returned yet. A message that arrives after the close could wake the closed session again, so nothing is sent to a Chat that is being closed, and nothing is queued for it.
+
+**What to do.** Wait for "已关闭当前 Chat，已解除绑定。" and the new picker. To keep talking to a Chat, do not close it; the message was not sent.
 
 ## A terminal handle is no longer valid
 
@@ -117,8 +136,10 @@ orca-feishu learns about changes by polling every 2 seconds and has no event str
 
 - A turn that ends while orca-feishu is stopped is not announced after it starts again.
 - A turn that starts and ends between two polls and was not sent from this chat may not be announced.
+- A Chat you just selected does not announce the turn that had already ended, and a turn that was already running then gets its card only when it ends.
 - The reply card updates at most once a second, and Feishu accepts at most 5 updates per second for one message.
 - In terminal mode the answer appears on the reply card only when the turn ends. When the card cannot be written, the answer is attached to the alert text.
+- After a restart, a Chat that is still busy keeps its queued messages until that turn ends.
 
 If nothing updates at all, first check that polling works, as described under "Orca 未连接".
 

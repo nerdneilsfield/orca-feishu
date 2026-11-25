@@ -52,7 +52,7 @@ A command must be the whole message. Any other text is a prompt: with a target b
 | `/behavior` | Shows how messages sent while the agent is busy are handled. `/behavior queue`, `/behavior steer` and `/behavior interrupt` change it. The choice is saved. |
 | `/queue` | Lists the queued messages of the current target. `/queue clear` removes them. |
 | `/new <name>` | Creates a workspace named `<name>` in the project of the current target's workspace. Reply: "已创建 workspace「<name>」。发 /sessions 刷新后就能选它。" |
-| `/close` | Closes the current terminal or Chat without asking for confirmation, removes the binding and its queue, and sends a new picker. |
+| `/close` | Closes the current terminal or Chat without asking for confirmation, removes the binding and its queue, and sends a new picker. While a Chat is being closed, a message sent to it is refused with "这个 Chat 正在关闭，消息未发送。", and a second `/close` gets "这个 Chat 正在关闭，请稍候。". |
 | `/shell <command>` | Runs a command on the host. See [Shell commands](#shell-commands). |
 | `/shell` | Lists the 5 most recent shell jobs. |
 | `/shell log <id>` | Shows the current output of a job. |
@@ -97,6 +97,7 @@ Picking is two levels, in one card that is edited in place. When a newer picker 
 | "Orca · 等待回答" | A Chat asks one single-choice question | The question and option buttons. |
 | "Orca · 提问" | A Chat asks a multi-part, multiple-choice or free-text question | The question and the hint "这个问题不是单个单选（多问题、多选或可自由文本），请到 Orca 里回答。". No buttons. |
 | "Orca · 已处理" | An approval or question was answered | The same card without buttons, noting "已允许", "已拒绝" or "已回答：<option>". |
+| "Orca · 需要处理" | A Chat waits for a request this program cannot display | "有一个待处理请求无法显示，请到 Orca 处理。". No buttons. When the request is gone the title becomes "Orca · 需要处理（已过期）" and it notes "这个请求已经在别处处理了。". |
 
 Terminal keys are sent to the terminal as they are. Before each key, orca-feishu checks that the terminal still shows the same prompt. If not, the click gets "提示已变化，请看最新的卡" and nothing is sent. Other toasts: "已发送", "按键结果不确定，请看终端", "终端已不存在，按键未发送", "Orca 未连接，按键未发送", "Orca 拒绝了这次按键".
 
@@ -134,9 +135,9 @@ A target counts as busy while it is working, or right after you sent it somethin
 | --- | --- | --- |
 | `queue` (default) | Wait until the turn ends, then send. | "已排队（第 n 条），本轮结束后发送。发 /queue 可查看。" |
 | `steer` | Send to the agent at once. A terminal gets the text typed into it; Orca merges it into the running Chat turn. | The normal acceptance message. |
-| `interrupt` | Terminal: send Esc, wait up to 3 polls for the agent to stop, then send. Chat: cancel the current turn, wait for it to end, then send. If it does not stop, queue the message instead. | The normal acceptance message, or "打断没有生效，已排队，本轮结束后发送。" |
+| `interrupt` | Terminal: send Esc, wait up to 3 polls for the agent to stop, then send. Chat: cancel the current turn, send once it has ended and no other turn is running. If it does not stop, or another turn has started, queue the message instead. | The normal acceptance message, or "打断没有生效，已排队，本轮结束后发送。". When the Chat interface turns out to be incompatible: "打断没有生效，已排队：当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。接口恢复且本轮结束后发送。" |
 
-In a terminal, Esc stops a turn only if the agent CLI treats it that way. After a failed interrupt, the message is never sent into the turn that is still running. The setting is global, not per target, and survives restarts.
+In a terminal, Esc stops a turn only if the agent CLI treats it that way. After a failed interrupt, the message is never sent into the turn that is still running, nor into a turn that started after the cancel. While an `interrupt` is still waiting, the next message is queued; a second interrupt is not started. The setting is global, not per target, and survives restarts.
 
 Queue rules:
 
@@ -146,8 +147,8 @@ Queue rules:
 - If a terminal is waiting for you to answer a prompt, the message may already be typed into the input box without being submitted. It is removed from the queue and the bot asks you to check the terminal; it is not sent again.
 - If Orca refuses the message or the target no longer exists, the message is removed and the bot says which one. If the result of a send is uncertain, the message is also removed and the bot asks you to check. It is never sent twice.
 - If the agent quits or the binding is lost (terminal closed, `orcad` restarted, Chat session gone), the queue is dropped and the bot lists what was lost.
-- While the Chat interface is unavailable, the front message stays in the queue, the bot says why, and it is retried when the interface returns.
-- The queue is saved in the state file, and a restart carries on with it. A message that was being sent when the process stopped is not sent again; the bot tells you it may already have gone out.
+- While the Chat interface is unavailable, the front message stays in the queue, the bot says why, and it is retried when the interface returns. That includes a send that finds the interface incompatible: the message is kept, not dropped as refused.
+- The queue is saved in the state file, and a restart carries on with it. A Chat that is still busy when the process starts keeps its queue waiting until that turn ends. A message that was being sent when the process stopped is not sent again; the bot tells you it may already have gone out.
 
 ## Send results
 
@@ -159,6 +160,7 @@ Queue rules:
 | "这个 Chat 会话已不在，消息未发送。" | The Chat session is gone. The binding is removed and a new picker is sent. |
 | "agent 正在等待你处理提示，这条消息可能已写进输入框但没有提交，请看终端。" | The terminal shows a prompt. Orca may already have typed the text into the input box without submitting it. |
 | "Orca 拒绝了这条消息，消息未发送。" | Orca refused the text, for example a Chat message over the length limit. Only this message is refused; Chat availability is not affected. |
+| "当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。这条消息未发送。" | Found out while sending: the Chat interface does not match the installed Orca version. The message was not sent. It is not content that Orca refused; see [Chat interface availability](#chat-interface-availability). |
 | "发送结果不确定，请到 Orca 核对，未自动重发" | The send was attempted but the outcome is unknown. Never resent. |
 | "核对终端状态失败，消息未发送，请稍后重试。" | The check before sending failed. |
 | "切换中：此消息未发送，请切换后重发。" | A switch is in progress. |
@@ -173,7 +175,7 @@ Chat mode reads and writes through the Unix socket RPC of `orcad`. The protocol 
 | --- | --- | --- |
 | Available | "Chat 接口可用" | Normal. |
 | Unreachable | "⚠️ 暂时连不上 Orca 的 Chat 接口" | `orca-runtime.json` cannot be read, the socket cannot be reached, or a request timed out. It is probed again on every successful poll and returns to available by itself. |
-| Incompatible | "⚠️ 当前 Orca 版本的 Chat 接口与本程序不兼容" | The interface lacks a method this program uses, or rejects the request format. It is not probed again while the runtime ID of `orcad` stays the same; a restart or upgrade of `orcad` triggers a new probe. |
+| Incompatible | "⚠️ 当前 Orca 版本的 Chat 接口与本程序不兼容" | The interface lacks a method this program uses, or rejects the request format. Any call can be the one that shows it, the history read included; `/history` then falls back to the CLI. It is not probed again while the runtime ID of `orcad` stays the same; a restart or upgrade of `orcad` triggers a new probe. |
 
 While the interface is unavailable, Chats are read-only. You can still select them, use `/status` and `/history` (read through the CLI, latest 100 messages), but sending, answering approvals and questions, cancelling and closing are refused with the last two texts in the table above. The binding stays. Terminal mode is not affected.
 
@@ -249,7 +251,8 @@ The log goes to the process's standard output and error as lines of the form `[o
 - One Orca runtime, one bot, one user, private chat only. Workspaces on other Orca hosts (SSH, paired servers) are not listed.
 - Text and rich-text messages only.
 - Orca is polled every 2 seconds and has no event stream. A turn that starts and ends between two polls and was not sent from this chat may not be announced.
-- Events are not stored. A turn that ends while orca-feishu is stopped is not announced when it starts again.
+- Events are not stored. A turn that ends while orca-feishu is stopped is not announced when it starts again. A turn that had already ended when you selected the Chat is not announced either, and a turn that was already running then gets its card only when it ends.
+- A pending Chat request that this program cannot display, for example a kind a newer Orca introduced, is announced as "无法显示" and has to be handled in Orca.
 - The reply card does not stream the answer. During a turn it shows the screen or the latest tool calls, and the answer appears when the turn ends. In terminal mode the final answer is at most 8,000 characters, a limit of Orca's; the reply card itself shows at most 12,000.
 - In terminal mode Orca does not expose the request behind a permission prompt and has no approve or deny call, so the screen and key buttons stand in. Ctrl-C is not offered.
 - Whether Esc interrupts a terminal depends on the agent CLI.

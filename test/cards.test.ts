@@ -492,6 +492,23 @@ describe("状态总览", () => {
     expect(collectMarkdown(overview([], { chatAvailability: "incompatible" }))).toContain("Chat 接口：⚠️ 当前 Orca 版本的 Chat 接口与本程序不兼容");
   });
 
+  test("待处理与运行中的计数、置顶和标题颜色把 Chat 也算进去，与第一层选择卡一致", () => {
+    const waitingChat: ChatSummary = { ...CHAT_SUMMARY, sessionId: "s-wait", title: "等我批准", state: "blocked" };
+    const runningChat: ChatSummary = { ...CHAT_SUMMARY, sessionId: "s-run", title: "正在跑的 Chat", state: "working" };
+    const card = overview([workspace([terminal({ paneKey: PANE })], { chats: [runningChat, CHAT_SUMMARY, waitingChat] })]);
+    const text = collectMarkdown(card);
+    expect(text).toContain("1 个 agent · 3 个 Chat · **1 个待你处理** · 1 个运行中");
+    // 等你动手的 Chat 和终端一样排到最前面，带上所属 workspace；下面按 workspace 的列表里不再重复。
+    expect(text.indexOf("等我批准 · claude · ⚠️ 等待处理 · Chat · master")).toBeLessThan(text.indexOf("**master** · proj · idle"));
+    expect(text.match(/等我批准/g)).toHaveLength(1);
+    expect(text).toContain("**正在跑的 Chat** · claude · 运行中 · Chat");
+    expect(header(card).template).toBe("orange");
+    // 只有 Chat 在跑、没人等你动手：不醒目。
+    const quiet = overview([workspace([], { chats: [runningChat] })]);
+    expect(collectMarkdown(quiet)).toContain("0 个 agent · 1 个 Chat · 1 个运行中");
+    expect(header(quiet).template).toBe("grey");
+  });
+
   test("读不到 Orca、轮询失败、列表不全都如实说明，并把标题标成橙色", () => {
     const card = overview([], { status: status({ orca: null, orcaError: "connection refused", pollOk: false, truncated: true }) });
     const text = collectMarkdown(card);
@@ -585,11 +602,11 @@ describe("Chat 卡片", () => {
     expect(collectMarkdown(approval)).toContain('"a": 1');
     expect(labels(approval)).toEqual(["Allow", "Deny"]);
     expect(collectButtons(approval).map(callbackValue)).toEqual([
-      { o: 0, t: "a".repeat(16), action: "chat_option" },
-      { o: 1, t: "b".repeat(16), action: "chat_option" },
+      { t: "a".repeat(16), action: "chat_option" },
+      { t: "b".repeat(16), action: "chat_option" },
     ]);
     expect(header(approval)).toEqual({ title: "Orca · 等待审批", template: "orange" });
-    // 选项序号在 value 最前面：同一张卡上的不同按钮靠它区分。
+    // token 在 value 最前面：同一张卡上的不同按钮靠它区分，用不着再带选项序号。
     expect(new Set(collectButtons(approval).map((b) => JSON.stringify(callbackValue(b)).slice(0, 128))).size).toBe(2);
 
     const settled = builders.chatApproval({ title: "My Chat", toolName: "Bash", description: "Create file", detail: "", buttons: [], note: "已允许" });
@@ -598,11 +615,35 @@ describe("Chat 卡片", () => {
     expect(header(settled)).toEqual({ title: "Orca · 已处理", template: "grey" });
 
     const question = builders.chatQuestion({ title: "My Chat", question: "Which?", buttons: [{ label: "red", token: "c".repeat(16) }], note: null, hint: null });
-    expect(collectButtons(question).map(callbackValue)).toEqual([{ o: 0, t: "c".repeat(16), action: "chat_option" }]);
+    expect(collectButtons(question).map(callbackValue)).toEqual([{ t: "c".repeat(16), action: "chat_option" }]);
+    expect(header(question)).toEqual({ title: "Orca · 等待回答", template: "orange" });
 
     const noButtons = builders.chatQuestion({ title: "My Chat", question: "A?\nB?", buttons: [], note: null, hint: "请到 Orca 里回答。" });
     expect(collectButtons(noButtons)).toEqual([]);
+    expect(header(noButtons)).toEqual({ title: "Orca · 提问", template: "grey" });
     expect(collectMarkdown(noButtons)).toContain("请到 Orca 里回答");
+  });
+
+  test("提问卡回答之后的标题与审批卡一致：Orca · 已处理", () => {
+    const answered = builders.chatQuestion({ title: "My Chat", question: "Which?", buttons: [], note: "已回答：red", hint: null });
+    expect(collectButtons(answered)).toEqual([]);
+    expect(header(answered)).toEqual({ title: "Orca · 已处理", template: "grey" });
+    expect(collectMarkdown(answered)).toContain("已回答：red");
+    const expired = builders.chatQuestion({ title: "My Chat", question: "Which?", buttons: [], note: "这个请求已经在别处处理了。", hint: null });
+    expect(header(expired).title).toBe("Orca · 已处理");
+  });
+
+  test("显示不了的待处理请求：标题是需要处理，没有按钮，只提示到 Orca 处理；请求不在了标成已过期", () => {
+    const card = builders.chatUnreadable({ title: "My Chat", note: null });
+    expect(card["schema"]).toBe("2.0");
+    expect(header(card)).toEqual({ title: "Orca · 需要处理", template: "orange" });
+    expect(collectMarkdown(card)).toContain("**My Chat**");
+    expect(collectMarkdown(card)).toContain("有一个待处理请求无法显示，请到 Orca 处理");
+    expect(collectButtons(card)).toEqual([]);
+    const gone = builders.chatUnreadable({ title: "My Chat", note: "这个请求已经在别处处理了。" });
+    expect(header(gone)).toEqual({ title: "Orca · 需要处理（已过期）", template: "grey" });
+    expect(collectMarkdown(gone)).toContain("这个请求已经在别处处理了");
+    expect(collectButtons(gone)).toEqual([]);
   });
 
   test("Chat 回复卡的取消按钮：value 是 chat_cancel + token", () => {

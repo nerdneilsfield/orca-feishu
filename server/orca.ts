@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as os from "node:os";
 import { z } from "zod";
 import type {
@@ -23,7 +23,7 @@ import type {
   WorkspaceSummary,
 } from "./contracts.js";
 import { isTerminalSummary, targetKey } from "./contracts.js";
-import { logError, logInfo } from "./log.js";
+import { idHint, logError, logInfo } from "./log.js";
 import { createOrcaRpc, type RpcResult } from "./orca-rpc.js";
 
 /** 一次 CLI 调用的原始结果。failure 只描述进程层面：没起来、被超时杀掉、或其他。退出码不参与判定。 */
@@ -227,14 +227,15 @@ const chatRequestsPageSchema = z.looseObject({
   json: z.string().optional(),
   nextCursor: z.number().nullable().optional(),
 });
+/** Orca 契约里这三个字段是 string | null（T0 录到的都有值）：null 当作没有。 */
 const chatRequestItemSchema = z.looseObject({
   itemId: z.string(),
   revision: z.number(),
   body: z.looseObject({
     kind: z.string(),
-    toolName: z.string().optional(),
-    description: z.string().optional(),
-    detail: z.string().optional(),
+    toolName: nullableString,
+    description: nullableString,
+    detail: nullableString,
     options: z.array(z.looseObject({ id: z.string(), label: z.string() })).optional(),
     questions: z.array(z.looseObject({
       id: z.string(), question: z.string(), multiSelect: z.boolean().optional(),
@@ -355,18 +356,42 @@ function sendFromFailure(f: Extract<ChatResult, { ok: false }>): SendResult {
   if (f.reason === "not_connected") return { ok: false, reason: "not_connected", ...detail };
   if (f.reason === "gone") return { ok: false, reason: "not_found", ...detail };
   if (f.reason === "unknown") return { ok: false, reason: "unknown", ...detail };
-  // incompatible / stale / resolved / rejected 都能证明这次没有生效。
+  // incompatible 要与“Orca 拒绝了这条内容”分开：它不是这一条消息的问题，留着等运行时换了再发。
+  if (f.reason === "incompatible") return { ok: false, reason: "incompatible", ...detail };
+  // stale / resolved / rejected 都能证明这次没有生效。
   return { ok: false, reason: "rejected", ...detail };
 }
 
-function parseChatRequests(json: string): ChatRequest[] {
+/**
+ * 看不懂的待处理请求：不能当作没有（那样 Chat 会一直等着，这里却什么都不显示）。
+ * itemId 读不出来时用条目内容的摘要当键：同一个条目每次都是同一个键，上层才只提醒一次。
+ */
+function unreadableRequest(entry: unknown): Extract<ChatRequest, { kind: "unreadable" }> {
+  const itemId = typeof entry === "object" && entry !== null && "itemId" in entry && typeof entry.itemId === "string" && entry.itemId
+    ? entry.itemId
+    : `unreadable:${createHash("sha256").update(JSON.stringify(entry) ?? "undefined").digest("hex").slice(0, 12)}`;
+  return { itemId, kind: "unreadable" };
+}
+
+function parseChatRequests(json: string, loggedUnreadable: Set<string>): ChatRequest[] {
   let raw: unknown;
   try { raw = JSON.parse(json); } catch { throw new Error("currentRequests returned invalid JSON"); }
   if (!Array.isArray(raw)) throw new Error("currentRequests returned a non-array");
   const out: ChatRequest[] = [];
   for (const entry of raw) {
     const parsed = chatRequestItemSchema.safeParse(entry);
-    if (!parsed.success) continue;
+    // 只记哪几个字段对不上，不记请求内容；同一条目同一种对不上只记一次（每个轮询周期都会重读这份列表）。
+    const logUnreadable = (why: string): void => {
+      const itemId = unreadableRequest(entry).itemId;
+      if (loggedUnreadable.has(`${itemId} ${why}`)) return;
+      loggedUnreadable.add(`${itemId} ${why}`);
+      logError("orca.chat.request.unreadable", new Error(why), { itemId: idHint(itemId) });
+    };
+    if (!parsed.success) {
+      logUnreadable(parsed.error.issues.map((issue) => issue.path.join(".")).join(","));
+      out.push(unreadableRequest(entry));
+      continue;
+    }
     const { itemId, revision, body } = parsed.data;
     if (body.kind === "approval") {
       out.push({
@@ -381,6 +406,10 @@ function parseChatRequests(json: string): ChatRequest[] {
           options: (q.options ?? []).map((o) => ({ id: o.id, label: o.label })),
         })),
       });
+    } else {
+      // 这个运行时有一种本程序不认识的请求。
+      logUnreadable(`body.kind=${body.kind}`);
+      out.push({ itemId, kind: "unreadable" });
     }
   }
   return out;
@@ -458,8 +487,11 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
    */
   let chatAvailabilityCache: ChatAvailability = "unreachable";
   let probedRuntimeId: string | null = null;
-  let availabilityProbing = false;
-  /** 在途探测的序号：结果回来时序号已经变了（其间降过级）就丢弃。 */
+  /** 已经记过日志的看不懂的请求（itemId 加对不上的字段）：轮询每周期重读一次，同一个只记一次。 */
+  const loggedUnreadable = new Set<string>();
+  /** 在途的探测数（后台的和主动的都算）：还有探测没回来时，轮询不再起一个新的。 */
+  let probing = 0;
+  /** 探测的序号：结果回来时序号已经变了（其间降过级，或者起了新的探测）就丢弃。 */
   let probeSeq = 0;
 
   async function probeChatAvailability(): Promise<ChatAvailability> {
@@ -468,18 +500,29 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     return r.kind === "incompatible" ? "incompatible" : "unreachable";
   }
 
+  /**
+   * 探测一次并写回缓存：结果属于探测时的那个运行时，所以同时记下 runtimeId。
+   * 期间要是被写操作降过级（序号变了），这个结果不再覆盖缓存。
+   */
+  async function probeChat(): Promise<ChatAvailability> {
+    const seq = ++probeSeq;
+    probedRuntimeId = rpc.runtimeId();
+    probing += 1;
+    try {
+      const state = await probeChatAvailability();
+      if (seq === probeSeq) chatAvailabilityCache = state;
+      return state;
+    } finally {
+      probing -= 1;
+    }
+  }
+
   /** 每个成功的轮询周期调用；探测在后台跑，不阻塞轮询。 */
   function refreshChatAvailability(): void {
-    if (availabilityProbing) return;
+    if (probing > 0) return;
     const runtimeId = rpc.runtimeId();
     if (chatAvailabilityCache !== "unreachable" && (runtimeId === null || runtimeId === probedRuntimeId)) return;
-    const seq = ++probeSeq;
-    probedRuntimeId = runtimeId;
-    availabilityProbing = true;
-    void probeChatAvailability()
-      .then((state) => { if (seq === probeSeq) chatAvailabilityCache = state; })
-      .catch((err: unknown) => logError("orca.chat.availability.failed", err))
-      .finally(() => { availabilityProbing = false; });
+    void probeChat().catch((err: unknown) => logError("orca.chat.availability.failed", err));
   }
 
   /** 写操作得到 incompatible：这个运行时与本程序对不上。保持到 runtimeId 变化，期间不再重探。 */
@@ -493,6 +536,15 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
   function noted<F extends Extract<ChatResult, { ok: false }>>(failure: F): F {
     if (failure.reason === "incompatible") markChatIncompatible();
     return failure;
+  }
+
+  /**
+   * 读操作的失败：可能是这个运行时只有一部分方法对不上（例如 history 改了名），
+   * 读不到同样说明它与本程序不兼容，写操作的降级规则在这里也适用。
+   */
+  function readFailure(r: Extract<RpcResult, { ok: false }>): Error {
+    if (r.kind === "incompatible") markChatIncompatible();
+    return new Error(rpcErrorMessage(r));
   }
 
   function toSummary(row: z.output<typeof agentRowSchema>): TerminalSummary {
@@ -751,7 +803,8 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     // ---- Chat 形态：走 RPC ----
 
     async chatAvailability() {
-      return probeChatAvailability();
+      // 主动探测（启动核对用）：结果写回缓存，紧接着的出队、轮询读到的才是同一个结论。
+      return probeChat();
     },
 
     chatAvailabilityCached: () => chatAvailabilityCache,
@@ -762,7 +815,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
       if (!r.ok) {
         // 会话不存在（recordMissing）：返回 null，让上层按“绑定丢失”处理。
         if (r.code === "agent_session_identity_required") return null;
-        throw new Error(rpcErrorMessage(r));
+        throw readFailure(r);
       }
       const parsed = chatHistorySchema.safeParse(r.result);
       if (!parsed.success) throw new Error("agentSession.history returned an unexpected shape");
@@ -786,7 +839,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
       const r = await rpc.call("agentSession.history", params);
       if (!r.ok) {
         if (r.code === "agent_session_identity_required") return { items: [], olderCursor: null };
-        throw new Error(rpcErrorMessage(r));
+        throw readFailure(r);
       }
       const parsed = chatHistorySchema.safeParse(r.result);
       if (!parsed.success) throw new Error("agentSession.history returned an unexpected shape");
@@ -808,7 +861,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
         const r = await rpc.call("agentSession.currentRequests", { sessionId, version, ...(cursor === undefined ? {} : { cursor }) });
         if (!r.ok) {
           if (r.code === "agent_session_identity_required") return [];
-          throw new Error(rpcErrorMessage(r));
+          throw readFailure(r);
         }
         const parsed = chatRequestsPageSchema.safeParse(r.result);
         if (!parsed.success) throw new Error("agentSession.currentRequests returned an unexpected shape");
@@ -822,7 +875,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
           continue;
         }
         json += page.json ?? "";
-        if (page.nextCursor === null || page.nextCursor === undefined) return parseChatRequests(json);
+        if (page.nextCursor === null || page.nextCursor === undefined) return parseChatRequests(json, loggedUnreadable);
         cursor = page.nextCursor;
       }
       throw new Error("agentSession.currentRequests did not finish");

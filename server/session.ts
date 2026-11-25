@@ -102,7 +102,12 @@ const OUTCOME_TEXT: Record<Outcome, string> = {
   // Orca 先写文本、再在发 Enter 前检查提示，所以被拒时文本可能已经进了输入框。
   prompt_blocked: "agent 正在等待你处理提示，这条消息可能已写进输入框但没有提交，请看终端。",
   rejected: "Orca 拒绝了这条消息，消息未发送。",
+  // Chat 接口与这个运行时对不上：先回固定文案，再说清这条没有发出去（它不是被 Orca 拒绝的内容）。
+  incompatible: `${CHAT_UNAVAILABLE_TEXT.incompatible}。这条消息未发送。`,
 };
+
+/** /close 进行中又往这个 Chat 发消息：不发也不排队（关闭成功后队列会一起丢掉）。 */
+const CHAT_CLOSING_TEXT = "这个 Chat 正在关闭，消息未发送。";
 
 export async function createSession(deps: SessionDeps): Promise<SessionController> {
   const { ownerOpenId, store: storeDep, orca, feishu, cards } = deps;
@@ -129,6 +134,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
    * 同步占位（在任何 await 之前），两个几乎同时到达的 handler 才不会都直发。
    */
   const sending = new Set<string>();
+  /**
+   * 正在关闭的 Chat（/close 已受理、结果还没回）。T0：对已关闭的会话 send 会把它重新拉起，
+   * 所以从开始关闭到结果返回，这个会话的直发、steer、interrupt、出队一律不发。
+   */
+  const closingChats = new Set<string>();
   /** 等下一个轮询周期的 Promise，close() 时全部结束，不能永远挂起。 */
   const pollWaiters = new Set<() => void>();
   /** 队首因为 not_connected 留在队里时，提示只发一次，避免每个轮询周期都发。 */
@@ -940,10 +950,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         await enqueueSave().catch((err) => logErr("save queue after flush", err));
         return;
       }
-      if (result.reason === "not_connected") {
+      if (result.reason === "not_connected" || result.reason === "incompatible") {
         restoreInFlight(key, next);
         await enqueueSave().catch((err) => logErr("save queue restore", err));
-        await notifyQueueRetry(chatId, key, next, "Orca 暂时不可用");
+        // 连不上和接口不兼容都留着等恢复，不当作“Orca 拒绝了它”丢掉。
+        await notifyQueueRetry(chatId, key, next, result.reason === "incompatible" ? CHAT_UNAVAILABLE_TEXT.incompatible : "Orca 暂时不可用");
         return;
       }
       await enqueueSave().catch((err) => logErr("save queue after flush", err));
@@ -1067,31 +1078,39 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return { kind: "working" };
   }
 
+  /** Chat 的 interrupt 没有打成功时为什么没发：会话不在了要解绑；接口不兼容要把消息留着等恢复。 */
+  type ChatInterrupt = "interrupted" | "working" | "gone" | "incompatible";
+
   /**
    * Chat 的忙时 interrupt：先等看到当前回合（刚发出的消息可能还没被观察到），
    * 再取消它并等这个 turnId 进入终态（各最多 3 个成功周期）。
-   * 返回 true 表示确实打断了；false 表示没打断（还没看到回合、被拒、cancelled=false、读不到、或超时）。
+   * 只有 A 确实结束了、并且没有别的回合在跑（working 为假，或 latestTurn 仍是 A 且已结束）才算打断成功；
+   * 取消之后已经开始另一个回合 B 的，说明会话并没有空下来，按“打断没有生效”处理，不能把消息发进 B。
    */
-  async function waitChatInterrupt(scope: BindingScope, sessionId: string): Promise<boolean> {
+  async function waitChatInterrupt(scope: BindingScope, sessionId: string): Promise<ChatInterrupt> {
     let turnId: string | null = null;
     for (let i = 0; i < INTERRUPT_WAIT_POLLS; i++) {
-      if (!isCurrentScope(scope)) return false;
+      if (!isCurrentScope(scope)) return "working";
       turnId = liveReplies.chatTurnId(scope);
       if (turnId !== null) break;
       if (i < INTERRUPT_WAIT_POLLS - 1) await nextPoll();
     }
-    if (turnId === null) return false;
+    if (turnId === null) return "working";
 
     let cancelled: Awaited<ReturnType<OrcaPort["cancelChat"]>>;
     try {
       cancelled = await orca.cancelChat(sessionId, turnId);
     } catch (err) {
       logErr("interrupt chat", err);
-      return false;
+      return "working";
     }
     logInfo("session.interrupt.chat.cancelled", { turnId: short(turnId), cancelled: cancelled.ok ? cancelled.cancelled ?? null : null });
-    if (!cancelled.ok) return false;
-    if (cancelled.cancelled === false) return false;
+    if (!cancelled.ok) {
+      if (cancelled.reason === "gone") return "gone";
+      if (cancelled.reason === "incompatible") return "incompatible";
+      return "working";
+    }
+    if (cancelled.cancelled === false) return "working";
     for (let i = 0; i < INTERRUPT_WAIT_POLLS; i++) {
       let view: ChatTurnView | null = null;
       let ok = true;
@@ -1102,12 +1121,22 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         ok = false;
       }
       if (ok) {
-        if (view === null) return false;
-        if (view.turn?.turnId !== turnId || view.turn.state !== "running") return true;
+        if (view === null) return "gone";
+        const latest = view.turn;
+        if (latest && latest.turnId === turnId) {
+          // latestTurn 仍是 A：结束了就算打断成功（哪怕 working 还没落下），还在跑就继续等。
+          if (latest.state !== "running") return "interrupted";
+        } else if (latest && latest.state === "running") {
+          // 另一个回合已经在跑。
+          return "working";
+        } else if (!view.working) {
+          // A 已不是最新回合，也没有回合在跑。
+          return "interrupted";
+        }
       }
       if (i < INTERRUPT_WAIT_POLLS - 1) await nextPoll();
     }
-    return false;
+    return "working";
   }
 
   async function handleText(msg: IncomingText): Promise<void> {
@@ -1179,9 +1208,22 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       return;
     }
     if (first === "/close") {
-      await consume();
-      if (cmd !== "/close") await safeSendText(msg.chatId, "用法：/close");
-      else await handleClose(msg.chatId);
+      // 关的是 Chat 时，从这一刻起它就进入“正在关闭”：后面的消息不能再发给它（同步置位，早于下面任何 await）。
+      const closingKey = cmd === "/close" && state.binding?.target?.kind === "chat" ? targetKey(state.binding.target) : null;
+      if (closingKey !== null && closingChats.has(closingKey)) {
+        // 上一个 /close 还在等结果。
+        await consume();
+        await safeSendText(msg.chatId, "这个 Chat 正在关闭，请稍候。");
+        return;
+      }
+      if (closingKey !== null) closingChats.add(closingKey);
+      try {
+        await consume();
+        if (cmd !== "/close") await safeSendText(msg.chatId, "用法：/close");
+        else await handleClose(msg.chatId);
+      } finally {
+        if (closingKey !== null) closingChats.delete(closingKey);
+      }
       return;
     }
     if (switching) {
@@ -1203,6 +1245,12 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const targetChatId = msg.chatId;
     const body = msg.text;
     const key = scopeKey(targetScope);
+    if (targetScope.target.kind === "chat" && closingChats.has(key)) {
+      // 正在关闭的 Chat：直发、steer、interrupt 都不走，也不排队（关闭成功后队列会一起丢掉）。
+      await consume();
+      await safeSendText(targetChatId, CHAT_CLOSING_TEXT);
+      return;
+    }
     // 同步占位（在第一个 await 之前）：两个几乎同时到达的 handler 不会都直发；
     // 抢不到发送位就当成忙，第二条进队列。
     const claimedSend = !sending.has(key);
@@ -1237,9 +1285,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }
         const busy = liveReplies.isBusy(targetScope) || !claimedSend;
         const behavior = state.sendBehavior;
-        const interrupting = busy && behavior === "interrupt";
+        // 另一条消息还在发送（包括它自己的 interrupt 等待）时，这条只按忙处理：不再并发第二次打断。
+        const interrupting = busy && behavior === "interrupt" && claimedSend;
         let result: SendResult | null = null;
-        let queueInstead = busy && behavior === "queue";
+        let queueInstead = busy && (behavior === "queue" || (behavior === "interrupt" && !claimedSend));
+        let queueNote: string | null = null;
         if (interrupting) {
           const interrupted = await waitChatInterrupt(targetScope, target.sessionId);
           if (!isCurrentScope(targetScope)) {
@@ -1247,7 +1297,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             if (!closed) await safeSendText(targetChatId, "切换中：此消息未发送，请切换后重发。");
             return;
           }
-          if (interrupted) {
+          if (interrupted === "gone") {
+            // 会话已经不在：不把消息排进去，按绑定丢失处理。
+            await reject();
+            await safeSendText(targetChatId, "这个 Chat 会话已不在，消息未发送。");
+            await loseBinding("这个 Chat 会话已不在", target);
+            return;
+          }
+          if (interrupted === "interrupted") {
             liveReplies.markSent(targetScope);
             try {
               result = await orca.sendChat(target.sessionId, body);
@@ -1257,6 +1314,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             }
           } else {
             queueInstead = true;
+            // 接口不兼容不是“这一轮没停下”：说明原因，消息留着等运行时恢复。
+            if (interrupted === "incompatible") queueNote = `打断没有生效，已排队：${CHAT_UNAVAILABLE_TEXT.incompatible}。接口恢复且本轮结束后发送。`;
           }
         }
         if (queueInstead) {
@@ -1270,9 +1329,9 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           await enqueueSave().catch((err) => logErr("save queued delivery", err));
           logInfo("session.forward.queued", { messageId: msg.messageId, key: short(key), depth: queued.depth });
           if (isCurrentScope(targetScope)) {
-            await safeSendText(targetChatId, interrupting
+            await safeSendText(targetChatId, queueNote ?? (interrupting
               ? "打断没有生效，已排队，本轮结束后发送。"
-              : `已排队（第 ${queued.depth} 条），本轮结束后发送。发 /queue 可查看。`);
+              : `已排队（第 ${queued.depth} 条），本轮结束后发送。发 /queue 可查看。`));
           }
           return;
         }
@@ -1336,9 +1395,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       // 忙闲以本进程看到的快照和发送为准：那也是“轮次结束”能对上的依据。上一条还在发送中也算忙。
       const busy = liveReplies.isBusy(targetScope) || !claimedSend;
       const behavior = state.sendBehavior;
-      const interrupting = busy && behavior === "interrupt";
+      // 另一条消息还在发送（包括它自己的 interrupt 等待）时，这条不再并发第二次打断，按忙进队列。
+      const interrupting = busy && behavior === "interrupt" && claimedSend;
       let result: SendResult | null = null;
-      let queueInstead = busy && behavior === "queue";
+      let queueInstead = busy && (behavior === "queue" || (behavior === "interrupt" && !claimedSend));
       if (interrupting) {
         // 不用 CLI 的 --interrupt：它先写文本、回车，最后才写 Ctrl-C，会把新消息一起打断，
         // 还绕过 agent_prompt_blocked 检查。Esc 没送到也无妨：下面的核对通不过就不会发。
@@ -1870,6 +1930,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
     const key = targetKey(target);
     // 有消息正在发送时不关：它可能落在关闭之后，把会话重新拉起来。关闭期间也占住发送位，队列不会出队。
+    // 发往它的直发、steer、interrupt 由 closingChats 拦下（见 routeText）。
     if (sending.has(key)) {
       await safeSendText(chatId, "这个 Chat 还有一条消息没发完，请稍后再发 /close。");
       return;
@@ -2179,6 +2240,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (startupState !== "pending" || closed || !orca.isReady()) return;
     startupState = "running";
     const binding = state.binding;
+    /** 启动核对读到的 Chat 忙闲：交给 live-replies 当初始状态，第一次轮询之前也按它算。 */
+    let chatInitial: { working: boolean; actionable: string[] } | null = null;
     try {
       if (binding?.target) {
         const target = binding.target;
@@ -2212,6 +2275,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
               return;
             }
             if (view === null) await loseBinding("上次绑定的 Chat 会话已不在", target);
+            else chatInitial = { working: view.working, actionable: view.actionablePromptIds };
           }
         } else {
           let fresh: TerminalSummary | null = null;
@@ -2243,10 +2307,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       return;
     }
     startupState = "done";
-    liveReplies.bind(currentScope());
-    // 上次进程留下的队列：绑定目标现在不忙的推进一次；其余靠每个成功轮询的 pumpQueue。
+    liveReplies.bind(currentScope(), chatInitial ?? undefined);
     const scope = currentScope();
-    if (scope) flushQueue(scopeKey(scope));
+    // 上次进程留下的队列：只在绑定目标确认空闲时推进一次；忙的等轮次收尾，
+    // 没核对过忙闲的 Chat（接口不可用）和其余情况靠每个成功轮询的 pumpQueue。
+    if (scope && !(scope.target.kind === "chat" && chatInitial === null) && !liveReplies.isBusy(scope)) {
+      flushQueue(scopeKey(scope));
+    }
   }
 
   async function close(): Promise<void> {

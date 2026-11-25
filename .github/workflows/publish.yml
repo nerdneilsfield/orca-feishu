@@ -11,7 +11,9 @@
 #      id-token permission.
 #
 # To release: set "version" in package.json, commit, then push a tag "v<version>"
-# (the tag must match the package version, or this workflow fails).
+# (the tag must match the package version, or this workflow fails). A prerelease version,
+# one that contains "-" such as 0.5.0-rc.1, is published under the `next` dist-tag; every
+# other version gets the default `latest`.
 name: publish
 
 on:
@@ -45,6 +47,12 @@ jobs:
             echo "tag v$tag does not match package.json version $pkg" >&2
             exit 1
           fi
-      - run: npm publish --provenance --access public
+      # typecheck, test and build already ran in the steps above. --ignore-scripts keeps `npm publish`
+      # from running prepublishOnly again (it repeats all three). That script stays in package.json
+      # as the guard for a manual `npm publish` from a checkout.
+      - name: Publish (prerelease versions under the `next` dist-tag)
+        run: |
+          tag="$(node -p "require('./package.json').version.includes('-') ? 'next' : 'latest'")"
+          npm publish --provenance --access public --ignore-scripts --tag "$tag"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

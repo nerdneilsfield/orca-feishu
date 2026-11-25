@@ -101,8 +101,8 @@ const cardActionSchema = z.discriminatedUnion("action", [
     worktreeId: z.string().min(1),
     sessionId: z.string().min(1),
   }),
-  // Chat 卡的 token 是进程内生成的 16 位十六进制；选项序号是小整数。
-  z.object({ action: z.literal("chat_option"), o: z.number().int().min(0).max(64), t: z.string().regex(/^[0-9a-f]{16}$/) }),
+  // Chat 卡的 token 是进程内生成的 16 位十六进制；同一张卡上的按钮靠各自的 token 区分。
+  z.object({ action: z.literal("chat_option"), t: z.string().regex(/^[0-9a-f]{16}$/) }),
   z.object({ action: z.literal("chat_cancel"), t: z.string().regex(/^[0-9a-f]{16}$/) }),
 ]);
 

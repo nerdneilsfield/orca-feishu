@@ -9,6 +9,7 @@ import type {
   ChatResult,
   ChatSummary,
   ChatTurnView,
+  FeishuCard,
   FeishuPort,
   LiveReplies,
   OrcaPort,
@@ -88,28 +89,39 @@ interface ChatBranch {
   turn: ChatTurn | null;
   /** 本进程发出、还没被观察到的发送的时间；null 表示没有。 */
   sentAt: number | null;
-  /** 发送前那一轮的 turnId 基线（当时还没回合时为 null）。 */
-  sentBaseline: string | null;
-  /** 发送后 still 没观察到 working、turnId 也没变的周期数。 */
+  /**
+   * 发送前那一轮的 turnId 基线（当时还没回合时为 null）。
+   * undefined：发送早于绑定后的第一次读取，基线还不知道，由那次读取补上，不能当成“没有回合”。
+   */
+  sentBaseline: string | null | undefined;
+  /** 发送后仍没观察到 working、turnId 也没变的周期数。 */
   unobserved: number;
   /** 已经收尾过的 turnId：每个只收尾一次。 */
   ended: Set<string>;
-  /** 最近一次读到的回合视图（一轮结束时用它找上一轮的正文）。 */
+  /** 最近一次读到的回合视图（一轮结束时用它找上一轮的正文）；null 表示绑定后还没读过。 */
   lastView: ChatTurnView | null;
+  /** 绑定后第一次读到时正在跑的那一轮：它没变就不算新回合，结束了才算状态变化。 */
+  baselineTurnId: string | null;
   working: boolean;
   actionable: string[];
+  /** 上一轮 pollChat 还没结束（读回合、读请求、发卡都算）。 */
+  reading: boolean;
 }
 
 /** 一张审批/提问卡。按钮的 token 只在这个进程里有意义。 */
 interface ChatOption { token: string; label: string; optionId: string; questionId: string | null }
 interface ChatRequestCard {
+  /** 这张卡属于哪个会话：点击时以它为准，并且必须仍是当前绑定的会话。 */
   sessionId: string;
   itemId: string;
   revision: number;
-  kind: "approval" | "question";
+  /** unreadable：本程序显示不了的请求，只提示去 Orca 处理。 */
+  kind: "approval" | "question" | "unreadable";
   /** 建卡在途时为 null。 */
   messageId: string | null;
   state: "open" | "settled" | "expired";
+  /** 已处理或已作废的说明，写进卡片；建卡途中被作废的，建完照它补写。 */
+  note: string | null;
   title: string;
   toolName: string;
   description: string;
@@ -578,17 +590,20 @@ export function createLiveReplies(deps: {
   /** 一个待处理请求 → 一张卡的记录（含每个选项的短 token）。 */
   function requestCardOf(request: ChatRequest, title: string, sessionId: string): ChatRequestCard {
     const base = {
-      sessionId, itemId: request.itemId, revision: request.revision, messageId: null, state: "open" as const,
+      sessionId, itemId: request.itemId, revision: request.kind === "unreadable" ? 0 : request.revision,
+      messageId: null, state: "open" as const, note: null as string | null,
       title, toolName: "", description: "", detail: "", question: "", options: [] as ChatOption[], hint: null as string | null,
     };
+    if (request.kind === "unreadable") return { ...base, kind: "unreadable" };
     if (request.kind === "approval") {
       return {
         ...base, kind: "approval", toolName: request.toolName, description: request.description, detail: request.detail,
         options: request.options.map((o) => ({ token: newToken(), label: o.label, optionId: o.id, questionId: null })),
       };
     }
-    const single = request.questions.length === 1 && request.questions[0]!.multiSelect === false;
     const q = request.questions[0];
+    // 只有一个问题、单选、并且有选项才给按钮；没有选项的是自由文本提问，只能到 Orca 里回答。
+    const single = request.questions.length === 1 && q!.multiSelect === false && q!.options.length > 0;
     return {
       ...base, kind: "question",
       question: single && q ? q.question : request.questions.map((item) => item.question).join("\n"),
@@ -597,31 +612,55 @@ export function createLiveReplies(deps: {
     };
   }
 
-  function renderRequestCard(card: ChatRequestCard, note: string | null): ReturnType<CardBuilders["chatApproval"]> {
+  /** 卡片当前的样式：开着的带按钮，已处理或已作废的只剩说明。 */
+  function renderRequestCard(card: ChatRequestCard): FeishuCard {
     const buttons = card.state === "open" ? card.options.map((o) => ({ label: o.label, token: o.token })) : [];
+    if (card.kind === "unreadable") return cards.chatUnreadable({ title: card.title, note: card.note });
     return card.kind === "approval"
-      ? cards.chatApproval({ title: card.title, toolName: card.toolName, description: card.description, detail: card.detail, buttons, note })
-      : cards.chatQuestion({ title: card.title, question: card.question, buttons, note, hint: card.hint });
+      ? cards.chatApproval({ title: card.title, toolName: card.toolName, description: card.description, detail: card.detail, buttons, note: card.note })
+      : cards.chatQuestion({ title: card.title, question: card.question, buttons, note: card.note, hint: card.hint });
   }
 
+  /**
+   * 为一个请求发卡。发卡期间绑定切走了，或者这张卡已经被作废、处理：
+   * 刚发出去的卡立刻写成过期，它的 token 不留在当前的映射里。
+   */
   async function sendRequestCard(branch: ChatBranch, request: ChatRequest): Promise<void> {
     const s = scope;
-    if (!s) return;
+    const v = version;
+    if (!s || chat !== branch || !valid(v)) return;
     const card = requestCardOf(request, chatTitle(branch), branch.sessionId);
     chatRequests.set(card.itemId, card);
+    let messageId: string | WriteTimeout;
     try {
-      card.messageId = await feishu.sendCard(s.chatId, renderRequestCard(card, null));
+      // 封顶：这一步在 pollChat 里等着，飞书卡住时不能让之后的读取都被挡住。
+      messageId = await bounded(feishu.sendCard(s.chatId, renderRequestCard(card)));
     } catch (err) {
-      // 建卡失败：删掉记录，下一个周期按新卡重试（token 也会重发）。
-      chatRequests.delete(card.itemId);
+      if (chatRequests.get(card.itemId) === card) chatRequests.delete(card.itemId);
       logError("live.chat.request.failed", err, { itemId: idHint(card.itemId) });
+      return;
     }
+    if (messageId instanceof WriteTimeout) {
+      // 不知道卡建没建成：删掉记录（token 随之作废），下一个周期重新发。
+      if (chatRequests.get(card.itemId) === card) chatRequests.delete(card.itemId);
+      logError("live.chat.request.failed", messageId, { itemId: idHint(card.itemId) });
+      return;
+    }
+    card.messageId = messageId;
+    if (!valid(v) || chat !== branch || chatRequests.get(card.itemId) !== card) {
+      // 绑定切走了（这张卡在切换时已被作废并清出表）：它的 token 不登记，刚发出去的卡立刻作废。
+      card.state = "expired";
+      card.note ??= "会话已切换。";
+      await writeRequestCard(card);
+      return;
+    }
+    if (card.state !== "open") await writeRequestCard(card);
   }
 
-  async function writeRequestCard(card: ChatRequestCard, note: string | null): Promise<void> {
+  async function writeRequestCard(card: ChatRequestCard): Promise<void> {
     if (card.messageId === null) return;
     try {
-      await bounded(feishu.updateCard(card.messageId, renderRequestCard(card, note)));
+      await bounded(feishu.updateCard(card.messageId, renderRequestCard(card)));
     } catch (err) {
       logError("live.chat.request.update.failed", err, { messageId: card.messageId });
     }
@@ -631,7 +670,8 @@ export function createLiveReplies(deps: {
   function expireRequestCard(card: ChatRequestCard, note: string): void {
     if (card.state !== "open") return;
     card.state = "expired";
-    void writeRequestCard(card, note);
+    card.note = note;
+    void writeRequestCard(card);
   }
 
   function expireChatRequests(note: string): void {
@@ -656,13 +696,16 @@ export function createLiveReplies(deps: {
       if (card.state !== "open") continue;
       const request = current.get(card.itemId);
       if (!request) expireRequestCard(card, "这个请求已经在别处处理了。");
-      else if (request.revision !== card.revision) expireRequestCard(card, "请求已更新，请看最新的卡。");
+      else if (request.kind !== "unreadable" && request.revision !== card.revision) expireRequestCard(card, "请求已更新，请看最新的卡。");
     }
     for (const request of requests) {
+      // 读完列表、发完一张卡之后绑定可能已经切走：旧会话的循环不能再往当前映射里写。
+      if (!valid(v) || chat !== branch) return;
       const existing = chatRequests.get(request.itemId);
-      if (existing?.state === "settled") continue;
-      if (existing?.state === "open" && existing.revision === request.revision) continue;
-      if (existing?.state === "expired" && existing.revision === request.revision) continue;
+      // 看不懂的请求同一个 itemId 只提醒一次，不随 revision 换卡。
+      if (existing && (request.kind === "unreadable" || existing.kind === "unreadable")) continue;
+      // 发过、且（已处理，或者还是同一个 revision）的不再发。
+      if (existing && request.kind !== "unreadable" && (existing.state === "settled" || existing.revision === request.revision)) continue;
       await sendRequestCard(branch, request);
     }
   }
@@ -674,32 +717,34 @@ export function createLiveReplies(deps: {
     if (unavailable) return unavailable;
     let found: { card: ChatRequestCard; option: ChatOption } | null = null;
     for (const card of chatRequests.values()) {
+      // 这张卡属于哪个会话以登记为准：不是当前绑定的会话，它就已经作废。
+      if (card.sessionId !== branch.sessionId) continue;
       const option = card.options.find((o) => o.token === token);
       if (option) { found = { card, option }; break; }
     }
     if (!found || found.card.state !== "open") return toast("warning", "卡片已过期，请看最新的卡");
     const { card, option } = found;
-    // 复检通过、写之前再确认一次绑定。
-    if (!isCurrentChat(s)) return toast("info", "这个会话已不是当前绑定");
     let result: ChatResult;
     try {
       result = card.kind === "approval"
-        ? await orca.respondApproval(branch.sessionId, card.itemId, card.revision, option.optionId)
-        : await orca.respondQuestion(branch.sessionId, card.itemId, card.revision, option.questionId ?? "", option.optionId);
+        ? await orca.respondApproval(card.sessionId, card.itemId, card.revision, option.optionId)
+        : await orca.respondQuestion(card.sessionId, card.itemId, card.revision, option.questionId ?? "", option.optionId);
     } catch (err) {
       logError("live.chat.request.respond.failed", err, { itemId: idHint(card.itemId) });
       return toast("error", "发送失败，请稍后重试");
     }
     if (!isCurrentChat(s) || chat !== branch) return toast("info", "这个会话已不是当前绑定");
     if (result.ok) {
-      card.state = "settled";
       const note = card.kind === "approval" ? (/deny/i.test(option.optionId) ? "已拒绝" : "已允许") : `已回答：${option.label}`;
-      await writeRequestCard(card, note);
+      card.state = "settled";
+      card.note = note;
+      await writeRequestCard(card);
       return toast("success", note);
     }
     if (result.reason === "resolved") {
       card.state = "settled";
-      await writeRequestCard(card, "这个请求已经处理过了。");
+      card.note = "这个请求已经处理过了。";
+      await writeRequestCard(card);
       return toast("info", "这个请求已经处理过了");
     }
     if (result.reason === "stale") return toast("warning", "请求已更新，请看最新的卡");
@@ -713,7 +758,6 @@ export function createLiveReplies(deps: {
     if (closed || !branch || !isCurrentChat(s)) return toast("info", "这个会话已不是当前绑定");
     const t = branch.turn;
     if (!t || t.sealed || chatCancelToken !== token) return toast("info", "这一轮已经结束了");
-    if (!isCurrentChat(s)) return toast("info", "这个会话已不是当前绑定");
     const unavailable = chatUnavailable();
     if (unavailable) return unavailable;
     let result: ChatResult & { cancelled?: boolean };
@@ -739,82 +783,107 @@ export function createLiveReplies(deps: {
     if (!branch || !s || s.target.kind !== "chat") return;
     // 不可用时不做任何判定（读不到不等于会话不在），绑定保留。
     if (orca.chatAvailabilityCached() !== "available") return;
+    // 上一轮还没结束（读回合、读请求、发卡都算）就跳过这一次：晚回来的旧结果不会盖住新的一帧，
+    // 也不会把还在的请求当成“已在别处处理”。与终端读画面的 reading 锁一致。
+    if (branch.reading) return;
+    branch.reading = true;
     const v = version;
-    let view: ChatTurnView | null;
     try {
-      view = await orca.readChatTurn(branch.sessionId);
-    } catch (err) {
-      logError("live.chat.read.failed", err, { sessionId: idHint(branch.sessionId) });
-      return;
-    }
-    if (!valid(v) || chat !== branch) return;
-    if (view === null) {
-      // recordMissing：会话已经不在，交给 session 解绑。
-      logInfo("live.chat.gone", { sessionId: idHint(branch.sessionId) });
-      expireChatRequests("Chat 会话已不在。");
-      deps.onChatGone(s);
-      return;
-    }
-    const previousView = branch.lastView;
-    branch.lastView = view;
-    branch.working = view.working;
-    branch.actionable = view.actionablePromptIds;
-
-    // 已发出、未观察到：看到 working 或 turnId 与基线不同就算观察到了。
-    if (branch.sentAt !== null) {
+      let view: ChatTurnView | null;
+      try {
+        view = await orca.readChatTurn(branch.sessionId);
+      } catch (err) {
+        logError("live.chat.read.failed", err, { sessionId: idHint(branch.sessionId) });
+        return;
+      }
+      if (!valid(v) || chat !== branch) return;
+      if (view === null) {
+        // recordMissing：会话已经不在，交给 session 解绑。
+        logInfo("live.chat.gone", { sessionId: idHint(branch.sessionId) });
+        expireChatRequests("Chat 会话已不在。");
+        deps.onChatGone(s);
+        return;
+      }
+      const previousView = branch.lastView;
       const turnId = view.turn?.turnId ?? null;
-      if (view.working || turnId !== branch.sentBaseline) {
-        branch.sentAt = null;
-        branch.unobserved = 0;
-      } else if (++branch.unobserved >= UNOBSERVED_POLLS) {
-        logInfo("live.chat.unobserved", { sessionId: idHint(branch.sessionId) });
-        branch.sentAt = null;
-        branch.unobserved = 0;
-      }
-    }
+      const running = view.turn?.state === "running";
+      // 这条消息发出之后才看到的“在处理”（working 或回合在跑）：就是这条消息的回合。
+      const afterSend = branch.sentAt !== null && (view.working || running);
+      branch.working = view.working;
+      branch.actionable = view.actionablePromptIds;
 
-    const turnId = view.turn?.turnId ?? null;
-    if (branch.turn) {
-      const tracked = branch.turn;
-      if (turnId === tracked.turnId) {
-        if (view.turn && view.turn.state !== "running") {
-          branch.ended.add(tracked.turnId);
-          finishChatTurn(branch, tracked, view);
-          branch.turn = null;
-        } else {
-          // 同一回合：刷新助手文本与工具。
-          tracked.view = chatReplyView(branch, view, tracked.startedAt, chatPhase(view));
-          paint(tracked);
+      // 已发出、未观察到：看到 working，或 turnId 与发送前的基线不同，就算观察到了。
+      if (branch.sentAt !== null) {
+        if (branch.sentBaseline === undefined) {
+          // 基线还不知道（发送早于绑定后的第一次读取）：这一次读到的就是基线。
+          if (afterSend) branch.sentAt = null;
+          branch.sentBaseline = turnId;
+          branch.unobserved = 0;
+        } else if (view.working || turnId !== branch.sentBaseline) {
+          branch.sentAt = null;
+          branch.unobserved = 0;
+        } else if (++branch.unobserved >= UNOBSERVED_POLLS) {
+          logInfo("live.chat.unobserved", { sessionId: idHint(branch.sessionId) });
+          branch.sentAt = null;
+          branch.unobserved = 0;
         }
-      } else if (turnId === null && !view.working) {
-        // /clear：封口为“会话已清空”，不发完成提醒，不推进队列。
-        tracked.sealed = true;
-        tracked.pending = null;
-        branch.turn = null;
-        chatCancelToken = null;
-        void writeFinalCard(s, tracked, {
-          title: chatTitle(branch), phase: PHASE.ENDED, reason: "会话已清空", updatedAt: now(), startedAt: tracked.startedAt,
-          text: "", incomplete: false, tool: null, tools: [], screen: null,
-        }, null);
-      } else {
-        // 两次轮询之间旧回合已经结束：用上一帧的 items 找它的正文。
-        branch.ended.add(tracked.turnId);
-        finishChatTurn(branch, tracked, previousView);
-        branch.turn = null;
       }
-    }
-    if (!branch.turn && view.turn && !branch.ended.has(view.turn.turnId)) {
-      if (view.turn.state === "running") startChatTurn(branch, view);
-      // 两次轮询之间整轮跑完了：直接出一张已完成卡 + 提醒。
-      else {
-        branch.ended.add(view.turn.turnId);
-        finishChatTurn(branch, null, view);
-      }
-    }
 
-    // 审批与提问：有提示、或者还有开着的卡时才读一次完整列表。
-    if (view.actionablePromptIds.length > 0 || [...chatRequests.values()].some((card) => card.state === "open")) {
-      await reconcileChatRequests(branch, v);
+      branch.lastView = view;
+      const first = previousView === null;
+      // 第一次读取里已经结束的回合是绑定前的事：不再收尾、不提醒。
+      if (first && turnId !== null && !running) branch.ended.add(turnId);
+      if (first && !afterSend) {
+        // 绑定后的第一次读取只作基线：当时正在跑的那一轮不变就不算新回合，结束了才算状态变化。
+        branch.baselineTurnId = running ? turnId : null;
+      } else {
+        if (branch.turn) {
+          const tracked = branch.turn;
+          if (turnId === tracked.turnId) {
+            if (view.turn && view.turn.state !== "running") {
+              branch.ended.add(tracked.turnId);
+              finishChatTurn(branch, tracked, view);
+              branch.turn = null;
+            } else {
+              // 同一回合：刷新助手文本与工具。
+              tracked.view = chatReplyView(branch, view, tracked.startedAt, chatPhase(view));
+              paint(tracked);
+            }
+          } else if (turnId === null && !view.working) {
+            // /clear：封口为“会话已清空”，不发完成提醒，不推进队列。
+            tracked.sealed = true;
+            tracked.pending = null;
+            branch.turn = null;
+            chatCancelToken = null;
+            void writeFinalCard(s, tracked, {
+              title: chatTitle(branch), phase: PHASE.ENDED, reason: "会话已清空", updatedAt: now(), startedAt: tracked.startedAt,
+              text: "", incomplete: false, tool: null, tools: [], screen: null,
+            }, null);
+          } else {
+            // 两次轮询之间旧回合已经结束：用上一帧的 items 找它的正文。
+            branch.ended.add(tracked.turnId);
+            finishChatTurn(branch, tracked, previousView);
+            branch.turn = null;
+          }
+        }
+        if (!branch.turn && view.turn && !branch.ended.has(view.turn.turnId)) {
+          if (view.turn.state === "running") {
+            // 绑定时就在跑的那一轮没开过卡：还在跑不开，等它结束。
+            if (view.turn.turnId !== branch.baselineTurnId) startChatTurn(branch, view);
+          } else {
+            // 两次轮询之间整轮跑完了：直接出一张已完成卡 + 提醒。
+            branch.ended.add(view.turn.turnId);
+            finishChatTurn(branch, null, view);
+          }
+        }
+      }
+
+      // 审批与提问：有提示、或者还有开着的卡时才读一次完整列表。
+      if (view.actionablePromptIds.length > 0 || [...chatRequests.values()].some((card) => card.state === "open")) {
+        await reconcileChatRequests(branch, v);
+      }
+    } finally {
+      branch.reading = false;
     }
   }
 
@@ -868,7 +937,7 @@ export function createLiveReplies(deps: {
 
   // ---- 对外 ----
 
-  function bind(next: BindingScope | null): void {
+  function bind(next: BindingScope | null, initial?: { working: boolean; actionable: string[] }): void {
     expireAttention();
     ++version;
     cancelTimer();
@@ -892,7 +961,9 @@ export function createLiveReplies(deps: {
     if (next.target.kind === "chat") {
       chat = {
         sessionId: next.target.sessionId, worktreeId: next.target.worktreeId, turn: null,
-        sentAt: null, sentBaseline: null, unobserved: 0, ended: new Set(), lastView: null, working: false, actionable: [],
+        sentAt: null, sentBaseline: null, unobserved: 0, ended: new Set(), lastView: null, baselineTurnId: null,
+        // 启动核对已经读到的忙闲：第一次轮询之前也按它算。
+        working: initial?.working ?? false, actionable: initial?.actionable ?? [], reading: false,
       };
       return;
     }
@@ -922,7 +993,8 @@ export function createLiveReplies(deps: {
       if (s.target.kind === "chat") {
         if (!chat) return;
         chat.sentAt = now();
-        chat.sentBaseline = chat.lastView?.turn?.turnId ?? null;
+        // 发送前那一轮：还没读过（基线未知）就是 undefined，不能当成“没有回合”。
+        chat.sentBaseline = chat.lastView === null ? undefined : chat.lastView.turn?.turnId ?? null;
         chat.unobserved = 0;
         return;
       }
@@ -1041,7 +1113,10 @@ export function createLiveReplies(deps: {
 
     chatTurnId(s) {
       if (closed || !s || s.target.kind !== "chat" || !chat || !isCurrentChat(s)) return null;
-      return chat.turn && !chat.turn.sealed ? chat.turn.turnId : null;
+      if (chat.turn && !chat.turn.sealed) return chat.turn.turnId;
+      // 绑定时就在跑、按规则没开回复卡的那一轮也是当前回合：忙时 interrupt 要有可取消的对象。
+      const latest = chat.lastView?.turn;
+      return latest && latest.turnId === chat.baselineTurnId && latest.state === "running" ? latest.turnId : null;
     },
 
     respondChatRequest,

@@ -177,6 +177,8 @@ systemctl --user restart orca-feishu.service
 
 Without systemd, stop the foreground process and run `orca-feishu` again.
 
+Prerelease versions, those with a `-` in the version such as `0.5.0-rc.1`, are published under the `next` tag and are not installed by the command above. To try one, use `npm install -g @nerdneilsfield/orca-feishu@next`.
+
 Older versions used `FEISHU_*`, `STATE_FILE` and `ORCA_CLI`. These are no longer read. When you upgrade, rename the variables in your environment file: `ORCA_FEISHU_APP_ID`, `ORCA_FEISHU_APP_SECRET`, `ORCA_FEISHU_OWNER_OPEN_ID`, `ORCA_FEISHU_DOMAIN`, `ORCA_FEISHU_STATE_FILE`, `ORCA_FEISHU_ORCA_CLI`. The default state file path did not change, so if you never set `STATE_FILE`, leave it alone.
 
 The state file carries a version number. When orca-feishu reads a version 2 file, it migrates it to version 3: the existing binding is recognized as a terminal binding, and the queue and everything else stay as they were. A version 1 file cannot be migrated, and the process exits with `state file is corrupt`; see [Troubleshooting](./troubleshooting.md#the-process-exits-right-after-starting).

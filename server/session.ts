@@ -453,9 +453,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     notice(ctx, chatId, view.text ? `${reminder}\n${view.text}` : reminder);
   }
 
-  /** 把一条要写的内容记到它自己的回合上（同一回合只留最新一条，finalize 只可能有一次）。 */
+  /**
+   * 把一条要写的内容记到它自己的回合上（同一回合只留最新一条）。已有收尾信息时不能被
+   * 普通写入覆盖：建卡超时后的重试会用最新内容再写一次，若把 finalize 冲掉，正文与完成
+   * 提醒就丢了（finalize 只可能有一次，新的调用没带 finalize 就沿用已有的）。
+   */
   function queuePending(turn: TurnCard, view: ReplyView, finalize?: { reminder: string; view: ReplyView; chatId: string }): void {
-    writer.pending.set(turn, { turn, view, ...(finalize ? { finalize } : {}) });
+    const keepFinalize = finalize ?? writer.pending.get(turn)?.finalize;
+    writer.pending.set(turn, { turn, view, ...(keepFinalize ? { finalize: keepFinalize } : {}) });
     scheduleCardDue();
   }
 
@@ -676,6 +681,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const bound = state.bound!;
     const target = bound.target;
     if (target.kind !== "terminal") return;
+    // 新回合开始前，先把上一回合还挂着的收尾兜底收掉：现在读到的是这一新回合的画面，
+    // 不能贴进上一回合的卡。上一回合以“不完整”收尾，完成提醒照发——它的收尾等待只属于它，
+    // 后续回合的开始与结束都不该把它冲掉或换成别的画面。
+    const waiting = bound.finalWait;
+    if (waiting) {
+      bound.finalWait = null;
+      finalizeTerminalTurn(ctx, waiting.row, waiting.turn, { text: "", incomplete: true });
+    }
     const startedAt = row.stateStartedAt ?? now();
     bound.turn = {
       turnId: null, cancelToken: "", messageId: null, sealed: false, creationFailed: false,
@@ -2445,7 +2458,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     dispatchRuleEffects(ctx, adoption.effects);
     const bound = state.bound!;
     // 切换核对带回了终端行：装上视图并开始跟进（working 开卡、提示开需要处理卡）。
-    if (probe.terminal && bound.target.kind === "terminal") adoptTerminalView(ctx, bound, probe.terminal);
+    if (probe.terminal && bound.target.kind === "terminal") await adoptTerminalView(ctx, bound, probe.terminal);
     if (rec?.cardMessageId && rec.epoch !== undefined && rec.epoch === sessionCardEpoch) {
       const card = probe.terminal && bound.target.kind === "terminal"
         ? cards.current({ terminal: probe.terminal, workspace: workspaceOf(bound.target) })
@@ -2497,7 +2510,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       await loseBinding(ctx, "上次绑定的终端已不在（Orca 可能重启过）");
       return;
     }
-    adoptTerminalView(ctx, bound, row);
+    await adoptTerminalView(ctx, bound, row);
     if (bound.target.kind === "terminal" && row.handle && row.handle !== bound.target.handle) {
       bound.target = { kind: "terminal", worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: row.handle };
       syncBinding(bound.target);
@@ -2507,10 +2520,34 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   /**
+   * 采纳一个终端为当前绑定前：它若已经没有 agent 行（agent 退出、只剩 shell），它上面遗留的
+   * 排队消息是给 agent 的，不能当命令写进 shell。丢弃、落盘并逐条列出（含在途记录）。
+   *
+   * 走到这里的原因：本进程停机/切走期间 agent 退出，首份快照就是基线，没有“agent 消失”
+   * 事件可清队列；上一轮又放开了“普通 shell 照常出队”。之后在这个 shell 上新排的消息
+   * 按普通 shell 的出队规则正常发送（不再经过这里）。
+   */
+  async function dropMessagesForExitedAgent(ctx: StepContext<EffectLabel>, bound: NonNullable<SessionState["bound"]>): Promise<void> {
+    const key = targetKey(bound.target);
+    const queued = state.queue[key] ?? [];
+    const inFlight = state.inFlight[key];
+    if (queued.length === 0 && inFlight === undefined) return;
+    delete state.queue[key];
+    delete state.inFlight[key];
+    const ops = state.ops.get(key);
+    if (ops) ops.retryNoticedFor = null;
+    const ok = await ctx.save();
+    if (ok) markSaved(state); else markSaveRetry(state);
+    const all = inFlight !== undefined ? [...queued, inFlight] : queued;
+    notice(ctx, state.chatId, `终端里的 agent 已退出，这些排队消息没有发出：${all.map((m) => headLine(m.text)).join("｜")}`);
+  }
+
+  /**
    * 终端视图装上（启动核对、切换采纳）：绑定到一个还在轮次里的终端时开始跟进——
    * working 开回复卡、waiting/blocked 开需要处理卡；done 只装视图（等变化事件）。
    */
-  function adoptTerminalView(ctx: StepContext<EffectLabel>, bound: NonNullable<SessionState["bound"]>, row: TerminalSummary): void {
+  async function adoptTerminalView(ctx: StepContext<EffectLabel>, bound: NonNullable<SessionState["bound"]>, row: TerminalSummary): Promise<void> {
+    if (row.agent === null) await dropMessagesForExitedAgent(ctx, bound);
     bound.view = { kind: "terminal", row };
     if (row.lastAssistantMessage) bound.lastMessage = row.lastAssistantMessage;
     if (row.state === "working") {

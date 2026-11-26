@@ -421,3 +421,21 @@ R2 删掉的旧测试里有一批验证的是用户可见行为，读代码看�
 ### 冒烟（第二轮）
 
 本轮 `~/.orca/cli/bin/orca-ide status --json` 返回 `ok: true`（orcad 可用），按约定不启动/重启 Orca，跑了真实冒烟（脚本 `/tmp/orca-feishu-chat/r2fix2-smoke/smoke.ts`，未进仓库）：真 `createOrcaPort` + 真 `createSession` + 真文件状态存储 + 真 host shell，假飞书；在测试 worktree `/tmp/orca-feishu-spike/repo` 里新开终端、自动绑定、`/status`、`/shell echo …`、`/close`，7 项全 PASS，收尾后该 worktree 的 `liveTerminalCount` 为 0。
+
+## 代码审阅处理（第三轮）
+
+两位外部审阅者（GPT-6.2、Gemini 4）复审 `18b9926` 后提出的 3 项（均为阻断，第 1 项是安全）。逐条修法与测试如下，规则同前：先在公开入口按事件顺序写会失败的测试（已验证修复前 6 条新测试全红、修复后全绿）；涉重启/落盘的断言查 `drive.lastSnapshot()`。
+
+1. 【阻断｜安全】排队消息被当成 shell 命令执行。场景：agent 忙时消息入队并落盘 → 本进程停机 → 停机期间 agent 退出、终端只剩 shell → 重启。首份快照就是基线，没有“agent 消失”事件可清队列，上一轮又放开了“普通 shell 照常出队”，于是给 agent 的自然语言被带回车写进 shell。切走期间 agent 退出、再切回来同理。
+   - 修法：新增 `dropMessagesForExitedAgent`，在**采纳一个终端为当前绑定**的那一步（`adoptTerminalView`，被启动核对 `doneStartup` 与切换核对 `doneSwitch` 调用，后者覆盖启动 agent/新开终端后的绑定）执行：该终端没有 agent 行而它的持久队列或在途记录非空时，丢弃、落盘，并逐条列出“终端里的 agent 已退出，这些排队消息没有发出：……”。`adoptTerminalView` 相应改为 async，两处调用 `await`。之后在这个 shell 上新排的消息仍按普通 shell 的出队规则正常发送。
+   - 测试：「重启：绑定的终端只剩 shell、遗留队列非空 → 不当命令发出，丢弃并落盘说明」（修复前：`orca.sends` 收到那两条，且没落盘丢弃）；「切走再切回：期间 agent 退出，切回时丢弃遗留队列；之后在这个 shell 连发两条仍都发出」。
+2. 【阻断】终端回合收尾与后续回合交错（`session.ts` 的 `startTerminalTurn`/`endTerminalTurn` 一带）。场景一：A 结束但正文未回填，进入收尾等待；B 在 A 的兜底读取发起前就开始并结束，B 的结束清掉了 A 的等待，A 没有完成提醒。场景二：B 仍在运行时才发起 A 的兜底读取，把 B 的画面贴进 A 的完成卡。
+   - 修法：A 的收尾等待只属于 A。`startTerminalTurn` 在创建新回合之前，若还挂着上一回合的 `finalWait`，就地把它以“不完整”收尾（`text: ""`、`incomplete: true`，正文请看卡片说明/`/history`）并发出完成提醒，再开始新回合；后续回合的开始与结束因此都不会把 A 的等待冲掉或替换成 B 的画面。上一轮“读取发起后才开始的新回合不影响 A 用读到的画面收尾”的性质不变（那时 `finalWait` 已归零、读取已在途）。
+   - 测试：「A 结束未回填进入收尾等待后 B 紧接着开始并结束：A 的完成提醒不丢」（修复前提醒数为 0）；「B 仍在运行时 A 的兜底读取不发起：A 的卡不会被贴进 B 的画面」（修复前 A 的卡被写上 B 的画面）。
+3. 【阻断】建卡超时后重试覆盖收尾信息（`queuePending` 与 `doneCard` 的 reply 分支）。场景：A 的建卡请求挂满超时，期间 A 已结束、终态与完成提醒进入待写；超时返回后的重试用普通写入覆盖了同一回合的待写记录，丢掉了 finalize（完成提醒，重试失败时连正文一起丢）。
+   - 修法：`queuePending` 不再让普通写入覆盖同一回合已有的收尾信息：新的调用没带 `finalize` 时沿用该回合待写记录里的 `finalize`。重试仍走 `stepCardDue`，带 `finalize` 的记录在建卡成功时发完成提醒、失败时按“建卡失败”把正文并进文字提醒。
+   - 测试：「建卡超时的重试保留收尾信息：正文（卡片）与完成提醒都不丢」；「建卡超时的重试最终也失败：正文并进文字提醒发出」（用 `sendCard` 第一次返回 undefined 等价于写卡链超时放行，第二次返回真实 id 或抛错）。
+
+### 验证（第三轮）
+
+`npm run typecheck` 通过；`npm test` 连跑 3 次均 13 文件 / 410 通过（R2-FIX2 的 404 + 第三轮 6）；`npm run build` 通过。`void ctx.save`、`.then(() => true` 仍为零；所有 `claimSlot(` 的返回值都检查。真实冒烟复跑 `/tmp/orca-feishu-smoke-full/smoke.ts` 16 项全 PASS（只在测试 worktree 里操作，结束时 `agent list` 与该 worktree 的 `terminal list` 均空，未动其他 workspace/终端/Chat，未重启或停止 orcad，未打印 authToken）。

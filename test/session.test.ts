@@ -2538,3 +2538,155 @@ describe("R2-FIX2：回复卡写协调器、迟到结果与 shell 轮询", () =>
     await t.drive.close();
   });
 });
+
+// ───────── 代码审阅第三轮（R2-FIX3）─────────
+
+describe("R2-FIX3：shell 遗留队列、收尾等待与建卡重试", () => {
+  beforeEach(() => { counter = 0; });
+
+  const reminders = (t: T): number => t.feishu.lines().filter((l) => l.includes("· 已完成")).length;
+
+  it("重启：绑定的终端只剩 shell、遗留队列非空 → 不当命令发出，丢弃并落盘说明", async () => {
+    const t = await makeSession({
+      persisted: boundPersisted(TERM_TARGET, { [PANE]: [
+        { id: "q1", text: "给 agent 的第一件", at: 1 },
+        { id: "q2", text: "给 agent 的第二件", at: 2 },
+      ] }),
+    });
+    // 停机期间 agent 退出：首份快照就是只剩 shell 的基线，没有“agent 消失”事件可清队列。
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, agent: null, state: null, stateStartedAt: null, sessionId: null })])];
+    await t.drive.startup();
+    expect(t.orca.sends).toEqual([]);
+    expect(t.feishu.lines().join("\n")).toContain("终端里的 agent 已退出，这些排队消息没有发出：给 agent 的第一件｜给 agent 的第二件");
+    expect(t.drive.persisted.queue[PANE]).toBeUndefined();
+    expect(t.drive.lastSnapshot()?.queue[PANE]).toBeUndefined();
+    await t.drive.close();
+  });
+
+  it("切走再切回：期间 agent 退出，切回时丢弃遗留队列；之后在这个 shell 连发两条仍都发出", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET, { [PANE]: [{ id: "q1", text: "遗留的一条", at: 1 }] }) });
+    // A 在跑：遗留队列留在原位（不因空闲被出队发送）。
+    const aRow = terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 });
+    const bRow = terminal({ paneKey: "tab-b:leaf-b", handle: "term_b" });
+    t.orca.workspaces = [workspace([aRow, bRow])];
+    t.orca.terminals.set(WORKTREE, [aRow, bRow]);
+    await driveStartupAndTick(t);
+    // 切到 B：A 的遗留队列保留。
+    await t.drive.card({ action: "switch_terminal", worktreeId: WORKTREE, paneKey: "tab-b:leaf-b" });
+    expect(t.drive.persisted.queue[PANE]?.map((m) => m.text)).toEqual(["遗留的一条"]);
+    // 期间 A 的 agent 退出：只剩 shell。
+    const aShell = terminal({ paneKey: PANE, agent: null, state: null, stateStartedAt: null, sessionId: null });
+    t.orca.workspaces = [workspace([aShell, bRow])];
+    t.orca.terminals.set(WORKTREE, [aShell, bRow]);
+    // 切回 A：采纳时丢弃遗留队列并逐条说明。
+    await t.drive.card({ action: "switch_terminal", worktreeId: WORKTREE, paneKey: PANE });
+    expect(t.orca.sends).toEqual([]);
+    expect(t.feishu.lines().join("\n")).toContain("终端里的 agent 已退出，这些排队消息没有发出：遗留的一条");
+    expect(t.drive.persisted.queue[PANE]).toBeUndefined();
+    // 之后在这个 shell 上连发两条：第一条在途时第二条入队，随后都发出。
+    let release!: () => void;
+    t.orca.sendGate = new Promise<void>((resolve) => { release = resolve; });
+    t.drive.post("echo one");
+    await t.drive.flush();
+    void t.drive.post("echo two");
+    await t.drive.flush();
+    expect(t.drive.persisted.queue[PANE]?.map((m) => m.text)).toEqual(["echo two"]);
+    release();
+    await t.drive.flush();
+    expect(t.orca.sends.map((s) => s.text)).toEqual(["echo one", "echo two"]);
+    expect(t.drive.persisted.queue[PANE]).toBeUndefined();
+    await t.drive.close();
+  });
+
+  it("A 结束未回填进入收尾等待后 B 紧接着开始并结束：A 的完成提醒不丢", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })])];
+    await t.drive.startup(); // A 的回复卡
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0, lastAssistantMessage: null }));
+    await t.drive.flush(); // A 结束但没有正文回填 → 收尾等待
+    t.orca.setRow(terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 + 1000 }));
+    await t.drive.flush(); // B 紧接着开始（在 A 的兜底读取发起之前）
+    expect(reminders(t)).toBe(1); // A 以“不完整”收尾，提醒已发
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 1000, lastAssistantMessage: "B 的答案" }));
+    await t.drive.flush(); // B 结束：它自己的收尾与提醒
+    expect(reminders(t)).toBe(2);
+    await t.drive.close();
+  });
+
+  it("B 仍在运行时 A 的兜底读取不发起：A 的卡不会被贴进 B 的画面", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })])];
+    await t.drive.startup(); // A 的回复卡
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0, lastAssistantMessage: null }));
+    await t.drive.flush(); // A 进入收尾等待
+    t.orca.screen = ["B 正在跑的画面"];
+    t.orca.setRow(terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 + 1000 }));
+    await t.drive.flush(); // B 开始，且仍在运行
+    // 推进若干成功周期：A 的兜底读取若发起，会读到 B 的画面。
+    await t.drive.tick();
+    await t.drive.tick();
+    await t.drive.tick();
+    t.drive.advance(1500);
+    await sleep(20);
+    await t.drive.flush();
+    const aCard = t.feishu.cards[0]!.messageId;
+    expect(t.feishu.updates.filter((u) => u.messageId === aCard).every((u) => !JSON.stringify(u.card).includes("B 正在跑的画面"))).toBe(true);
+    expect(reminders(t)).toBe(1);
+    await t.drive.close();
+  });
+
+  it("建卡超时的重试保留收尾信息：正文（卡片）与完成提醒都不丢", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })])];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const realSendCard = t.feishu.port.sendCard.bind(t.feishu.port);
+    let calls = 0;
+    t.feishu.port.sendCard = async (chatId, card) => {
+      calls += 1;
+      // 第一次等价于写卡链超时放行：结果 ok、messageId 未知。第二次是重试。
+      if (calls === 1) { await gate; return undefined as unknown as string; }
+      return realSendCard(chatId, card);
+    };
+    t.session.postStartup();
+    await t.drive.flush();
+    expect(t.feishu.cards).toHaveLength(0); // 建卡在途
+    // A 结束（有正文）：终态与完成提醒积压在 pending（建卡仍在途）。
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0, lastAssistantMessage: "最终答案" }));
+    await t.drive.flush();
+    release(); // “超时”返回：重试不得用普通写入覆盖收尾信息
+    await t.drive.flush();
+    t.drive.advance(1500);
+    await sleep(20);
+    await t.drive.flush();
+    expect(t.feishu.lines().some((l) => l.includes("· 已完成"))).toBe(true);
+    expect(t.feishu.cards.some((c) => JSON.stringify(c.card).includes("最终答案"))).toBe(true);
+    await t.drive.close();
+  });
+
+  it("建卡超时的重试最终也失败：正文并进文字提醒发出", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })])];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    t.feishu.port.sendCard = async () => {
+      calls += 1;
+      if (calls === 1) { await gate; return undefined as unknown as string; }
+      throw new Error("card API down");
+    };
+    t.session.postStartup();
+    await t.drive.flush();
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0, lastAssistantMessage: "最终答案" }));
+    await t.drive.flush();
+    release();
+    await t.drive.flush();
+    t.drive.advance(1500);
+    await sleep(20);
+    await t.drive.flush();
+    const text = t.feishu.lines().join("\n");
+    expect(text).toContain("· 已完成");
+    expect(text).toContain("最终答案");
+    await t.drive.close();
+  });
+});

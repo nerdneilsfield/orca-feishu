@@ -93,6 +93,8 @@ export class FakeOrca implements OrcaPort {
   sendResults: SendResult[] = [];
   keyResults: SendResult[] = [];
   screen: string[] = [];
+  /** 设置后 readScreen 先等它：用来把一次读画面按在“在途”。 */
+  screenGate: Promise<void> | null = null;
   transcript: TranscriptEntry[] | Error = [];
   screenCalls = 0;
   transcriptCalls = 0;
@@ -160,7 +162,11 @@ export class FakeOrca implements OrcaPort {
     for (const handler of this.tickHandlers) handler(tick);
   }
 
-  async start(): Promise<void> {}
+  async start(): Promise<void> {
+    // 真实适配层在 start() 里跑第一次轮询，结果通过 onTick 投递（即使没有变化）。
+    // 替身照样投一次：覆盖“第一个 tick 早于 startup 进入执行器”的装配顺序。
+    this.emit();
+  }
   isReady(): boolean {
     return this.ready;
   }
@@ -201,6 +207,7 @@ export class FakeOrca implements OrcaPort {
   }
   async readScreen(_handle: string, maxLines: number): Promise<string[]> {
     this.screenCalls++;
+    if (this.screenGate) await this.screenGate;
     return this.screen.slice(-maxLines);
   }
   async readTranscript(_sessionId: string, limit: number): Promise<TranscriptEntry[]> {

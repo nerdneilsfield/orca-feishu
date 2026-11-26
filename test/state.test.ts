@@ -22,7 +22,6 @@ import {
   opsOf,
   planTerminalSend,
   placeQueued,
-  pushPendingKey,
   releaseSlot,
   reopenOnSnapshot,
   reopenTarget,
@@ -100,7 +99,7 @@ function keyPress(key: PendingKey["key"], generation = 1): PendingKey {
   return { key, state: "waiting", stateStartedAt: 100, generation, reply: () => {}, ref: { worktreeId: "w1", paneKey: TERM_KEY, handle: "term_1" } };
 }
 const sendLabel = (target: Target, generation = 1) =>
-  ({ kind: "send", generation, target, runtimeId: "rt-1" }) as const;
+  ({ kind: "send", generation, target }) as const;
 const textsOf = (effects: Array<{ kind: string; text?: string }>): string[] =>
   effects.filter((e) => e.kind === "sendText").map((e) => (e as { text: string }).text);
 
@@ -200,7 +199,7 @@ describe("发送方式决策", () => {
     for (const behavior of ["queue", "steer", "interrupt"] as const) {
       expect(decideSend(s, behavior)).toEqual({ kind: "reject", reason: "switching" });
     }
-    const applied = applySendDecision(s, { decision: decideSend(s, "queue"), message: msg("m1"), opId: "op-1", runtimeId: null });
+    const applied = applySendDecision(s, { decision: decideSend(s, "queue"), message: msg("m1"), opId: "op-1" });
     expect(textsOf(applied.effects)).toEqual(["切换中：此消息未发送，请切换后重发。"]);
     expect(s.queue[CHAT_KEY]).toBeUndefined();
   });
@@ -211,13 +210,13 @@ describe("发送方式决策", () => {
     opsOf(s1, CHAT_KEY).closing = "op-c";
     for (const behavior of ["queue", "steer", "interrupt"] as const) {
       expect(decideSend(s1, behavior)).toEqual({ kind: "reject", reason: "closing" });
-      const applied = applySendDecision(s1, { decision: decideSend(s1, behavior), message: msg("m1"), opId: "op-1", runtimeId: null });
+      const applied = applySendDecision(s1, { decision: decideSend(s1, behavior), message: msg("m1"), opId: "op-1" });
       expect(textsOf(applied.effects)).toEqual(["这个 Chat 正在关闭，消息未发送。"]);
     }
     const term = boundOf(termTarget(), termRow("done"));
     const s2 = stateOf(term);
     opsOf(s2, TERM_KEY).closing = "op-c";
-    const applied = applySendDecision(s2, { decision: decideSend(s2, "queue"), message: msg("m1"), opId: "op-1", runtimeId: null });
+    const applied = applySendDecision(s2, { decision: decideSend(s2, "queue"), message: msg("m1"), opId: "op-1" });
     expect(textsOf(applied.effects)).toEqual(["这个终端正在关闭，消息未发送。"]);
     expect(s2.queue[TERM_KEY]).toBeUndefined();
   });
@@ -232,12 +231,12 @@ describe("发送方式决策", () => {
   it("steer 在打断等待中不直发；interrupt 已在等待中只入队、不再发起第二次取消", () => {
     const bound = boundOf(chatTarget(), runningChat("t1"));
     const s = stateOf(bound);
-    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "先打断"), opId: "op-1", runtimeId: "rt" });
+    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "先打断"), opId: "op-1" });
     expect(decideSend(s, "steer")).toEqual({ kind: "queue", hint: null });
     expect(decideSend(s, "interrupt")).toEqual({ kind: "queue", hint: "interrupt-ineffective" });
     // 第二条打断消息排在队首那条打断消息的后面、普通消息之前；没有第二个 cancelChat。
     placeQueued(s, CHAT_KEY, msg("n1"), "tail");
-    const second = applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m2", "也打断"), opId: "op-2", runtimeId: "rt" });
+    const second = applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m2", "也打断"), opId: "op-2" });
     expect(s.queue[CHAT_KEY]!.map((m) => m.id)).toEqual(["m1", "m2", "n1"]);
     expect(textsOf(second.effects)).toEqual(["打断没有生效，已排队，本轮结束后发送。"]);
     expect(second.effects.every((e) => e.kind !== "cancelChat")).toBe(true);
@@ -247,15 +246,15 @@ describe("发送方式决策", () => {
     const bound = boundOf(chatTarget(), chatView());
     const s = stateOf(bound);
     // 第一条直发，占写槽。
-    const first = applySendDecision(s, { decision: decideSend(s, "steer"), message: msg("m1"), opId: "op-1", runtimeId: "rt" });
+    const first = applySendDecision(s, { decision: decideSend(s, "steer"), message: msg("m1"), opId: "op-1" });
     expect(first.effects[0]!.kind).toBe("sendChat");
     expect(opsOf(s, CHAT_KEY).writeSlot).toBe("op-1");
     // 第二条：写槽被占，按普通消息入队。
-    const second = applySendDecision(s, { decision: decideSend(s, "steer"), message: msg("m2"), opId: "op-2", runtimeId: "rt" });
+    const second = applySendDecision(s, { decision: decideSend(s, "steer"), message: msg("m2"), opId: "op-2" });
     expect(second.queued).toEqual({ depth: 1 });
     expect(textsOf(second.effects)).toEqual(["已排队（第 1 条），本轮结束后发送。发 /queue 可查看。"]);
     // /close：写槽被占，当场拒绝、不排队等待。
-    const close = startClose(s, { target: chatTarget(), opId: "op-3", runtimeId: "rt" });
+    const close = startClose(s, { target: chatTarget(), opId: "op-3" });
     if (close.ok) throw new Error("expected busy");
     expect(close.reason).toBe("busy");
     expect(textsOf(close.effects)).toEqual(["正在发送，稍后再关"]);
@@ -265,7 +264,7 @@ describe("发送方式决策", () => {
   it("interrupt 受理：消息放到队首、占写槽、记下消息 id、取消请求带受理时 pin 的 turnId", () => {
     const bound = boundOf(chatTarget(), runningChat("t1"));
     const s = stateOf(bound);
-    const applied = applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断这条"), opId: "op-1", runtimeId: "rt" });
+    const applied = applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断这条"), opId: "op-1" });
     expect(s.queue[CHAT_KEY]).toEqual([{ id: "m1", text: "打断这条", at: 1000 }]);
     expect(applied.effects[0]!.kind).toBe("cancelChat");
     expect(applied.effects[0]).toMatchObject({ turnId: "t1", sessionId: "s1" });
@@ -275,7 +274,7 @@ describe("发送方式决策", () => {
 
   it("打断消息的放置：新的排在内存里记下的那条打断消息后面；找不到 id 时放队首", () => {
     const s = stateOf(boundOf(chatTarget(), runningChat("t1")));
-    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("i1", "打断一"), opId: "op-1", runtimeId: "rt" });
+    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("i1", "打断一"), opId: "op-1" });
     placeQueued(s, CHAT_KEY, msg("n1"), "tail");
     // 队首已有打断消息 i1：新的打断消息按记下的 id 找位置，排在它后面、普通消息之前。
     const queued = placeQueued(s, CHAT_KEY, msg("i2", "打断二"), { after: "i1" });
@@ -294,10 +293,10 @@ describe("发送方式决策", () => {
     expect(decision.kind).toBe("send"); // 空闲但要直发——构造忙一点的状态更有代表性：
     const busy = stateOf(boundOf(chatTarget(), runningChat("t1")));
     for (let i = 0; i < QUEUE_LIMIT_PER_TERMINAL; i++) placeQueued(busy, CHAT_KEY, msg(`f${i}`), "tail");
-    const applied = applySendDecision(busy, { decision: decideSend(busy, "queue"), message: msg("m-new"), opId: "op-1", runtimeId: null });
+    const applied = applySendDecision(busy, { decision: decideSend(busy, "queue"), message: msg("m-new"), opId: "op-1" });
     expect(applied.queued).toBeNull();
     expect(textsOf(applied.effects)).toEqual([`队列已满（上限 ${QUEUE_LIMIT_PER_TERMINAL} 条），本条未加入。先发 /queue 查看或清空。`]);
-    const interrupted = applySendDecision(busy, { decision: decideSend(busy, "interrupt"), message: msg("m-new"), opId: "op-2", runtimeId: null });
+    const interrupted = applySendDecision(busy, { decision: decideSend(busy, "interrupt"), message: msg("m-new"), opId: "op-2" });
     expect(interrupted.effects).toHaveLength(1); // 只有满队列的提示，没有 cancelChat
     expect(busy.bound!.interrupt).toBeNull();
   });
@@ -305,9 +304,9 @@ describe("发送方式决策", () => {
   it("Chat 直发：占写槽、设 sent（基线为发送前那一轮）、登记 sendChat", () => {
     const bound = boundOf(chatTarget(), chatView({ turn: { turnId: "t0", state: "done" } }));
     const s = stateOf(bound);
-    const applied = applySendDecision(s, { decision: decideSend(s, "queue"), message: msg("m1", "hi"), opId: "op-1", runtimeId: "rt" });
+    const applied = applySendDecision(s, { decision: decideSend(s, "queue"), message: msg("m1", "hi"), opId: "op-1" });
     expect(applied.effects).toEqual([{
-      kind: "sendChat", opId: "op-1", label: { kind: "send", generation: 1, target: chatTarget(), runtimeId: "rt" },
+      kind: "sendChat", opId: "op-1", label: { kind: "send", generation: 1, target: chatTarget() },
       sessionId: "s1", text: "hi",
     }]);
     expect(s.bound!.sent).toEqual({ opId: "op-1", baseline: { kind: "chat", turnId: "t0" }, polls: 0 });
@@ -316,7 +315,7 @@ describe("发送方式决策", () => {
   it("终端直发拆两步：先核对（从登记起占写槽，核对期间终端忙），不直接登记发送", () => {
     const bound = boundOf(termTarget(), termRow("done"));
     const s = stateOf(bound);
-    const applied = applySendDecision(s, { decision: decideSend(s, "queue"), message: msg("m1", "hi"), opId: "op-1", runtimeId: null });
+    const applied = applySendDecision(s, { decision: decideSend(s, "queue"), message: msg("m1", "hi"), opId: "op-1" });
     expect(applied.effects).toHaveLength(1);
     expect(applied.effects[0]!.kind).toBe("verifyTerminal");
     expect(opsOf(s, TERM_KEY).writeSlot).toBe("op-1");
@@ -397,7 +396,7 @@ describe("推进队列", () => {
 
   it("/queue clear：清空排队消息，同时清掉打断等待", () => {
     const s = stateOf(boundOf(chatTarget(), runningChat("t1")));
-    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断这条"), opId: "op-1", runtimeId: "rt" });
+    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断这条"), opId: "op-1" });
     placeQueued(s, CHAT_KEY, msg("n1"), "tail");
     const dropped = clearQueue(s, CHAT_KEY);
     expect(dropped.map((m) => m.id)).toEqual(["m1", "n1"]);
@@ -546,28 +545,28 @@ describe("关闭", () => {
     const s = stateOf(boundOf(chatTarget(), chatView()));
     // 先占住写槽再关：
     opsOf(s, CHAT_KEY).writeSlot = "op-w";
-    const busy = startClose(s, { target: chatTarget(), opId: "op-c", runtimeId: "rt" });
+    const busy = startClose(s, { target: chatTarget(), opId: "op-c" });
     if (busy.ok) throw new Error("expected busy");
     expect(busy.reason).toBe("busy");
     expect(textsOf(busy.effects)).toEqual(["正在发送，稍后再关"]);
     opsOf(s, CHAT_KEY).writeSlot = null;
-    const accepted = startClose(s, { target: chatTarget(), opId: "op-c", runtimeId: "rt" });
+    const accepted = startClose(s, { target: chatTarget(), opId: "op-c" });
     expect(accepted.ok).toBe(true);
     expect(opsOf(s, CHAT_KEY).closing).toBe("op-c");
     expect(opsOf(s, CHAT_KEY).writeSlot).toBe("op-c");
     expect(accepted.effects).toEqual([{
-      kind: "closeChat", opId: "op-c", label: { kind: "close", target: chatTarget(), runtimeId: "rt" }, sessionId: "s1",
+      kind: "closeChat", opId: "op-c", label: { kind: "close", target: chatTarget() }, sessionId: "s1",
     }]);
     // 终端的关闭走 closeTerminal。
     const t = stateOf(boundOf(termTarget(), termRow("done")));
-    const termClose = startClose(t, { target: termTarget(), opId: "op-t", runtimeId: null });
+    const termClose = startClose(t, { target: termTarget(), opId: "op-t" });
     expect(termClose.effects[0]!.kind).toBe("closeTerminal");
   });
 
   it("Chat 接口不可用时不受理关闭，回复固定文案", () => {
     const s = stateOf(boundOf(chatTarget(), chatView()));
     s.availability = "unreachable";
-    const refused = startClose(s, { target: chatTarget(), opId: "op-c", runtimeId: "rt" });
+    const refused = startClose(s, { target: chatTarget(), opId: "op-c" });
     if (refused.ok) throw new Error("expected unavailable");
     expect(refused.reason).toBe("unavailable");
     expect(textsOf(refused.effects)).toEqual([`没能关闭这个 Chat：${CHAT_UNAVAILABLE_TEXT.unreachable}。绑定保留。`]);
@@ -576,7 +575,7 @@ describe("关闭", () => {
   it("切换核对进行中拒绝 /close，文案与「切换中」的拒发一致", () => {
     const s = stateOf(boundOf(chatTarget(), chatView()));
     s.switching = { target: chatTarget("s2"), opId: "op-sw" };
-    const refused = startClose(s, { target: chatTarget(), opId: "op-c", runtimeId: "rt" });
+    const refused = startClose(s, { target: chatTarget(), opId: "op-c" });
     if (refused.ok) throw new Error("expected switching");
     expect(refused.reason).toBe("switching");
     expect(textsOf(refused.effects)).toEqual(["切换中，请稍后再关闭。"]);
@@ -588,7 +587,7 @@ describe("关闭", () => {
     placeQueued(s, CHAT_KEY, msg("m1", "第一条"), "tail");
     placeQueued(s, CHAT_KEY, msg("m2", "第二条"), "tail");
     s.inFlight[CHAT_KEY] = msg("m0", "在途那条");
-    const { effects, mustPersist } = settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget(), runtimeId: "rt" }, result: { ok: true } });
+    const { effects, mustPersist } = settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget() }, result: { ok: true } });
     expect(mustPersist).toBe(true); // 步骤据此写盘；失败时 markSaveRetry 置位、每个成功 tick 重试
     expect(s.queue[CHAT_KEY]).toBeUndefined();
     expect(s.inFlight[CHAT_KEY]).toBeUndefined();
@@ -603,7 +602,7 @@ describe("关闭", () => {
   it("not_found / gone 与成功同样按已关闭处理", () => {
     for (const reason of ["not_found", "gone"] as const) {
       const s = stateOf(boundOf(chatTarget(), chatView()));
-      const { effects, mustPersist } = settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget(), runtimeId: null }, result: { ok: false, reason } });
+      const { effects, mustPersist } = settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget() }, result: { ok: false, reason } });
       expect(mustPersist).toBe(true);
       expect(opsOf(s, CHAT_KEY).closed).toBe(true);
       expect(s.bound).toBeNull();
@@ -613,7 +612,7 @@ describe("关闭", () => {
 
   it("关闭期间已切到别的目标：只报告「没有改动它」，不动现在的绑定", () => {
     const s = stateOf(boundOf(chatTarget("s2"), chatView()));
-    const { effects, mustPersist } = settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget(), runtimeId: null }, result: { ok: true } });
+    const { effects, mustPersist } = settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget() }, result: { ok: true } });
     expect(mustPersist).toBe(true);
     expect(s.bound).not.toBeNull();
     expect(textsOf(effects)).toEqual(["已关闭当前 Chat；当前已绑定别的目标，没有改动它。"]);
@@ -622,7 +621,7 @@ describe("关闭", () => {
   it("结果不确定：丢弃队列并列出丢掉的消息、记「已关闭」、仍是当前绑定也解绑", () => {
     const s = stateOf(boundOf(chatTarget(), chatView()));
     placeQueued(s, CHAT_KEY, msg("m1", "第一条"), "tail");
-    const { effects, mustPersist } = settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget(), runtimeId: null }, result: { ok: false, reason: "unknown" } });
+    const { effects, mustPersist } = settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget() }, result: { ok: false, reason: "unknown" } });
     expect(mustPersist).toBe(true);
     expect(s.queue[CHAT_KEY]).toBeUndefined();
     expect(opsOf(s, CHAT_KEY).closed).toBe(true);
@@ -633,7 +632,7 @@ describe("关闭", () => {
 
   it("关键落盘失败的按 tick 重试：markSaveRetry 置位、markSaved 清掉", () => {
     const s = stateOf(boundOf(chatTarget(), chatView()));
-    settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget(), runtimeId: null }, result: { ok: true } });
+    settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget() }, result: { ok: true } });
     markSaveRetry(s); // 步骤写盘失败时置位：内存已照常生效（不再出队、不再发送）
     expect(s.pendingSaveRetry).toBe(true);
     expect(canAdvance(stateOf(null))).toEqual({ ok: false, reason: "unbound" }); // 解绑后无从推进
@@ -648,9 +647,9 @@ describe("关闭", () => {
       { ok: false as const, reason: "failed" as const, detail: "boom" },
     ]) {
       const s = stateOf(boundOf(chatTarget(), chatView()));
-      startClose(s, { target: chatTarget(), opId: "op-c", runtimeId: null });
+      startClose(s, { target: chatTarget(), opId: "op-c" });
       placeQueued(s, CHAT_KEY, msg("m1"), "tail");
-      const { effects, mustPersist } = settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget(), runtimeId: null }, result });
+      const { effects, mustPersist } = settleClose(s, { opId: "op-c", label: { kind: "close", target: chatTarget() }, result });
       expect(mustPersist).toBe(false);
       expect(opsOf(s, CHAT_KEY).closing).toBeNull();
       expect(opsOf(s, CHAT_KEY).writeSlot).toBeNull();
@@ -663,7 +662,7 @@ describe("关闭", () => {
   it("在 A 上 /close、期间切到 B：A 的写槽与关闭状态保留；结果回来丢 A 的队列，不动 B", () => {
     const s = stateOf(boundOf(chatTarget(), chatView()));
     placeQueued(s, CHAT_KEY, msg("m-a"), "tail");
-    const accepted = startClose(s, { target: chatTarget(), opId: "op-close", runtimeId: "rt" });
+    const accepted = startClose(s, { target: chatTarget(), opId: "op-close" });
     expect(accepted.ok).toBe(true);
     // 期间切到 B。
     expect(startSwitch(s, { target: chatTarget("s2"), opId: "op-sw" })).toEqual({ ok: true });
@@ -675,7 +674,7 @@ describe("关闭", () => {
     expect(opsA.writeSlot).toBe("op-close");
     // B 有自己的队列，不受影响。
     placeQueued(s, CHAT2_KEY, msg("m-b"), "tail");
-    const { effects } = settleClose(s, { opId: "op-close", label: { kind: "close", target: chatTarget(), runtimeId: "rt" }, result: { ok: true } });
+    const { effects } = settleClose(s, { opId: "op-close", label: { kind: "close", target: chatTarget() }, result: { ok: true } });
     expect(s.queue[CHAT_KEY]).toBeUndefined();
     expect(opsA.closed).toBe(true);
     expect(s.queue[CHAT2_KEY]!.map((m) => m.id)).toEqual(["m-b"]);
@@ -778,7 +777,7 @@ describe("切换核对", () => {
     loadBoundView(s, chatTarget()); // view unknown：启动核对完成前
     const decision = decideSend(s, "queue");
     expect(decision).toEqual({ kind: "queue", hint: "reading" });
-    const applied = applySendDecision(s, { decision, message: msg("m1"), opId: "op-1", runtimeId: null });
+    const applied = applySendDecision(s, { decision, message: msg("m1"), opId: "op-1" });
     expect(textsOf(applied.effects)).toEqual(["正在读取会话状态，消息已排队，读取完成后本轮结束后发送。"]);
   });
 });
@@ -808,7 +807,7 @@ describe("终端发送两步（核对 → 发送）", () => {
     expect(opsOf(s, TERM_KEY).writeSlot).toBe("op-verify");
     expect(isBusy(s, bound)).toBe(true); // 不再出队、不并发手发、/close 被拒
     expect(bound.sent).toBeNull(); // 核对触发的轮询看到 done→done 不会当成结束
-    const close = startClose(s, { target: termTarget(), opId: "op-c", runtimeId: null });
+    const close = startClose(s, { target: termTarget(), opId: "op-c" });
     expect(close.ok).toBe(false);
   });
 
@@ -823,7 +822,7 @@ describe("终端发送两步（核对 → 发送）", () => {
     expect(s.bound!.sent).toBeNull(); // sent 由步骤在写盘成功、即将派发 send 时设置
     expect(ready.effect).toEqual({
       kind: "sendTerminal", opId: "op-verify",
-      label: { kind: "send", generation: 1, target: termTarget(), runtimeId: null },
+      label: { kind: "send", generation: 1, target: termTarget() },
       ref: { worktreeId: "w1", paneKey: TERM_KEY, handle: "term_1" },
       text: "排队消息",
     });
@@ -934,9 +933,9 @@ describe("终端发送两步（核对 → 发送）", () => {
 describe("终端按键 FIFO", () => {
   it("连按 ↓ ↓ Enter：写槽空闲时逐个取出，一次只发一个键；核对占写槽，期间终端忙", () => {
     const s = stateOf(boundOf(termTarget(), termRow("waiting")));
-    pushPendingKey(s, TERM_KEY, keyPress("down"));
-    pushPendingKey(s, TERM_KEY, keyPress("down"));
-    pushPendingKey(s, TERM_KEY, keyPress("enter"));
+    opsOf(s, TERM_KEY).pendingKeys.push(keyPress("down"));
+    opsOf(s, TERM_KEY).pendingKeys.push(keyPress("down"));
+    opsOf(s, TERM_KEY).pendingKeys.push(keyPress("enter"));
     const keys: string[] = [];
     for (const op of ["op-k1", "op-k2", "op-k3"]) {
       const taken = takePendingKey(s, TERM_KEY, op);
@@ -955,8 +954,8 @@ describe("终端按键 FIFO", () => {
 
   it("桌面已处理提示 A 并弹出 B：比对不一致不发、释放写槽，并作废剩余同提示的按键", () => {
     const s = stateOf(boundOf(termTarget(), termRow("waiting")));
-    pushPendingKey(s, TERM_KEY, keyPress("down"));
-    pushPendingKey(s, TERM_KEY, keyPress("enter")); // 同一个提示上连按的第二个键
+    opsOf(s, TERM_KEY).pendingKeys.push(keyPress("down"));
+    opsOf(s, TERM_KEY).pendingKeys.push(keyPress("enter")); // 同一个提示上连按的第二个键
     const taken = takePendingKey(s, TERM_KEY, "op-k1");
     expect(taken!.pending.key).toBe("down");
     const check = checkPendingKey(s, {
@@ -972,7 +971,7 @@ describe("终端按键 FIFO", () => {
   it("绑定代次变了：不发这个键", () => {
     const s = stateOf(boundOf(termTarget(), termRow("waiting")));
     s.bound!.generation = 2;
-    pushPendingKey(s, TERM_KEY, keyPress("down", 1)); // 点击时还是代次 1
+    opsOf(s, TERM_KEY).pendingKeys.push(keyPress("down", 1)); // 点击时还是代次 1
     const taken = takePendingKey(s, TERM_KEY, "op-k1");
     const check = checkPendingKey(s, { key: TERM_KEY, opId: "op-k1", pending: taken!.pending, row: rawRow("waiting") });
     expect(check.action).toBe("drop");
@@ -981,7 +980,7 @@ describe("终端按键 FIFO", () => {
 
   it("写槽被占（发送/核对在途）：按键不取，留在 FIFO 等下一次", () => {
     const s = stateOf(boundOf(termTarget(), termRow("waiting")));
-    pushPendingKey(s, TERM_KEY, keyPress("down"));
+    opsOf(s, TERM_KEY).pendingKeys.push(keyPress("down"));
     opsOf(s, TERM_KEY).writeSlot = "op-other"; // 别的写操作在途
     expect(takePendingKey(s, TERM_KEY, "op-k1")).toBeNull();
     expect(opsOf(s, TERM_KEY).pendingKeys.map((p) => p.key)).toEqual(["down"]);
@@ -995,11 +994,11 @@ describe("打断收尾", () => {
     const bound = boundOf(chatTarget(), runningChat("t1"));
     const s = stateOf(bound);
     const opId = "op-int";
-    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断这条"), opId, runtimeId: "rt" });
+    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断这条"), opId });
     return { s, opId };
   }
   const settle = (s: SessionState, opId: string, result: Parameters<typeof settleCancel>[1]["result"]) =>
-    settleCancel(s, { key: CHAT_KEY, opId, label: { kind: "cancel", generation: 1, target: chatTarget(), turnId: "t1", runtimeId: "rt" }, result });
+    settleCancel(s, { key: CHAT_KEY, opId, label: { kind: "cancel", generation: 1, target: chatTarget(), turnId: "t1" }, result });
 
   it("取消受理：周期从取消效果结束后起计；3 个周期没见回合结束提示一次，消息一直在队首", () => {
     const { s, opId } = interruptingChat();
@@ -1038,7 +1037,7 @@ describe("打断收尾", () => {
   it("受理时是 A、执行时已切到 B：取消带的是 A 的 turnId，结果只结清，不取消 B", () => {
     const bound = boundOf(chatTarget(), runningChat("t1"));
     const s = stateOf(bound);
-    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断 A"), opId: "op-int", runtimeId: "rt" });
+    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断 A"), opId: "op-int" });
     // 取消在途时切到 B。
     s.generation = 1;
     const b = boundOf(chatTarget("s2"), chatView());
@@ -1046,7 +1045,7 @@ describe("打断收尾", () => {
     s.bound = b;
     const effects = settleCancel(s, {
       key: CHAT_KEY, opId: "op-int",
-      label: { kind: "cancel", generation: 1, target: chatTarget(), turnId: "t1", runtimeId: "rt" },
+      label: { kind: "cancel", generation: 1, target: chatTarget(), turnId: "t1" },
       result: { ok: true, cancelled: true },
     });
     expect(effects).toEqual([]); // 只结清：释放 A 的写槽
@@ -1069,12 +1068,12 @@ describe("打断收尾", () => {
   it("终端 Esc：送达则开始计周期；失败提示一次", () => {
     const bound = boundOf(termTarget(), termRow("working"));
     const s = stateOf(bound);
-    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断终端"), opId: "op-int", runtimeId: null });
+    applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断终端"), opId: "op-int" });
     expect(s.bound!.interrupt).toEqual({ turnId: null, polls: 0, cancelDone: false, messageId: "m1" });
-    const ok = settleEsc(s, { key: TERM_KEY, opId: "op-int", label: { kind: "cancel", generation: 1, target: termTarget(), turnId: null, runtimeId: null }, result: { ok: true } });
+    const ok = settleEsc(s, { key: TERM_KEY, opId: "op-int", label: { kind: "cancel", generation: 1, target: termTarget(), turnId: null }, result: { ok: true } });
     expect(ok).toEqual([]);
     expect(s.bound!.interrupt!.cancelDone).toBe(true);
-    const failed = settleEsc(s, { key: TERM_KEY, opId: "op-int", label: { kind: "cancel", generation: 1, target: termTarget(), turnId: null, runtimeId: null }, result: { ok: false, reason: "not_connected" } });
+    const failed = settleEsc(s, { key: TERM_KEY, opId: "op-int", label: { kind: "cancel", generation: 1, target: termTarget(), turnId: null }, result: { ok: false, reason: "not_connected" } });
     expect(textsOf(failed)).toEqual(["打断没有生效，已排队，本轮结束后发送。"]);
     expect(s.bound!.interrupt).toBeNull();
     expect(s.queue[TERM_KEY]!.map((m) => m.id)).toEqual(["m1"]);
@@ -1144,5 +1143,70 @@ describe("启动装填与基线", () => {
     expect(sendBaseline(boundOf(termTarget(), termRow("done", { stateStartedAt: 55, lastAssistantMessage: "hi" })))).toEqual({
       kind: "terminal", stateStartedAt: 55, lastMessage: "hi",
     });
+  });
+});
+
+// ───────── 代码审阅修复（R2-FIX）─────────
+
+describe("代码审阅修复：终端推进、steer 与按键作废", () => {
+  it("终端出队只在 done 时推进：waiting/blocked 不推进，done 才推进", () => {
+    const waiting = stateOf(boundOf(termTarget(), termRow("waiting")));
+    placeQueued(waiting, TERM_KEY, msg("m1"), "tail");
+    expect(canAdvance(waiting)).toEqual({ ok: false, reason: "busy" });
+    const blocked = stateOf(boundOf(termTarget(), termRow("blocked")));
+    placeQueued(blocked, TERM_KEY, msg("m1"), "tail");
+    expect(canAdvance(blocked)).toEqual({ ok: false, reason: "busy" });
+    const done = stateOf(boundOf(termTarget(), termRow("done")));
+    placeQueued(done, TERM_KEY, msg("m1"), "tail");
+    expect(canAdvance(done)).toEqual({ ok: true, key: TERM_KEY });
+  });
+
+  it("有在途记录时不出队（那条发送还没结清，不能再取一条把它顶掉）", () => {
+    const s = stateOf(boundOf(chatTarget(), chatView()));
+    placeQueued(s, CHAT_KEY, msg("m1"), "tail");
+    s.inFlight[CHAT_KEY] = msg("m0", "在途");
+    expect(canAdvance(s)).toEqual({ ok: false, reason: "busy" });
+  });
+
+  it("终端 steer 在 working 时核对也直发；普通手发核对看到 working 仍入队", () => {
+    const s = stateOf(boundOf(termTarget(), termRow("working")));
+    const requested = applySendDecision(s, { decision: { kind: "send" }, message: msg("m1", "插入"), opId: "op-v", steer: true });
+    expect(requested.effects[0]!.kind).toBe("verifyTerminal");
+    const ready = planTerminalSend(s, {
+      key: TERM_KEY, opId: "op-v",
+      label: { kind: "verify", generation: 1, target: termTarget(), hand: { id: "m1", text: "插入", at: 1, steer: true } },
+      row: rawRow("working"), error: false,
+    });
+    expect(ready.kind).toBe("ready");
+
+    const s2 = stateOf(boundOf(termTarget(), termRow("working")));
+    const busy = planTerminalSend(s2, {
+      key: TERM_KEY, opId: "op-v",
+      label: { kind: "verify", generation: 1, target: termTarget(), hand: { id: "m1", text: "普通", at: 1 } },
+      row: rawRow("working"), error: false,
+    });
+    expect(busy.kind).toBe("restored");
+    expect(s2.queue[TERM_KEY]!.map((m) => m.id)).toEqual(["m1"]);
+  });
+
+  it("普通 shell 终端（没有 agent 行）手发核对通过：可发送", () => {
+    const s = stateOf(boundOf(termTarget(), termRow("done")));
+    const ready = planTerminalSend(s, {
+      key: TERM_KEY, opId: "op-v",
+      label: { kind: "verify", generation: 1, target: termTarget(), hand: { id: "m1", text: "echo hi", at: 1 } },
+      row: rawRow("done", { agent: null, state: null, stateStartedAt: null }), error: false,
+    });
+    expect(ready.kind).toBe("ready");
+  });
+
+  it("按键比对不一致：返回被作废的剩余按键，调用方要给它们各回一个 toast", () => {
+    const s = stateOf(boundOf(termTarget(), termRow("waiting")));
+    opsOf(s, TERM_KEY).pendingKeys.push(keyPress("down"), keyPress("enter"));
+    opsOf(s, TERM_KEY).writeSlot = "op-k1";
+    const pending = opsOf(s, TERM_KEY).pendingKeys.shift()!;
+    const check = checkPendingKey(s, { key: TERM_KEY, opId: "op-k1", pending, row: rawRow("blocked", { stateStartedAt: 200 }) });
+    expect(check.action).toBe("drop");
+    expect(check.dropped.map((p) => p.key)).toEqual(["enter"]);
+    expect(opsOf(s, TERM_KEY).pendingKeys).toHaveLength(0);
   });
 });

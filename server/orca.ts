@@ -787,11 +787,13 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     async getTerminalFresh(ref) {
       // 核对要的就是“此刻”的状态：返回前等一次串行轮询完成（结果只投递，不触发同步处理）。
       await pollOnce();
+      // 轮询失败时不能拿旧快照当“此刻”：返回不可确认（抛错），由调用方按“核对不了”处置。
+      if (!pollOk) throw new Error("terminal state unconfirmable: Orca poll failed");
       const row = entries?.get(ref.paneKey);
       if (row && isTerminalSummary(row.summary)) return row.summary;
       // 快照里没有这个 paneKey：worktree 也不在快照里，说明它已经被删掉，终端一定不存在。
       // 这时不能去 terminal list（它对已删除的 worktree 会抛错），直接判定不存在。
-      if (pollOk && !workspaces.some((w) => w.id === ref.worktreeId)) return null;
+      if (!workspaces.some((w) => w.id === ref.worktreeId)) return null;
       const shell = (await fillHandles(ref.worktreeId)).find((t) => `${t.tabId}:${t.leafId}` === ref.paneKey);
       return shell ? shellSummary(ref.paneKey, shell.handle, shell.title) : null;
     },

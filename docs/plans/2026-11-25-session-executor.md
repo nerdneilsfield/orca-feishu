@@ -344,4 +344,54 @@ R2 删掉的旧测试里有一批验证的是用户可见行为，读代码看�
 
 - 普通 shell 终端（没有 agent 行）的手发被拒：核对把“有 agent 行”也要求在手发上，于是“新开终端 → 发命令”这条正常路径走不通。已改：手发（queue 直发、steer）只要求存在并刷新句柄；只有出队与打断（打断的消息也走出队）仍要求有 agent 行，没有时出队的消息报告未发送。设计正文原写“核对要求有 agent 行”过宽，已改；`test/state.test.ts` 里按它写的断言一并改正。
 
+## 代码审阅处理
+
+两位外部审阅者（GPT-6.2、Gemini 4）审 R1+R2（`4e5b466..16d79fb`）后提出的 20 项，逐条修法与测试如下。规则：先在公开入口按事件顺序写会失败的测试；“重启后”的断言检查 store 替身每次写盘的深拷贝快照（`drive.lastSnapshot()` / `drive.snapshots`），不看共享内存；`test/fake-orca.ts` 的 `start()` 现在像真实适配层一样在返回前投递一次 tick。
+
+### 一、违反执行器核心规则
+
+1. 写盘必须在步骤内 `await` 并如实使用结果。删掉全部 `void ctx.save()`（7 处）与 `.then(() => true, () => false)`（10 处）；`markSaved`/`markSaveRetry` 只在步骤内执行。`loseBinding`/`applyTerminalChange`/`handleShellCommand`/`handleQueueCommands`/`handleClose`/`doneCancel`/`doneReadTurn`/`doneRespond` 改成 async，调用处 `await`。`test/executor.test.ts` 的 `void ctx.save()` 也改成 `await`。
+2. `doneAdopt` 的 `void settleAndAdopt(...)` 改为 `await`，采纳效果照常派发（旧会话卡过期、选择卡更新）。测试：「A 发消息、核对在途时切到 B、A 的核对迟到：不写 B 的句柄；/close 关的是 B」。
+3. `doneShell` 的 `void reportShellJob(...)` 改为登记效果（`card` purpose `event`），不在步骤里直接发飞书。
+4. 所有 `claimSlot` 的返回值都检查；拿不到槽不派发（`beginSwitch` 撤回切换并回 toast，`stepStartup`/`doneProbe`/`doneAdopt`/`stepTick` 直接返回）。`doneStartup`、`doneProbe` 的标签带 `generation`，除目标外还比较绑定代次，旧代次结果只结清本操作。测试：「tick 先于 startup」「选择卡旧结果不覆盖新卡」。
+
+### 二、丢消息
+
+5. 出队发送的结果一律落盘：`doneSend` 先记 `hadInFlight`，结果结清后（在途删除、放回队首）与解绑、`deliveries` 一起写盘。测试：「出队发送的结果落盘：快照里在途清空、队列不再有它」（另有 `not_connected`、`unknown` 的既有用例）。
+6. 启动顺序选**“执行器在处理 `startup` 之前不做任何出队、不派发读取”**（不改装配顺序）：`stepTick` 与 `stepTail` 用 `startupDone` 闸住，tick 只更新快照与可用性。`stepStartup` 只清理**构造时快照**的遗留在途记录（`startupLeftovers`），本进程已派发的在途不被清。`canAdvance` 在该目标有在途记录时不出队。测试：「tick 先于 startup：startup 之前不出队、不派发读取」「本进程已派发的在途发送不会被 startup 当成上次进程的遗留清掉」。
+7. 终端出队只在 `done` 时推进（waiting/blocked 不推进）；终端 steer 在 `working` 时照常直发（`steer` 随核对标签走，核对看到 working 不重新入队）。测试（state）：「终端出队只在 done 时推进」「终端 steer 在 working 时核对也直发」。`canAdvance` 对“只剩普通 shell（agent 为 null）”放行到核对，好把“agent 已退出”的说明发给用户（既有「排队消息发给已退出 agent 的终端」据此仍绿）。
+
+### 三、发错目标、误操作、安全
+
+8. `doneVerify` 只在标签代次仍是当前绑定时写回句柄。测试见第 2 条同名用例。
+9. `getTerminalFresh` 在轮询失败时抛错（不再返回缓存行）；`doneKeyCheck` 的刷新失败按“不可确认”处理：不发键、作废剩余同提示按键、按连通性回“提示已变化，请看最新的卡”或未连接文案。测试：「发键前刷新轮询失败」。
+10. `stepCard` 去掉 `ensureBinding(chatId)`，在权限/来源校验之前加“只接受已绑定私聊的 chatId”的守卫；尚无绑定（从未私聊）时所有卡片动作拒绝。测试：「尚无绑定（从未私聊）时群聊点卡片」；既有「群聊里点被转发的短卡或选择卡」的第二条断言随之改为“无操作权限”。
+11. 切换写盘失败不再当作成功：`doneSwitch` 用 `ctx.save()` 的布尔值决定 `markSaved`/`markSaveRetry`，`stepTail` 在下个成功 tick 重试。测试：「切到 B 时写盘失败：之后成功 tick 重试写盘，落盘快照里是 B」。
+
+### 四、卡住与显示
+
+12. 普通 shell 终端发送后不设 `sent`（`doneVerify` 里 `row.agent === null` 跳过 `markSentAtDispatch`），第二条命令不会一直排队。测试：「新开 shell 连发两条命令」。
+13. 收尾/进展的画面读取带发起时的那张回复卡（`OpRecord.screenTurn`），结果回来时只用于同一张卡；开局新回合后旧结果丢弃。测试：「收尾的画面读取迟到」。
+14. `/shell` 轮询按任务去重（`shellPolling` 集合）：上一轮未返回不发下一轮，结果卡只发一次。测试：「/shell 轮询不重叠」。
+15. 按键 FIFO 被作废时（`checkPendingKey` 返回 `dropped`）、进程关闭时都回调剩余按键的 `reply`；`handleCardAction` 在关闭后立即回“服务已关闭”。测试：「提示变化：FIFO 中剩余的按键都被作废」「关闭时 FIFO 剩余按键与挂着的按键回调都回“服务已关闭”」。
+16. `doneProbe` 不再置 `state.connected`；连通只由 tick 的成功/失败决定。测试：「doneProbe 不把连通置真」。
+17. 回复卡统一走写协调器：建卡在途时后续写入积压（含 finalize），拿到 `messageId` 后由 `cardDue` 改走 `updateCard`，不再多发一张。需要处理卡建卡在途时被过期，`doneCard` 用发起时的卡对象补写过期（与请求卡一致）。测试：「回复卡建卡在途时回合结束…不再多发一张」「需要处理卡建卡在途时被过期」。
+18. 选择卡 `listTerminals`/`installedAgents` 结果校验 `sessionCardEpoch`，旧结果丢弃；手发给 A、切走后核对发现 A 不在仍回复“绑定的终端已不存在，消息未发送”；`pick_surface` 启动终端 agent 失败文案恢复“没能启动 <agent>，请稍后再试。”（按 `label.agent` 而非 `created` 区分新开终端）；`/shell` 确认卡发送失败回“确认卡发送失败，命令未执行。”并清掉暂存；终端进入 waiting/blocked 时回复卡阶段切到“等待处理”。测试：「选择卡旧结果不覆盖新卡」「手发给终端 A、核对在途时切走、核对发现 A 不在」「pick_surface 启动终端 agent 失败」「危险命令确认卡发送失败」「终端进入 waiting：回复卡阶段切到“等待处理”」。
+
+### 五、删除多余代码
+
+19. 删 `state.ts` 中无构造点也无消费点的 `SessionEffect` 成员（20 个只读/直接 I/O 成员，`dispatchRuleEffects` 只处理 12 种）、未用的 `QueryPurpose`（`agentPicker`/`surfacePicker`）、全程未读的 `EffectLabel.runtimeId`、未被生产代码调用的 `pushPendingKey`；`OUTCOME_TEXT`、`droppedText` 只留 `state.ts` 一份并统一为发布版格式（30 字加“…”），`session.ts` 改为 import。同步清理测试。
+
+### 六、测试名不副实
+
+20. 让下列验收行真的测到所述场景（新增/改写测试）：「绑定后第一次读取前发消息，新回合在读取前完成」；「tick 先于 startup」；「终端核对期间的轮询看到 done→done」；「interrupt：受理时是 A、执行时已是 B」；「提示变化：FIFO 中剩余的按键都被作废」；「写盘失败与 /shell 交错」。`test/executor.test.ts` 自身不再 `void ctx.save()`。
+
+另有两处旧事件的测试需要先补一次 `startup`（新规则下 tick 在 startup 前不推进）：`补覆盖：未绑定提醒` 的两条；以及「启动核对结果迟到…」在切换前补一次 tick（真实进程里 `orca.start()` 的第一个 tick 早于 startup）。
+
+### 冒烟（代码审阅处理后）
+
+`~/.orca/cli/bin/orca-ide status --json` 仍返回 `runtime_unavailable`（`This terminal could not connect to Orca.`），按约定不启动/重启 Orca，**真实冒烟仍跳过**；R3 在 orcad 可用时补跑。
+
+
+
 

@@ -14,11 +14,9 @@ import type {
   ChatAvailability,
   ChatResult,
   ChatTurnView,
-  FeishuCard,
   QueuedMessage,
   SendBehavior,
   SendResult,
-  ShellJob,
   StatusChange,
   Target,
   TargetSummary,
@@ -36,8 +34,8 @@ export const INTERRUPT_WAIT_POLLS = 3;
 /** 状态未知期间连续这么多次读回合失败，提示一次。 */
 export const READ_FAILURE_NOTICE_POLLS = 3;
 
-/** 一次发送给用户看的结论（与现在的 OUTCOME_TEXT 相同）。 */
-const OUTCOME_TEXT = {
+/** 一次发送给用户看的结论（发布版文案；session 与本模块共用这一份）。 */
+export const OUTCOME_TEXT = {
   accepted: "Orca 已受理（非任务完成），进展将在回复卡显示。",
   unknown: "发送结果不确定，请到 Orca 核对，未自动重发",
   not_found: "当前终端不可用（不存在或已关闭），消息未发送，请重新选择终端。",
@@ -235,20 +233,18 @@ export interface SessionState {
 // ───────── 事件与效果 ─────────
 
 /**
- * 效果标签：发起时的绑定代次、目标、runtimeId（Chat RPC）与相关回合标识
- * （设计“核心规则 3”）。结果分两半处理：结清本操作不看标签；更新当前视图
- * 只有标签仍与当前绑定一致才做。
+ * 效果标签：发起时的绑定代次、目标与相关回合标识（设计“核心规则 3”）。
+ * 结果分两半处理：结清本操作不看标签；更新当前视图只有标签仍与当前绑定一致才做。
  */
 export type EffectLabel =
-  | { kind: "send"; generation: number; target: Target; runtimeId: string | null }
+  | { kind: "send"; generation: number; target: Target }
   /** 终端发送前核对：手发的消息内容随标签走（它不在在途记录里）。 */
-  | { kind: "verify"; generation: number; target: Target; hand: { id: string; text: string; at: number } | null }
-  | { kind: "cancel"; generation: number; target: Target; turnId: string | null; runtimeId: string | null }
-  | { kind: "close"; target: Target; runtimeId: string | null }
-  | { kind: "readTurn"; generation: number; target: Target; runtimeId: string | null }
+  | { kind: "verify"; generation: number; target: Target; hand: { id: string; text: string; at: number; steer?: boolean } | null }
+  | { kind: "cancel"; generation: number; target: Target; turnId: string | null }
+  | { kind: "close"; target: Target }
+  | { kind: "readTurn"; generation: number; target: Target }
   /** 终端按键前的刷新；keyCheck 与发键共用一个操作 id。 */
   | { kind: "keyCheck"; generation: number; target: Target }
-  // ---- R2 新增：其余效果的标签（effectDone 按它分派结清方式）----
   /** 读待处理请求（Chat）：与 readTurn 共用读槽，在读回合的结果里接续登记。 */
   | { kind: "readRequests"; generation: number; target: Target }
   /** 审批/提问应答：结果写卡并回 toast。 */
@@ -258,9 +254,9 @@ export type EffectLabel =
   /** 切换核对（startSwitch 记下的操作 id）。 */
   | { kind: "switch"; target: Target }
   /** 启动核对：Chat 读回合、终端核对句柄。 */
-  | { kind: "startup"; target: Target }
+  | { kind: "startup"; generation: number; target: Target }
   /** 启动时的可用性探测（Chat 绑定）。 */
-  | { kind: "probe"; target: Target }
+  | { kind: "probe"; generation: number; target: Target }
   /** 启动/新开/launch 的采纳：成功后按“切换”流程绑定。 */
   | { kind: "adopt"; surface: "terminal" | "chat"; agent: string | null }
   /** shell 任务的效果。 */
@@ -287,7 +283,7 @@ export type CardPurpose =
 /** 只读查询效果的种类。 */
 export type QueryPurpose =
   | "history" | "chatHistory" | "status" | "overview" | "listTerminals"
-  | "installedAgents" | "agentPicker" | "surfacePicker" | "workspaceCreate";
+  | "installedAgents" | "workspaceCreate";
 
 /**
  * 领域事件：R2 从各入口（飞书、卡片、轮询、定时器、效果结果）投递进执行器。
@@ -308,8 +304,7 @@ export type SessionEvent =
 
 /**
  * 纯函数与步骤共同登记的效果；R2 的翻译层把每种接到对应的 I/O（飞书 / Orca / shell）。
- * R1 的成员保持原形状（showPicker / expireCards 是“意图”：翻译层展开成发卡与写卡）；
- * R2 新增的成员是直接的单一 I/O 调用。
+ * `showPicker` / `expireCards` 是“意图”：翻译层展开成发卡与写卡。
  */
 export type SessionEffect =
   | { kind: "sendText"; chatId: string; text: string }
@@ -323,28 +318,7 @@ export type SessionEffect =
   | { kind: "verifyTerminal"; opId: OpId; label: EffectLabel; ref: TerminalRef }
   | { kind: "sendTerminal"; opId: OpId; label: EffectLabel; ref: TerminalRef; text: string }
   | { kind: "refreshTerminal"; opId: OpId; label: EffectLabel; ref: TerminalRef }
-  | { kind: "sendKey"; opId: OpId; label: EffectLabel; ref: TerminalRef; key: TerminalKey }
-  // ---- R2 新增 ----
-  | { kind: "readChatTurn"; opId: OpId; label: EffectLabel; sessionId: string }
-  | { kind: "readChatRequests"; opId: OpId; label: EffectLabel; sessionId: string }
-  | { kind: "readChatHistory"; opId: OpId; label: EffectLabel; sessionId: string; before: string | null; limit: number }
-  | { kind: "readScreen"; opId: OpId; label: EffectLabel; handle: string; maxLines: number }
-  | { kind: "readTranscript"; opId: OpId; label: EffectLabel; sessionId: string; limit: number }
-  | { kind: "listTerminals"; opId: OpId; label: EffectLabel; worktreeId: string }
-  | { kind: "readStatus"; opId: OpId; label: EffectLabel }
-  | { kind: "listInstalledAgents"; opId: OpId; label: EffectLabel }
-  | { kind: "probeChat"; opId: OpId; label: EffectLabel }
-  | { kind: "respondChat"; opId: OpId; label: EffectLabel; sessionId: string; itemId: string; revision: number; optionId: string; questionId: string | null }
-  | { kind: "createTerminal"; opId: OpId; label: EffectLabel; worktreeId: string }
-  | { kind: "launchAgent"; opId: OpId; label: EffectLabel; worktreeId: string; agent: string }
-  | { kind: "launchChat"; opId: OpId; label: EffectLabel; worktreeId: string; agent: string }
-  | { kind: "createWorkspace"; opId: OpId; label: EffectLabel; repoId: string; name: string }
-  | { kind: "sendCard"; opId: OpId; label: EffectLabel; chatId: string; card: FeishuCard }
-  | { kind: "updateCard"; opId: OpId; label: EffectLabel; messageId: string; card: FeishuCard }
-  | { kind: "shellStart"; opId: OpId; label: EffectLabel; command: string; cwd: string; chatId: string }
-  | { kind: "shellPoll"; opId: OpId; label: EffectLabel; job: ShellJob }
-  | { kind: "shellKill"; opId: OpId; label: EffectLabel; job: ShellJob }
-  | { kind: "shellTail"; opId: OpId; label: EffectLabel; job: ShellJob; maxChars: number };
+  | { kind: "sendKey"; opId: OpId; label: EffectLabel; ref: TerminalRef; key: TerminalKey };
 
 // ───────── 装配 ─────────
 
@@ -541,9 +515,10 @@ export interface HandMessage {
 /** 按 decideSend 的决定处置一条手发消息：改状态并给出要登记的效果与回复。 */
 export function applySendDecision(
   state: SessionState,
-  input: { decision: SendDecision; message: HandMessage; opId: OpId; runtimeId: string | null },
+  input: { decision: SendDecision; message: HandMessage; opId: OpId; steer?: boolean },
 ): { queued: { depth: number } | null; effects: SessionEffect[] } {
-  const { decision, message, opId, runtimeId } = input;
+  const { decision, message, opId } = input;
+  const steer = input.steer === true;
   const effects: SessionEffect[] = [];
   const bound = state.bound;
   if (decision.kind === "unbound" || !bound) return { queued: null, effects };
@@ -592,17 +567,18 @@ export function applySendDecision(
       markSentAtDispatch(state, key, opId, bound.generation, sendBaseline(bound));
       effects.push({
         kind: "sendChat", opId,
-        label: { kind: "send", generation: bound.generation, target: bound.target, runtimeId },
+        label: { kind: "send", generation: bound.generation, target: bound.target },
         sessionId: bound.target.sessionId, text: message.text,
       });
       return { queued: null, effects };
     }
     // 终端直发拆成两步（设计“sent 的设置点”）：先核对（从登记起占写槽，核对期间终端忙），
-    // 结果回来再判断一次，可以就设 sent 并登记 send。
+    // 结果回来再判断一次，可以就设 sent 并登记 send。steer 随标签走：核对时终端若已忙，
+    // steer 仍照常直发（不按普通消息入队）。
     if (!claimSlot(state, key, "write", opId)) return queueFallback();
     effects.push({
       kind: "verifyTerminal", opId,
-      label: { kind: "verify", generation: bound.generation, target: bound.target, hand: { id: message.id, text: message.text, at: message.at } },
+      label: { kind: "verify", generation: bound.generation, target: bound.target, hand: { id: message.id, text: message.text, at: message.at, steer } },
       ref: { worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: bound.target.handle },
     });
     return { queued: null, effects };
@@ -614,19 +590,22 @@ export function applySendDecision(
     effects.push({ kind: "sendText", chatId: state.chatId, text: `队列已满（上限 ${QUEUE_LIMIT_PER_TERMINAL} 条），本条未加入。先发 /queue 查看或清空。` });
     return { queued: null, effects };
   }
+  if (!claimSlot(state, key, "write", opId)) {
+    // decideSend 时写槽是空的；真被占了就不发起打断，消息留在队首（等空闲后按出队规则发）。
+    return { queued: { depth: queued.depth }, effects: [] };
+  }
   startInterrupt(state, decision.turnId, message.id);
-  claimSlot(state, key, "write", opId);
   if (bound.target.kind === "chat") {
     const turnId = decision.turnId ?? "";
     effects.push({
       kind: "cancelChat", opId,
-      label: { kind: "cancel", generation: bound.generation, target: bound.target, turnId, runtimeId },
+      label: { kind: "cancel", generation: bound.generation, target: bound.target, turnId },
       sessionId: bound.target.sessionId, turnId,
     });
   } else {
     effects.push({
       kind: "escTerminal", opId,
-      label: { kind: "cancel", generation: bound.generation, target: bound.target, turnId: null, runtimeId: null },
+      label: { kind: "cancel", generation: bound.generation, target: bound.target, turnId: null },
       ref: { worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: bound.target.handle },
     });
   }
@@ -640,13 +619,16 @@ export type AdvanceBlock = "unbound" | "switching" | "busy" | "empty" | "backoff
 
 /**
  * 推进队列的判断（设计“推进队列”）：不忙、队列非空、可用、不在退避、不在切换。
- * 终端的核对从登记起占写槽，核对期间终端忙，第二次出队被“忙”挡住。
+ * 终端的核对从登记起占写槽，核对期间终端忙，第二次出队被“忙”挡住。终端的队列只在该
+ * 终端 `done` 时推进（waiting/blocked 是 agent 在等人，不算本轮结束）。该目标有在途
+ * 记录时也不出队：那条发送还没结清，再取一条会把它的在途记录顶掉。
  */
 export function canAdvance(state: SessionState): { ok: true; key: string } | { ok: false; reason: AdvanceBlock } {
   const bound = state.bound;
   if (!bound) return { ok: false, reason: "unbound" };
   if (state.switching !== null) return { ok: false, reason: "switching" };
   const key = targetKey(bound.target);
+  if (state.inFlight[key] !== undefined) return { ok: false, reason: "busy" };
   if (isBusy(state, bound)) return { ok: false, reason: "busy" };
   const queue = state.queue[key];
   if (!queue || queue.length === 0) return { ok: false, reason: "empty" };
@@ -656,6 +638,10 @@ export function canAdvance(state: SessionState): { ok: true; key: string } | { o
     if (state.availability !== "available") return { ok: false, reason: "unavailable" };
   } else {
     if (!state.connected) return { ok: false, reason: "unavailable" };
+    const row = bound.view !== "unknown" && bound.view.kind === "terminal" ? bound.view.row : null;
+    // 只有 done 才推进；但 agent 行已经不在（普通 shell）时放它走到核对，好把“agent 已退出”
+    // 这条说明发给用户（核对会拒发并留在队首），否则消息会静默卡住。
+    if (row?.state !== "done" && row?.agent !== null) return { ok: false, reason: "busy" };
   }
   return { ok: true, key };
 }
@@ -813,8 +799,9 @@ export function planTerminalSend(state: SessionState, input: TerminalVerifyInput
     releaseSlot(state, key, "write", opId);
     return { kind: "restored", effects: queueRetryNotice(state, key, "这个终端已经没有 agent 了，请重新选择") };
   }
-  if (row.state === "working") {
+  if (row.state === "working" && !hand?.steer) {
     // 等核对的时候这一轮又忙起来了：写槽释放，出队的消息留在队首静默等下一次；手发按普通消息入队。
+    // steer 是例外（设计“steer”）：它本就该并入正在跑的回合，核对看到 working 也照常直发。
     releaseSlot(state, key, "write", opId);
     if (hand) {
       const queued = placeQueued(state, key, { id: hand.id, text: hand.text, at: hand.at }, "tail");
@@ -836,7 +823,7 @@ export function planTerminalSend(state: SessionState, input: TerminalVerifyInput
   const baseline: TurnBaseline = { kind: "terminal", stateStartedAt: row.stateStartedAt, lastMessage: row.lastAssistantMessage };
   const effect: Extract<SessionEffect, { kind: "sendTerminal" }> = {
     kind: "sendTerminal", opId,
-    label: { kind: "send", generation: label.generation, target, runtimeId: null },
+    label: { kind: "send", generation: label.generation, target },
     ref, text: hand ? hand.text : "",
   };
   if (hand) {
@@ -909,7 +896,7 @@ export function settleSend(
   if (ops) ops.retryNoticedFor = null;
   // 排队的消息（在途记录里那条）说清楚是哪一条；手发的用通用结论。
   const queued = message !== null;
-  const quote = (what: string): string => `排队消息「${headText(message!.text)}」${what}`;
+  const quote = (what: string): string => `排队消息「${headLine(message!.text)}」${what}`;
   if (result.reason === "rejected") {
     report(queued ? quote("没有发出（Orca 拒绝了它）。") : OUTCOME_TEXT.rejected);
     clearSent();
@@ -936,12 +923,6 @@ export function settleSend(
   return effects;
 }
 
-/** 排队消息的报告里引用正文时截断（与 session 的 head 一致）。 */
-function headText(text: string): string {
-  const line = text.replace(/\s+/g, " ").trim();
-  return line.length > 30 ? `${line.slice(0, 30)}…` : line;
-}
-
 // ───────── 关闭 ─────────
 
 /** 关闭效果的结果（Chat closeChat 与终端 closeTerminal 的并集）。 */
@@ -952,9 +933,9 @@ export type CloseOutcome =
 /** /close 受理：切换核对进行中拒绝；已在关闭中或写槽被占当场拒绝（不排队等待）；否则设 closing、占写槽、登记关闭效果。 */
 export function startClose(
   state: SessionState,
-  input: { target: Target; opId: OpId; runtimeId: string | null },
+  input: { target: Target; opId: OpId },
 ): { ok: true; effects: SessionEffect[] } | { ok: false; reason: "switching" | "closing" | "busy" | "unavailable"; effects: SessionEffect[] } {
-  const { target, opId, runtimeId } = input;
+  const { target, opId } = input;
   const key = targetKey(target);
   const ops = opsOf(state, key);
   if (state.switching !== null) {
@@ -979,8 +960,8 @@ export function startClose(
   ops.closing = opId;
   ops.writeSlot = opId;
   const effects: SessionEffect[] = target.kind === "chat"
-    ? [{ kind: "closeChat", opId, label: { kind: "close", target, runtimeId }, sessionId: target.sessionId }]
-    : [{ kind: "closeTerminal", opId, label: { kind: "close", target, runtimeId: null }, handle: target.handle }];
+    ? [{ kind: "closeChat", opId, label: { kind: "close", target }, sessionId: target.sessionId }]
+    : [{ kind: "closeTerminal", opId, label: { kind: "close", target }, handle: target.handle }];
   return { ok: true, effects };
 }
 
@@ -1167,11 +1148,6 @@ export function settleSwitchCheck(
 
 // ───────── 终端按键 ─────────
 
-/** 按键入队（点击受理时）：写槽空闲时逐个发出。 */
-export function pushPendingKey(state: SessionState, key: string, pending: PendingKey): void {
-  opsOf(state, key).pendingKeys.push(pending);
-}
-
 /**
  * 取队首按键：写槽空闲才取；占写槽登记“刷新终端”效果（从登记起就占着，直到
  * 发键与读画面结束或比对失败才释放），结果回来由 checkPendingKey 比对后才发键。
@@ -1203,21 +1179,23 @@ export function takePendingKey(
 export function checkPendingKey(
   state: SessionState,
   input: { key: string; opId: OpId; pending: PendingKey; row: TerminalSummary | null },
-): { action: "send" | "drop"; effects: SessionEffect[] } {
+): { action: "send" | "drop"; effects: SessionEffect[]; dropped: PendingKey[] } {
   const { key, opId, pending, row } = input;
   const ops = opsOf(state, key);
   const bound = state.bound;
   const generationOk = bound !== null && bound.generation === pending.generation && targetKey(bound.target) === key;
   const promptOk = row !== null && row.state === pending.state && row.stateStartedAt === pending.stateStartedAt;
   if (!generationOk || !promptOk) {
-    // 不发、释放写槽，并作废剩余同提示的按键。
+    // 不发、释放写槽，并作废剩余同提示的按键（调用方要给它们各回一个 toast）。
     releaseSlot(state, key, "write", opId);
+    const dropped = ops.pendingKeys.filter((p) => p.state === pending.state && p.stateStartedAt === pending.stateStartedAt);
     ops.pendingKeys = ops.pendingKeys.filter((p) => !(p.state === pending.state && p.stateStartedAt === pending.stateStartedAt));
-    return { action: "drop", effects: [] };
+    return { action: "drop", effects: [], dropped };
   }
   // 发键沿用同一个操作 id：写槽从刷新起一直占着，到发键与读画面结束（R2 调 releaseSlot）。
   return {
     action: "send",
+    dropped: [],
     effects: [{
       kind: "sendKey", opId,
       label: { kind: "keyCheck", generation: pending.generation, target: { kind: "terminal", worktreeId: pending.ref.worktreeId, paneKey: pending.ref.paneKey, handle: pending.ref.handle } },
@@ -1348,11 +1326,16 @@ export function noteReadSuccess(state: SessionState): void {
 
 // ───────── 小工具 ─────────
 
-/** 丢掉排队消息的报告（与现在的格式一致）。 */
+/** 一行化并截断（发布版：30 字加“…”）。排队消息的报告与丢掉列表共用这一份。 */
+export function headLine(text: string): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > 30 ? `${line.slice(0, 30)}…` : line;
+}
+
+/** 丢掉排队消息的报告（与发布版格式一致：30 字加“…”）。 */
 export function droppedText(dropped: QueuedMessage[]): string {
   if (dropped.length === 0) return "";
-  const heads = dropped.map((q) => q.text.replace(/\s+/g, " ").slice(0, 20)).join("｜");
-  return `丢掉 ${dropped.length} 条排队消息：${heads}`;
+  return `丢掉 ${dropped.length} 条排队消息：${dropped.map((q) => headLine(q.text)).join("｜")}`;
 }
 
 function detailOf(detail: string | undefined): string {

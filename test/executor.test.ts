@@ -239,10 +239,10 @@ describe("executor", () => {
         disk = { ...db };
       },
       log: () => {},
-      step: (e, ctx) => {
+      step: async (e, ctx) => {
         if (e.type === "a") db.queue += 1;
         else db.shellJobs += 1;
-        void ctx.save();
+        await ctx.save();
       },
     });
     for (let i = 0; i < 5; i++) {

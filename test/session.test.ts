@@ -848,19 +848,30 @@ describe("终端：发送与回合", () => {
     await failing.drive.close();
   });
 
-  it("排队消息发给已退出 agent 的终端：写槽释放、消息留队首，提示一次", async () => {
-    const t = await termHarness();
-    await bindTerm(t, terminal({ paneKey: PANE, state: "working" }));
-    await t.drive.text("给 agent 的");
+  it("普通 shell 连发两条：第二条在第一条 CLI 调用返回前入队，之后照常发出", async () => {
+    const t = await makeSession();
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE })])];
+    await t.drive.startup();
+    await t.drive.tick();
+    await t.drive.text("hi");
+    const b = t.drive.persisted.binding!;
+    await t.drive.card({ action: "select_workspace", workspaceId: WORKTREE, pickerRevision: b.pickerRevision }, b.pickerMessageId!);
+    await t.drive.card({ action: "new_terminal", worktreeId: WORKTREE, pickerRevision: b.pickerRevision }, b.pickerMessageId!);
+    // 第一条发出：send 被按住，仍在途。
+    let release!: () => void;
+    t.orca.sendGate = new Promise<void>((resolve) => { release = resolve; });
+    t.drive.post("echo one");
+    await t.drive.flush();
+    // 第二条到达：写槽被占 → 入队。
+    t.drive.post("echo two");
+    await t.drive.flush();
+    expect(t.drive.persisted.queue["tab-new:leaf-new"]?.map((m) => m.text)).toEqual(["echo two"]);
+    release();
+    await t.drive.flush();
+    // 出队照常发给这个普通 shell（不要求 agent 行）。
+    expect(t.orca.sends.map((s) => s.text)).toEqual(["echo one", "echo two"]);
+    expect(t.drive.persisted.queue["tab-new:leaf-new"]).toBeUndefined();
     await t.drive.close();
-    const second = await makeSession({ persisted: t.drive.persisted });
-    // agent 已退出（快照里只剩普通 shell 行）。
-    second.orca.workspaces = [workspace([terminal({ paneKey: PANE, agent: null, state: null, stateStartedAt: null })])];
-    await driveStartupAndTick(second);
-    expect(second.orca.sends).toEqual([]);
-    expect(second.drive.persisted.queue[PANE]!.map((m) => m.text)).toEqual(["给 agent 的"]);
-    expect(second.feishu.lines()).toContain("排队的消息还没发出：这个终端已经没有 agent 了，请重新选择。仍保留在队列中，稍后自动再试；/queue 可查看或清空。");
-    await second.drive.close();
   });
 
   it("Esc 打断：状态离开 working 后清等待，消息按出队发出", async () => {
@@ -1111,6 +1122,8 @@ function recordingShell() {
   const jobs = new Map<string, ShellJob>();
   let n = 0;
   let pollGate: Promise<void> | null = null;
+  /** 按先后取用的多道闸门（kill 的死活确认与定时轮询同时按住时用）。 */
+  const pollGates: Promise<void>[] = [];
   let pollCalls = 0;
   const port: ShellPort = {
     start: async (i) => {
@@ -1119,7 +1132,7 @@ function recordingShell() {
       jobs.set(i.id, job);
       return job;
     },
-    poll: async (job) => { pollCalls += 1; if (pollGate) await pollGate; return jobs.get(job.id) ?? job; },
+    poll: async (job) => { pollCalls += 1; const gate = pollGates.length > 0 ? pollGates.shift()! : pollGate; if (gate) await gate; return jobs.get(job.id) ?? job; },
     readTail: async (job) => tails.get(job.id) ?? "命令输出",
     kill: async (job) => { killed.push(job.id); },
   };
@@ -1128,7 +1141,7 @@ function recordingShell() {
     jobs.set(id, { ...job, endedAt: T0 + 1, exitCode: code });
     tails.set(id, output);
   };
-  return { port, started, killed, tails, jobs, finish, polls: () => pollCalls, setPollGate: (p: Promise<void> | null) => { pollGate = p; } };
+  return { port, started, killed, tails, jobs, finish, polls: () => pollCalls, setPollGate: (p: Promise<void> | null) => { pollGate = p; }, setPollGates: (ps: Promise<void>[]) => { pollGates.push(...ps); } };
 }
 
 /** 卡片里某个 action 的按钮 value（用于取审批/取消 token）。 */
@@ -2055,7 +2068,7 @@ describe("R2-FIX：卡住与显示", () => {
     release?.();
   });
 
-  it("收尾的画面读取迟到：已开始新回合，不写到新回合的卡上", async () => {
+  it("收尾的画面读取迟到（读取发起后新回合开始）：A 的收尾与提醒不丢，B 的卡不被标成已完成", async () => {
     const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
     t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })])];
     await t.drive.startup();
@@ -2066,12 +2079,49 @@ describe("R2-FIX：卡住与显示", () => {
     t.orca.emit(); await t.drive.flush();
     t.orca.emit(); await t.drive.flush();
     t.orca.emit(); await t.drive.flush(); // finalWait 归零 → 派发收尾读画面（被 gate 按住）
-    // 新回合开始。
+    // 读取已经在途后新回合才开始。
     t.orca.setRow(terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 + 1000 }));
     await t.drive.flush();
     release();
     await t.drive.flush();
-    expect(t.feishu.lines().some((l) => l.includes("已完成"))).toBe(false);
+    // 节流窗过后，B 的回复卡（待写）也写出来。
+    t.drive.advance(1500);
+    await sleep(20);
+    await t.drive.flush();
+    const aCard = t.feishu.cards[0]!.messageId;
+    const bCard = t.feishu.cards[1]!.messageId;
+    // A 的收尾不丢：A 的卡写成“已完成”，提醒发出来。
+    expect(t.feishu.updates.some((u) => u.messageId === aCard && JSON.stringify(u.card).includes("已完成"))).toBe(true);
+    expect(t.feishu.lines().some((l) => l.includes("· 已完成"))).toBe(true);
+    // B 的卡不被标成“已完成”。
+    expect(t.feishu.updates.filter((u) => u.messageId === bCard).every((u) => !JSON.stringify(u.card).includes("已完成"))).toBe(true);
+    await t.drive.close();
+  });
+
+  it("收尾的画面读取（新回合在读取发起前开始）：A 的收尾与提醒不丢，B 的卡不被标成已完成", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })])];
+    await t.drive.startup();
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 }));
+    await t.drive.flush();
+    // 新回合在兜底读取派发之前就开始。
+    t.orca.setRow(terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 + 1000 }));
+    await t.drive.flush();
+    let release!: () => void;
+    t.orca.screenGate = new Promise<void>((resolve) => { release = resolve; });
+    t.orca.emit(); await t.drive.flush();
+    t.orca.emit(); await t.drive.flush(); // A 的 finalWait 归零 → 兜底读取（绑定 A 的卡）
+    release();
+    await t.drive.flush();
+    // 节流窗过后，B 的回复卡（待写）也写出来。
+    t.drive.advance(1500);
+    await sleep(20);
+    await t.drive.flush();
+    const aCard = t.feishu.cards[0]!.messageId;
+    const bCard = t.feishu.cards[1]!.messageId;
+    expect(t.feishu.updates.some((u) => u.messageId === aCard && JSON.stringify(u.card).includes("已完成"))).toBe(true);
+    expect(t.feishu.lines().some((l) => l.includes("· 已完成"))).toBe(true);
+    expect(t.feishu.updates.filter((u) => u.messageId === bCard).every((u) => !JSON.stringify(u.card).includes("已完成"))).toBe(true);
     await t.drive.close();
   });
 
@@ -2177,7 +2227,7 @@ describe("R2-FIX：卡片在途与交错的边界", () => {
     await t.drive.close();
   });
 
-  it("手发给终端 A、核对在途时切走、核对发现 A 不在：仍回复“绑定的终端已不存在，消息未发送”", async () => {
+  it("手发给终端 A、核对在途时切走、核对发现 A 不在：按“切换中”报告，不动当前绑定", async () => {
     const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
     t.orca.workspaces = [workspace([terminal({ paneKey: PANE }), terminal({ paneKey: "tab-b:leaf-b", handle: "term_b" })])];
     t.orca.terminals.set(WORKTREE, [terminal({ paneKey: PANE }), terminal({ paneKey: "tab-b:leaf-b", handle: "term_b" })]);
@@ -2193,7 +2243,9 @@ describe("R2-FIX：卡片在途与交错的边界", () => {
     t.orca.terminals.set(WORKTREE, [terminal({ paneKey: "tab-b:leaf-b", handle: "term_b" })]);
     release();
     await t.drive.flush();
-    expect(t.feishu.lines().join("\n")).toContain("绑定的终端已不存在，消息未发送。");
+    // 迟到的核对（代次已变）：不发送、不解绑，只按“切换中”报告。
+    expect(t.feishu.lines().join("\n")).toContain("切换中：此消息未发送，请切换后重发。");
+    expect(t.orca.sends).toEqual([]);
     expect(t.drive.persisted.binding?.target).toMatchObject({ paneKey: "tab-b:leaf-b" });
     await t.drive.close();
   });
@@ -2256,3 +2308,233 @@ describe("R2-FIX：卡片在途与交错的边界", () => {
 });
 
 
+
+// ───────── 代码审阅第二轮（R2-FIX2）─────────
+
+describe("R2-FIX2：回复卡写协调器、迟到结果与 shell 轮询", () => {
+  beforeEach(() => { counter = 0; });
+
+  const reminders = (t: T): number => t.feishu.lines().filter((l) => l.includes("· 已完成")).length;
+
+  it("正常收尾只发一次提醒：推进时间超过节流窗后仍是一条", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })])];
+    await driveStartupAndTick(t);
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 100, lastAssistantMessage: "答案正文" }));
+    await t.drive.tick();
+    t.drive.advance(1500);
+    await sleep(20);
+    await t.drive.flush();
+    expect(reminders(t)).toBe(1);
+    // 再推进一个节流窗：旧实现把待写记录留着，会再写一遍、提醒发两次。
+    t.drive.advance(2500);
+    await sleep(20);
+    await t.drive.flush();
+    expect(reminders(t)).toBe(1);
+    await t.drive.close();
+  });
+
+  it("建卡在途时回合结束、紧接着新回合开始：两回合的终态与提醒都不丢", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })])];
+    let release!: () => void;
+    t.feishu.setSendCardGate(new Promise<void>((resolve) => { release = resolve; }));
+    t.session.postStartup();
+    await t.drive.flush();
+    expect(t.feishu.cards).toHaveLength(0); // A 的建卡在途
+    // A 结束（有正文）：终态与提醒积压。
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0, lastAssistantMessage: "A 的答案" }));
+    await t.drive.flush();
+    // B 紧接着开始：不能覆盖 A 的终态与提醒。
+    t.orca.setRow(terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 + 1000 }));
+    await t.drive.flush();
+    release();
+    await t.drive.flush();
+    t.drive.advance(1500);
+    await sleep(20);
+    await t.drive.flush();
+    t.drive.advance(1500);
+    await sleep(20);
+    await t.drive.flush();
+    expect(reminders(t)).toBe(1);
+    expect(t.feishu.updates.some((u) => JSON.stringify(u.card).includes("A 的答案"))).toBe(true);
+    // B 也有自己的卡。
+    expect(t.feishu.cards).toHaveLength(2);
+    await t.drive.close();
+  });
+
+  it("建卡失败时回合结束：正文并进文字提醒发出", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })])];
+    t.feishu.setSendCardFails(true);
+    await t.drive.startup();
+    await t.drive.flush();
+    expect(t.feishu.cards).toHaveLength(0); // 建卡失败
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 100, lastAssistantMessage: "最终正文内容" }));
+    await t.drive.flush();
+    const text = t.feishu.lines().join("\n");
+    expect(text).toContain("· 已完成");
+    expect(text).toContain("最终正文内容");
+    await t.drive.close();
+  });
+
+  it("/status 结果迟到（已切到 B）：不改 B 的绑定；/close 关的是 B", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE }), terminal({ paneKey: "tab-b:leaf-b", handle: "term_b" })])];
+    t.orca.terminals.set(WORKTREE, [terminal({ paneKey: PANE }), terminal({ paneKey: "tab-b:leaf-b", handle: "term_b" })]);
+    await driveStartupAndTick(t);
+    let release!: () => void;
+    t.orca.freshGates = [new Promise<void>((resolve) => { release = resolve; })];
+    t.drive.post("/status");
+    await t.drive.flush();
+    void t.drive.postCard({ action: "switch_terminal", worktreeId: WORKTREE, paneKey: "tab-b:leaf-b" });
+    await t.drive.flush();
+    expect(t.drive.persisted.binding?.target).toMatchObject({ paneKey: "tab-b:leaf-b" });
+    release();
+    await t.drive.flush();
+    // A 的 /status 结果迟到：绑定仍是 B 的句柄。
+    expect(t.drive.persisted.binding?.target).toMatchObject({ paneKey: "tab-b:leaf-b", handle: "term_b" });
+    await t.drive.text("/close");
+    expect(t.orca.closed).toEqual(["term_b"]);
+    await t.drive.close();
+  });
+
+  it("A→B→A 期间第一次核对迟到返回“不存在”：不影响当前绑定与队列", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET, { [PANE]: [{ id: "q1", text: "排队的", at: 1 }] }) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE }), terminal({ paneKey: "tab-b:leaf-b", handle: "term_b" })])];
+    t.orca.terminals.set(WORKTREE, [terminal({ paneKey: PANE }), terminal({ paneKey: "tab-b:leaf-b", handle: "term_b" })]);
+    // startup 的核对用已解决的闸门；紧接着出队的核对用按住的那个（迟到的就是它）。
+    let release!: () => void;
+    t.orca.freshGates = [Promise.resolve(), new Promise<void>((resolve) => { release = resolve; })];
+    void t.drive.startup();
+    await t.drive.flush();
+    void t.drive.postCard({ action: "switch_terminal", worktreeId: WORKTREE, paneKey: "tab-b:leaf-b" });
+    await t.drive.flush();
+    void t.drive.postCard({ action: "switch_terminal", worktreeId: WORKTREE, paneKey: PANE });
+    await t.drive.flush();
+    expect(t.drive.persisted.binding?.target).toMatchObject({ paneKey: PANE });
+    t.orca.freshScript = [null]; // 迟到的核对报“终端不存在”
+    release();
+    await t.drive.flush();
+    // 迟到的核对不得因“不存在”去清当前绑定与队列。
+    expect(t.feishu.lines().join("\n")).not.toContain("已解除绑定");
+    expect(t.drive.persisted.binding?.target).toMatchObject({ paneKey: PANE });
+    await t.drive.close();
+  });
+
+  it("终端核对期间进入 waiting：出队不发送、留队首；下一个 done 才发", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET, { [PANE]: [{ id: "q1", text: "排队的", at: 1 }] }) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 })])];
+    // startup 的核对用已解决的闸门；紧接着出队的核对用按住的那个。
+    let release!: () => void;
+    t.orca.freshGates = [Promise.resolve(), new Promise<void>((resolve) => { release = resolve; })];
+    void t.drive.startup();
+    await t.drive.flush();
+    t.orca.setRow(terminal({ paneKey: PANE, state: "waiting", stateStartedAt: T0 }));
+    await t.drive.flush();
+    release();
+    await t.drive.flush();
+    expect(t.orca.sends).toEqual([]);
+    expect(t.drive.persisted.queue[PANE]?.map((m) => m.text)).toEqual(["排队的"]);
+    // 下一个 done：出队发出。
+    t.orca.setRow(terminal({ paneKey: PANE, state: "done", stateStartedAt: T0 + 100 }));
+    await t.drive.tick();
+    expect(t.orca.sends.map((s) => s.text)).toEqual(["排队的"]);
+    await t.drive.close();
+  });
+
+  it("/status 轮询失败：回“Orca 未连接，无法读取当前终端状态。”，不改绑定", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE })])];
+    await driveStartupAndTick(t);
+    t.orca.freshScript = ["throw"];
+    await t.drive.text("/status");
+    expect(t.feishu.lines().at(-1)).toBe("Orca 未连接，无法读取当前终端状态。");
+    expect(t.drive.persisted.binding?.target).toEqual(TERM_TARGET);
+    await t.drive.close();
+  });
+
+  it("切换核对轮询失败：按“Orca 未连接”拒绝，保留原绑定", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE }), terminal({ paneKey: "tab-b:leaf-b", handle: "term_b" })])];
+    t.orca.terminals.set(WORKTREE, [terminal({ paneKey: PANE }), terminal({ paneKey: "tab-b:leaf-b", handle: "term_b" })]);
+    await driveStartupAndTick(t);
+    t.orca.freshScript = ["throw"];
+    const r = await t.drive.card({ action: "switch_terminal", worktreeId: WORKTREE, paneKey: "tab-b:leaf-b" });
+    expect(r.toast.content).toBe("未切换：Orca 未连接，保留原绑定。");
+    expect(t.drive.persisted.binding?.target).toMatchObject({ paneKey: PANE });
+    await t.drive.close();
+  });
+
+  it("入队写盘失败：磁盘恢复后的成功 tick 补写，快照里有这条消息", async () => {
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET) });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE, state: "working", stateStartedAt: T0 })])];
+    await driveStartupAndTick(t);
+    t.drive.setSaveFails(true);
+    await t.drive.text("排队的一条"); // 忙 → 入队；写盘失败
+    t.drive.setSaveFails(false);
+    await t.drive.tick(); // stepTail 重试写盘
+    const snap = t.drive.lastSnapshot()!;
+    expect(snap.queue[PANE]?.map((m) => m.text)).toEqual(["排队的一条"]);
+    await t.drive.close();
+  });
+
+  it("/shell kill 的死活确认与定时轮询重叠：结果卡只发一次", async () => {
+    const shell = recordingShell();
+    const t = await makeSession({ persisted: boundPersisted(TERM_TARGET), shell: shell.port });
+    t.orca.workspaces = [workspace([terminal({ paneKey: PANE })])];
+    await driveStartupAndTick(t);
+    await t.drive.text("/shell sleep 100");
+    const id = shell.started[0]!.id;
+    // kill 的死活确认与定时轮询都在途（按住）：死活确认先返回“还在跑”，
+    // 它释放轮询占位后定时器又发起一轮，于是两轮普通轮询同时在途。
+    let releaseKill!: () => void;
+    let releasePoll1!: () => void;
+    let releasePoll2!: () => void;
+    shell.setPollGates([
+      new Promise((r) => { releaseKill = r; }),
+      new Promise((r) => { releasePoll1 = r; }),
+      new Promise((r) => { releasePoll2 = r; }),
+    ]);
+    t.drive.post(`/shell kill ${id}`);
+    await t.drive.flush();
+    await sleep(30); // 定时轮询起来
+    expect(shell.polls()).toBeGreaterThanOrEqual(2);
+    releaseKill();
+    await t.drive.flush();
+    await sleep(30); // 释放占位后定时器再发一轮
+    shell.finish(id, 0, "out");
+    releasePoll1();
+    releasePoll2();
+    await sleep(30);
+    await t.drive.flush();
+    await sleep(30);
+    await t.drive.flush();
+    expect(t.feishu.cards.filter((c) => JSON.stringify(c.card).includes("out"))).toHaveLength(1);
+    await t.drive.close();
+  });
+
+  it("pick_surface(chat)：启动 Chat 后自动绑定，旧会话卡过期，选择卡更新", async () => {
+    const t = await makeSession({ persisted: boundPersisted(CHAT_TARGET) });
+    t.orca.workspaces = [workspace([], { chats: [chat({ sessionId: CHAT_SESSION })] })];
+    t.orca.chatTurns = [
+      chatTurn(), // 启动基线：空闲
+      chatTurn({ working: true, turn: { turnId: "t2", state: "running" }, items: [{ itemId: "a", kind: "assistant", text: "在跑" }] }),
+    ];
+    await driveStartupAndTick(t);
+    await t.drive.text("/sessions");
+    const b = t.drive.persisted.binding!;
+    await t.drive.card({ action: "select_workspace", workspaceId: WORKTREE, pickerRevision: b.pickerRevision }, b.pickerMessageId!);
+    await t.drive.card({ action: "launch_agent", worktreeId: WORKTREE, pickerRevision: b.pickerRevision }, b.pickerMessageId!);
+    await t.drive.card({ action: "pick_agent_kind", worktreeId: WORKTREE, agent: "claude", pickerRevision: b.pickerRevision }, b.pickerMessageId!);
+    await t.drive.card({ action: "pick_surface", surface: "chat", worktreeId: WORKTREE, agent: "claude", pickerRevision: b.pickerRevision }, b.pickerMessageId!);
+    // 自动绑定到新开的 Chat。
+    expect(t.orca.launchChats).toEqual([{ worktreeId: WORKTREE, agent: "claude" }]);
+    expect(t.drive.persisted.binding?.target).toMatchObject({ kind: "chat", sessionId: "sess-chat" });
+    // 选择卡就地改成“当前 Chat”。
+    expect(t.feishu.updateText()).toContain("Orca · 当前 Chat");
+    // 旧会话的回复卡被置为过期（会话已切换）。
+    expect(t.feishu.updates.some((u) => JSON.stringify(u.card).includes("会话已切换"))).toBe(true);
+    await t.drive.close();
+  });
+});

@@ -186,8 +186,12 @@ export interface BoundView {
   // ---- 回合判定的记忆（R2；都是内存态，不持久化）----
   /** 终端：最近一次见到的非空 lastAssistantMessage（finalText 判断“正文是不是新的”用）。 */
   lastMessage: string | null;
-  /** 终端：done 之后还在等 lastAssistantMessage 回填；每个成功 tick 递减，归零走画面兜底。 */
-  finalWait: { seen: string | null; remaining: number } | null;
+  /**
+   * 终端：done 之后还在等 lastAssistantMessage 回填；每个成功 tick 递减，归零走画面兜底。
+   * turn/row 记的是“发起收尾时”的那张回复卡与那一行：兜底画面回来要写它，而不是兜底派发/返回
+   * 时的当前回合（新回合可能已经开始）。
+   */
+  finalWait: { seen: string | null; remaining: number; turn: TurnCard | null; row: TerminalSummary } | null;
   /** Chat：已经收尾过的回合，每个只收尾一次（与提醒去重一起防重复）。 */
   endedTurnIds: Set<string>;
   /** Chat：绑定/首次读取时正在跑的那一轮：它没变就不算新回合，结束了才算状态变化。 */
@@ -793,11 +797,12 @@ export function planTerminalSend(state: SessionState, input: TerminalVerifyInput
     releaseSlot(state, key, "write", opId);
     return { kind: "dropped", effects: [{ kind: "sendText", chatId: state.chatId, text: "绑定的终端已不存在，消息未发送。" }] };
   }
-  if (row.agent === null && !hand) {
-    // 只剩普通 shell：agent 已经退出。出队（含打断排队后的那条）的消息是给 agent 的，
-    // 不能当命令写进 shell；手发不受此限（“新开终端”就是普通 shell，见设计“sent 的设置点”）。
+  // 出队只在终端 `done` 时发送：waiting/blocked/working 都不是本轮结束。agent 行已经不在
+  // （普通 shell，agent === null）时不适用——那条队列只可能是它作为 shell 时排进来的
+  // （agent 退出时已按设计清空队列），照常逐条发。手发不受此限（见设计“sent 的设置点”）。
+  if (hand === null && row.agent !== null && row.state !== "done") {
     releaseSlot(state, key, "write", opId);
-    return { kind: "restored", effects: queueRetryNotice(state, key, "这个终端已经没有 agent 了，请重新选择") };
+    return { kind: "restored", effects: queueRetryNotice(state, key, null) };
   }
   if (row.state === "working" && !hand?.steer) {
     // 等核对的时候这一轮又忙起来了：写槽释放，出队的消息留在队首静默等下一次；手发按普通消息入队。

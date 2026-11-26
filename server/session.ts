@@ -143,6 +143,8 @@ interface OpRecord {
   turn?: TurnCard;
   /** 读画面收尾/进展：发起时的那张回复卡，结果回来只用于它，不写到新回合的卡上。 */
   screenTurn?: TurnCard | null;
+  /** 收尾兜底画面：发起收尾时的那一行（新回合开始后仍用它组装旧回合的最终卡）。 */
+  screenRow?: TerminalSummary;
   /** 需要处理卡的建卡效果：过期时拿到 messageId 后补写。 */
   attention?: AttentionCard;
   /** 会话卡写竞争：写卡时号已被更新的点击取代就丢弃。 */
@@ -253,9 +255,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   let sessionCardEpoch = 0;
   /** 回复卡写协调器：每秒最多一次、只写最新内容（节流由 cardDue 事件驱动）。 */
   const writer: {
-    pending: { turn: TurnCard; view: ReplyView; finalize?: { reminder: string; view: ReplyView; chatId: string } } | null;
+    /** 待写记录按回复卡（回合）分开：新回合的进展不覆盖上一回合还没写出的终态与完成提醒。 */
+    pending: Map<TurnCard, { turn: TurnCard; view: ReplyView; finalize?: { reminder: string; view: ReplyView; chatId: string } }>;
     writing: boolean; lastWriteAt: number; timer: ReturnType<typeof setTimeout> | null;
-  } = { pending: null, writing: false, lastWriteAt: -Infinity, timer: null };
+  } = { pending: new Map(), writing: false, lastWriteAt: -Infinity, timer: null };
   /** 飞书卡片写串行链：同一张卡的更新不会乱序落，一次挂住的 API 只拖住兜底时长。 */
   let cardChain: Promise<unknown> = Promise.resolve();
   /** shell 轮询定时器：只投递事件。 */
@@ -444,16 +447,30 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     writer.timer.unref?.();
   }
 
-  /** 回复卡内容变化（进展）：能立即写就写，否则积着等 cardDue（每秒最多一次）。 */
+  /** 收尾提醒：卡片写不出去（建卡失败）时把正文并进文字提醒，正文不至于丢。 */
+  function noticeFinalize(ctx: StepContext<EffectLabel>, finalize: { reminder: string; view: ReplyView; chatId: string }): void {
+    const { reminder, view, chatId } = finalize;
+    notice(ctx, chatId, view.text ? `${reminder}\n${view.text}` : reminder);
+  }
+
+  /** 把一条要写的内容记到它自己的回合上（同一回合只留最新一条，finalize 只可能有一次）。 */
+  function queuePending(turn: TurnCard, view: ReplyView, finalize?: { reminder: string; view: ReplyView; chatId: string }): void {
+    writer.pending.set(turn, { turn, view, ...(finalize ? { finalize } : {}) });
+    scheduleCardDue();
+  }
+
+  /**
+   * 回复卡内容变化（进展）：能立即写就写，否则积着等 cardDue（每秒最多一次）。
+   * 立即派发时不留下待写记录——否则节流到期会把同一内容再写一遍、完成提醒发两次。
+   */
   function offerReplyCard(ctx: StepContext<EffectLabel>, turn: TurnCard, view: ReplyView): void {
     if (turn.sealed || turn.creationFailed) return;
     turn.view = view;
     if (writer.writing || !writeIntervalElapsed(writer.lastWriteAt, now())) {
-      writer.pending = { turn, view };
-      scheduleCardDue();
+      queuePending(turn, view);
       return;
     }
-    writer.pending = { turn, view };
+    writer.pending.delete(turn);
     writer.writing = true;
     cardEffect(ctx, "reply", () => writeReplyCard(state.chatId, turn, view), { turn });
   }
@@ -462,6 +479,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
    * 收尾/过期这类必须写的内容：建卡在途时不另发一张卡（见“回复卡写协调器”的说明），
    * 积着等前一次拿到 messageId，cardDue 时会走 updateCard。没有在途写入时立即写，
    * 不受节流限制。finalize 随 pending 走，延后写卡时提醒仍只发一次。
+   * 建卡已经失败（creationFailed）时把正文并进文字提醒发出（发布版行为）。
    */
   function writeReplyCardNow(
     ctx: StepContext<EffectLabel>,
@@ -470,32 +488,36 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     finalize?: { reminder: string; view: ReplyView; chatId: string },
   ): void {
     turn.view = view;
-    if (turn.creationFailed) return;
-    if (writer.writing) {
-      writer.pending = { turn, view, ...(finalize ? { finalize } : {}) };
-      scheduleCardDue();
+    if (turn.creationFailed) {
+      if (finalize) noticeFinalize(ctx, finalize);
       return;
     }
-    writer.pending = { turn, view, ...(finalize ? { finalize } : {}) };
+    if (writer.writing) {
+      queuePending(turn, view, finalize);
+      return;
+    }
+    writer.pending.delete(turn);
     writer.writing = true;
     cardEffect(ctx, "reply", () => writeReplyCard(state.chatId, turn, view), finalize ? { finalize } : { turn });
   }
 
   function stepCardDue(ctx: StepContext<EffectLabel>): void {
-    const pending = writer.pending;
-    if (pending === null || writer.writing) return;
-    const { turn, view, finalize } = pending;
-    if (turn.creationFailed) {
-      writer.pending = null;
-      return;
-    }
+    if (writer.writing || writer.pending.size === 0) return;
     if (!writeIntervalElapsed(writer.lastWriteAt, now())) {
       scheduleCardDue();
       return;
     }
-    writer.pending = null;
-    writer.writing = true;
-    cardEffect(ctx, "reply", () => writeReplyCard(state.chatId, turn, view), finalize ? { finalize } : { turn });
+    // 每拍写一张卡（写卡串行链一次只推一个）；建卡已失败的直接出文字提醒。
+    for (const [turn, entry] of writer.pending) {
+      writer.pending.delete(turn);
+      if (entry.turn.creationFailed) {
+        if (entry.finalize) noticeFinalize(ctx, entry.finalize);
+        continue;
+      }
+      writer.writing = true;
+      cardEffect(ctx, "reply", () => writeReplyCard(state.chatId, entry.turn, entry.view), entry.finalize ? { finalize: entry.finalize } : { turn: entry.turn });
+      return;
+    }
   }
 
   // ---- 效果翻译：把 state.ts 纯函数给出的效果接到对应的 I/O ----
@@ -681,7 +703,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       finalizeTerminalTurn(ctx, endRow, t, { text: atDone, incomplete: false });
       return;
     }
-    bound.finalWait = { seen: atDone, remaining: FINAL_WAIT_POLLS };
+    bound.finalWait = { seen: atDone, remaining: FINAL_WAIT_POLLS, turn: t, row: endRow };
   }
 
   /** 写最终卡 + 发完成提醒；卡片操作失败才把正文并进提醒（正文不至于丢）。 */
@@ -693,7 +715,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   ): void {
     const bound = state.bound;
     if (!bound) return;
-    bound.finalWait = null;
+    // 只在收尾的仍是当前跟踪的那张卡时清 finalWait：兜底画面迟到时可能已在跟踪新回合。
+    if (bound.turn === turn) bound.finalWait = null;
     const view = terminalFinalView(endRow, turn, body.text, body.incomplete, now());
     const reminder = `${endRow.title} · ${PHASE.DONE}`;
     const chatId = state.chatId;
@@ -1088,7 +1111,8 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const delivery: DeliveryState = decision.kind === "send" ? "claimed" : (decision.kind === "queue" || decision.kind === "interrupt") ? "accepted" : "rejected";
     persisted.deliveries[msg.messageId] = { state: delivery, at: now() };
     trimInMemory();
-    await ctx.save();
+    const ok = await ctx.save();
+    if (ok) markSaved(state); else markSaveRetry(state);
     // 手发的 deliveries 写盘失败照常发送：重启后飞书不会重投同一条已处理的消息。
     if (decision.kind === "send") opRecords.set(opId, { messageId: msg.messageId });
     dispatchRuleEffects(ctx, applied.effects);
@@ -1212,18 +1236,20 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       })));
       return;
     }
-    // 终端：读一次最新状态再画卡（句柄可能刷新）。
+    // 终端：读一次最新状态再画卡（句柄可能刷新）。轮询失败要区分出来（不能报成“终端不存在”）。
     if (bound.target.kind !== "terminal") return;
     const ref: TerminalRef = { worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: bound.target.handle };
+    const opId = ctx.nextOpId();
+    opRecords.set(opId, { generation: bound.generation, workspaceId: bound.target.worktreeId });
     ctx.effect({
-      opId: ctx.nextOpId(),
+      opId,
       label: { kind: "query", purpose: "status" },
-      run: async () => orca.getTerminalFresh(ref).catch(() => null),
+      run: () => orca.getTerminalFresh(ref),
     });
   }
 
   /** /history 与历史卡的“更早”：先校验位置，再读一页（效果），回执后发卡、记位置。 */
-  async function sendHistory(ctx: StepContext<EffectLabel>, chatId: string, more: boolean, expectedMessageId: string | null): Promise<void> {
+  function sendHistory(ctx: StepContext<EffectLabel>, chatId: string, more: boolean, expectedMessageId: string | null): void {
     const bound = state.bound;
     if (!bound) {
       notice(ctx, chatId, state.switching !== null ? "切换中，请稍后重新查询历史。" : "当前未绑定终端，请先选择终端。");
@@ -1335,8 +1361,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       if (!ref?.handle) {
         return connected ? { ok: false, why: "terminal-gone" } : { ok: false, why: "not-connected" };
       }
-      const summary = await orca.getTerminalFresh(ref).catch(() => null);
-      if (!summary) return { ok: false, why: connected ? "terminal-gone" : "not-connected" };
+      // 轮询失败要区分出来：短暂失败不能报成“终端不存在”，否则会误导并解绑。
+      let summary: TerminalSummary | null;
+      try {
+        summary = await orca.getTerminalFresh(ref);
+      } catch {
+        return { ok: false, why: "not-connected" };
+      }
+      if (!summary) return { ok: false, why: "terminal-gone" };
       if (!summary.handle) return { ok: false, why: "terminal-starting" };
       return { ok: true, terminal: summary };
     };
@@ -1839,14 +1871,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
     // done 之后还在等 lastAssistantMessage 回填：每个周期递减，归零走画面兜底。
     if (bound.finalWait) {
-      bound.finalWait.remaining -= 1;
-      if (bound.finalWait.remaining <= 0) {
+      const fw = bound.finalWait;
+      fw.remaining -= 1;
+      if (fw.remaining <= 0) {
         bound.finalWait = null;
-        const rowNow = row ?? (bound.view !== "unknown" && bound.view.kind === "terminal" ? bound.view.row : null);
+        const rowNow = fw.row;
         if (rowNow) {
-          const handle = termTarget.handle;
+          const handle = rowNow.handle ?? termTarget.handle;
           const op = ctx.nextOpId();
-          opRecords.set(op, { screenTurn: bound.turn });
+          // 兜底画面绑定发起收尾时的那张回复卡：新回合可能已经开始，不能写错卡。
+          opRecords.set(op, { screenTurn: fw.turn, screenRow: fw.row });
           ctx.effect({
             opId: op,
             label: { kind: "readScreen", generation: bound.generation, target: termTarget, purpose: "final" },
@@ -1871,7 +1905,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
             const handle = row.handle ?? termTarget.handle;
             if (handle) {
               const op = ctx.nextOpId();
-              opRecords.set(op, { screenTurn: bound.turn });
+              opRecords.set(op, { screenTurn: bound.turn, screenRow: row });
               ctx.effect({
                 opId: op,
                 label: { kind: "readScreen", generation: bound.generation, target: termTarget, purpose: "final" },
@@ -2109,6 +2143,15 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   /** 终端核对（发送前的两步）：核对通过才派发 send；出队的要先写盘。 */
   async function doneVerify(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "verify" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): Promise<void> {
     const key = targetKey(label.target);
+    // 迟到的核对（核对期间切走/切换过 A→B→A）：绑定代次已变，不发送、不动当前绑定与队列，
+    // 只结清本操作。出队的消息仍在队首，等回到它时再走一遍。
+    const boundNow = state.bound;
+    const currentGen = boundNow !== null && boundNow.generation === label.generation && targetKey(boundNow.target) === key;
+    if (!currentGen) {
+      releaseSlot(state, key, "write", opId);
+      if (label.hand) notice(ctx, state.chatId, "切换中：此消息未发送，请切换后重发。");
+      return;
+    }
     const error = !outcome.ok;
     const row = error ? null : outcome.value === null || outcome.value === undefined ? null : asTerminalSummary(outcome.value);
     const plan = planTerminalSend(state, { key, opId, label, row, error });
@@ -2336,10 +2379,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const screen = outcome.ok && Array.isArray(outcome.value) ? outcome.value as string[] : [];
     const screenTurn = rec?.screenTurn;
     if (label.purpose === "final") {
-      // 结果回来时若已开始新回合（bound.turn 换了），这段画面只属于旧回合，不写到新卡上。
-      if (screenTurn === undefined || screenTurn !== bound.turn) return;
-      const row = bound.view !== "unknown" && bound.view.kind === "terminal" ? bound.view.row : null;
-      if (row) finalizeTerminalTurn(ctx, row, bound.turn, { text: screen.join("\n"), incomplete: true });
+      // 兜底画面绑定的是发起收尾时的那张回复卡（screenTurn）；结果回来时新回合可能已经开始，
+      // 也只写旧卡，不动新回合。screenTurn === null 表示收尾时没有卡，按无卡收尾处理。
+      if (screenTurn === undefined) return;
+      const row = rec?.screenRow ?? (bound.view !== "unknown" && bound.view.kind === "terminal" ? bound.view.row : null);
+      if (row) finalizeTerminalTurn(ctx, row, screenTurn, { text: screen.join("\n"), incomplete: true });
       return;
     }
     if (label.purpose === "reply") {
@@ -2633,14 +2677,18 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       const next = value as ShellJob;
       const index = persisted.shellJobs.findIndex((j) => j.id === next.id);
       if (index < 0) return;
+      // “已通知”以落盘记录为准（按 id 判重）：kill 的死活确认与定时轮询会重叠，
+      // 两个结果都带回同一个已结束的任务时，只允许发一次结果卡。
+      const prev = persisted.shellJobs[index];
+      const alreadyNotified = prev?.notified === true || next.notified === true;
       const changed = next.endedAt !== rec.job.endedAt || next.exitCode !== rec.job.exitCode;
-      persisted.shellJobs[index] = next;
+      persisted.shellJobs[index] = { ...next, notified: alreadyNotified };
       if (!changed) return;
       {
         const ok = await ctx.save();
         if (ok) markSaved(state); else markSaveRetry(state);
       }
-      if (next.endedAt !== null && !next.notified) {
+      if (next.endedAt !== null && !alreadyNotified) {
         persisted.shellJobs[index] = { ...next, notified: true };
         {
           const ok = await ctx.save();
@@ -2676,7 +2724,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       if (writer.writing) {
         writer.writing = false;
         writer.lastWriteAt = now();
-        if (writer.pending !== null) scheduleCardDue();
+        if (writer.pending.size > 0) scheduleCardDue();
       }
     }
     if (!outcome.ok) {
@@ -2740,8 +2788,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           if (messageId !== null && !turn.messageId) turn.messageId = messageId;
           else if (messageId === null && !turn.messageId && !turn.creationFailed) {
             // 建卡超时（写卡链兜底放行）：不知道建没建成，下个节流间隔用最新内容重试。
-            writer.pending = { turn, view: turn.view };
-            scheduleCardDue();
+            queuePending(turn, turn.view);
           }
         } else if (rec?.finalize) {
           const { reminder, chatId } = rec.finalize;
@@ -2839,13 +2886,16 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         }
         const bound = state.bound;
         if (!bound || bound.target.kind !== "terminal") return;
-        if (terminal.handle && terminal.handle !== bound.target.handle) {
+        // 只在代次与目标都未变时才写回句柄：迟到的 /status（期间切过）不得改当前绑定。
+        const sameGen = rec?.generation === state.generation;
+        if (sameGen && terminal.handle && terminal.handle !== bound.target.handle) {
           bound.target = { kind: "terminal", worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: terminal.handle };
           syncBinding(bound.target);
           const ok = await ctx.save();
           if (ok) markSaved(state); else markSaveRetry(state);
         }
-        cardEffect(ctx, "current", () => feishu.sendCard(state.chatId, cards.current({ terminal, workspace: workspaceOf(bound.target) })));
+        const workspace = orca.listWorkspaces().find((w) => w.id === (rec?.workspaceId ?? bound.target.worktreeId)) ?? null;
+        cardEffect(ctx, "current", () => feishu.sendCard(state.chatId, cards.current({ terminal, workspace })));
         return;
       }
       case "history": {
@@ -2910,6 +2960,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
     if (purpose === "installedAgents") {
       notice(ctx, state.chatId, "读不到已安装的 agent CLI，请稍后再试。");
+      return;
+    }
+    if (purpose === "status") {
+      notice(ctx, state.chatId, "Orca 未连接，无法读取当前终端状态。");
       return;
     }
     if (purpose === "workspaceCreate") {

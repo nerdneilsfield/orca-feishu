@@ -353,7 +353,7 @@ Evidence:
 
 C6 各项 → 测试：
 
-- **启动 Chat 并绑定**（`test/session.test.ts` · Chat 启动 (C6)）：「C6: 「启动 agent」→ claude → Chat：launchChat 后自动绑定；新 Chat 还没进快照也不解绑，消息照发」。
+- **启动 Chat 并绑定**（`test/session.test.ts` · R2 事件序列）：「pick_surface(chat)：启动 Chat 后自动绑定，旧会话卡过期，选择卡更新」（R2 重构后取代原「C6: 「启动 agent」→ claude → Chat：launchChat 后自动绑定；新 Chat 还没进快照也不解绑，消息照发」）。
 - **`unsupported` 提示选终端**（同上）：「C6: agent 不支持 Chat：提示选终端，不自动改开终端；形态卡留着，再点“终端”照常启动」；「C6: Chat 开不出来：如实转告原因，不切换；CLI 没返回也一样」。终端的启动多了一步选形态，原用例改写为「A8: 「启动 agent」先列出已安装的 CLI，点一个先问形态，点“终端”才启动并自动绑定；agent 还没报到时显示启动中」；卡片见 `test/cards.test.ts`「形态卡：终端 / Chat 两个按钮带 surface、agent、revision 和 workspace；surface 落在 value 前 128 个字符里」。
 - **`/close`**（`test/session.test.ts` · Chat /close (C6)）：「C6: Chat 的 /close：closeChat 成功后解除绑定、清掉队列，之后不再往它发任何东西」；「C6: /close 等待期间队列不出队；等待期间切到别的目标时只报告，不动新绑定」；「C6: /close 关不掉（…）：如实转告，绑定和队列都保留」（`not_connected`、`incompatible`、`unknown`、`rejected` 各一份）；「C6: Chat 接口不可用时 /close 不发 RPC，回固定文案；有消息在发送时先不关；未绑定时有提示」。
 - **`/history` 分页与回退**（`test/session.test.ts` · Chat /history (C6)）：「C6: Chat 接口可用时走 RPC 分页：/history more 带上一页的 olderCursor；翻页按钮只认发出来的那张卡」；「C6: Chat 接口不可用时回退 agent read，在最近 100 条里向前翻，卡片注明来源」；「C6: 用 RPC 翻到一半接口不可用：位置不动并说明；恢复后接着翻」；卡片见 `test/cards.test.ts`「Chat 历史：角色与工具调用都列出；回退 CLI 时注明来源，没有更早就不放“更早”」。

@@ -325,7 +325,7 @@ R2 删掉的旧测试里有一批验证的是用户可见行为，读代码看�
 | --- | --- |
 | 重启/在途 | 「重启时发现在途记录：不重发，提示“可能已经发出”，记录清掉」；「出队前先把队首移进在途并落盘：发送途中队列里没有它」 |
 | `/shell` | 「危险命令确认后按原样执行；引号与管道不切碎；cwd 是绑定 workspace 目录」；「/shell 列出任务、/shell log 看输出、/shell kill 发终止信号」；「shell 任务结束后结果只发一次，重开也不重复报告」 |
-| 选择卡/多终端 | 「选 workspace → 选终端 → 绑定；运行中的终端不发送任何东西」；「新开终端（普通 shell）绑定后：手发 echo hi 照常送进终端」；「目标终端不存在时不切换，保留原绑定」；「同一个 paneKey 换了新句柄：发送前刷新绑定，用新句柄发」；「选择卡：新开终端、启动 agent（终端形态）自动绑定；/new 建 workspace；/sessions 弹卡」 |
+| 选择卡/多终端 | 「选 workspace → 选终端 → 绑定；运行中的终端不发送任何东西」；「新开终端（普通 shell）绑定后：手发 echo hi 照常送进终端」；「目标终端不存在时不切换，保留原绑定」；「同一个 paneKey 换了新句柄：发送前刷新绑定，用新句柄发」；「选择卡：新开终端、启动 agent（终端形态）自动绑定；/new 建 workspace；/sessions 弹卡」；「pick_surface(chat)：启动 Chat 后自动绑定，旧会话卡过期，选择卡更新」 |
 | 安全 | 「群聊里点被转发的短卡或选择卡：一律拒绝，绑定不变」 |
 | 去重 | 「未绑定、命令期间消费过的消息，重投后不会穿透到终端」 |
 | 目标消失 | 「终端 agent 行消失：回复卡封口，清队列并说明丢了哪几条」；「Chat 会话不在了（读到 null）：解绑」；「隐藏导致的行消失不解绑：绑定与队列都保留，也不发提醒」 |
@@ -395,3 +395,29 @@ R2 删掉的旧测试里有一批验证的是用户可见行为，读代码看�
 
 
 
+
+## 代码审阅处理（第二轮）
+
+两位外部审阅者（GPT-6.2、Gemini 4）复审 `16d79fb..ff3de6a` 后提出的 10 项（前 5 项阻断），逐条修法与测试如下。规则同上一轮：先在公开入口按事件顺序写会失败的测试；“重启后”的断言查落盘快照。**测试时钟**用 `drive.advance(ms)` 越过回复卡的 1000ms 节流窗（节流靠 `writeIntervalElapsed` 的固定 1 秒，`scheduleCardDue` 的定时器按注入的 `cardWriteIntervalMs` 到点醒来），回复卡的重复提醒因此能测出来。
+
+1. 【阻断】回复卡写协调器：
+   - 立即派发时不再留下待写记录（`writer.pending.delete(turn)`），否则节流到期会把同一内容再写一遍、完成提醒发两次。
+   - `writer.pending` 由单槽改为按回合（`Map<TurnCard,…>`）：新回合的进展不覆盖上一回合还没写出的终态与完成提醒，切换时旧卡的过期写入也不被覆盖；`stepCardDue` 每拍只写一张，写完的从表里删。
+   - `writeReplyCardNow` 遇到 `turn.creationFailed` 时把正文并进文字提醒发出（发布版行为）。
+   - 测试：「正常收尾只发一次提醒：推进时间超过节流窗后仍是一条」「建卡在途时回合结束、紧接着新回合开始：两回合的终态与提醒都不丢」「建卡失败时回合结束：正文并进文字提醒发出」。
+2. 【阻断】迟到的核对与 `/status` 结果不改当前绑定：
+   - `doneVerify` 先比绑定代次与目标；代次已变（含 A→B→A）就只结清本操作：不发送、不清绑定与队列（手发回“切换中：此消息未发送，请切换后重发。”，出队消息留在队首）。
+   - `/status` 的查询记下发起时的代次与 workspace，`doneQuery` 只在代次未变时才写回句柄，否则只回查询结果。
+   - 测试：「A 发消息、核对在途时切到 B、A 的核对迟到…」（上一轮）与「手发给终端 A、核对在途时切走、核对发现 A 不在：按“切换中”报告，不动当前绑定」；新增「/status 结果迟到（已切到 B）：不改 B 的绑定；/close 关的是 B」「A→B→A 期间第一次核对迟到返回“不存在”：不影响当前绑定与队列」。
+3. 【阻断】终端出队只在 `done` 时发送：核对结果看到 `waiting`/`blocked`/其它非 `done` 就放回队首、释放写槽，等下一次 `done`（`planTerminalSend` 新增该分支，`steer` 手发例外不变）。测试：session「终端核对期间进入 waiting：出队不发送、留队首；下一个 done 才发」；state「核对时终端进了 waiting/blocked（非 done）：出队不发送、留队首，等下一次 done」。
+4. 【阻断】普通 shell 终端的出队照常发送：删掉 `planTerminalSend` 里“出队必须有 agent 行”的拒发分支（agent 退出时已按设计清空该终端队列，shell 上只可能是它作为 shell 时排进来的）。测试：「普通 shell 连发两条：第二条在第一条 CLI 调用返回前入队，之后照常发出」；state「手发的核对结果：…出队遇普通 shell 照常发」。原「排队消息发给已退出 agent 的终端」按新行为改写。
+5. 【阻断】收尾兜底画面绑定发起收尾时的那张回复卡：`finalWait` 记下收尾时的回合与行，兜底读取用它，`doneReadScreen(final)` 不再要求 `screenTurn === bound.turn`——新回合在读取发起前或发起后开始，都只写旧卡、不影响新回合。测试：「收尾的画面读取迟到（读取发起后新回合开始）：A 的收尾与提醒不丢，B 的卡不被标成已完成」「收尾的画面读取（新回合在读取发起前开始）：…」。
+6. `getTerminalFresh` 的异常要区分出来：`/status` 不再吞成 null，失败走 `handleQueryFailure` 回“Orca 未连接，无法读取当前终端状态。”；`probeTerminal` 抛错按 `not-connected` 处理（回“未切换：Orca 未连接，保留原绑定。”），不报成“终端不存在”。测试：「/status 轮询失败…」「切换核对轮询失败…」。
+7. `forwardText` 入队后写盘失败置 `markSaveRetry`，下一个成功 tick 补写。测试：「入队写盘失败：磁盘恢复后的成功 tick 补写，快照里有这条消息」。
+8. `/shell kill` 的死活确认与定时轮询重叠时，结果卡只发一次：`doneShell` 的判重以落盘记录的 `notified` 为准（不只看本次结果里的 `notified`），避免第二个轮询把 `notified` 覆盖回 false 再发一遍。测试：「/shell kill 的死活确认与定时轮询重叠：结果卡只发一次」。
+9. 补 `pick_surface(surface:"chat")` 的事件序列测试：启动 Chat 后自动绑定、旧会话的回复卡被置为过期、选择卡就地改成“当前 Chat”。测试：「pick_surface(chat)：启动 Chat 后自动绑定，旧会话卡过期，选择卡更新」。并把 `2026-11-25-chat-support.md` 中引用已不存在的「C6: 「启动 agent」→ claude → Chat…」那一行改指本测试；`session-executor.md` 的“补回覆盖”表补上本测试。
+10. 删 `sendHistory` 多余的 `async`（无 `await`）。
+
+### 冒烟（第二轮）
+
+本轮 `~/.orca/cli/bin/orca-ide status --json` 返回 `ok: true`（orcad 可用），按约定不启动/重启 Orca，跑了真实冒烟（脚本 `/tmp/orca-feishu-chat/r2fix2-smoke/smoke.ts`，未进仓库）：真 `createOrcaPort` + 真 `createSession` + 真文件状态存储 + 真 host shell，假飞书；在测试 worktree `/tmp/orca-feishu-spike/repo` 里新开终端、自动绑定、`/status`、`/shell echo …`、`/close`，7 项全 PASS，收尾后该 worktree 的 `liveTerminalCount` 为 0。

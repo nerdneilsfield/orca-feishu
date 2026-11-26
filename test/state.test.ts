@@ -846,12 +846,23 @@ describe("终端发送两步（核对 → 发送）", () => {
     expect(s.bound!.sent).toBeNull();
   });
 
-  it("终端只剩普通 shell（agent 退出）或核对异常：写槽释放、消息留在队首；同一条只提示一次", () => {
+  it("核对时终端进了 waiting/blocked（非 done）：出队不发送、留队首，等下一次 done", () => {
+    for (const state of ["waiting", "blocked"] as const) {
+      const { s } = claimedTerm();
+      const outcome = plan(s, { row: rawRow(state) });
+      if (outcome.kind !== "restored") throw new Error("expected restored");
+      expect(opsOf(s, TERM_KEY).writeSlot).toBeNull();
+      expect(s.queue[TERM_KEY]!.map((m) => m.id)).toEqual(["m1"]);
+      expect(s.inFlight[TERM_KEY]).toBeUndefined();
+    }
+  });
+
+  it("终端核对异常：写槽释放、消息留在队首；同一条只提示一次", () => {
     const { s } = claimedTerm();
-    const shell = plan(s, { row: rawRow("done", { agent: null, state: null, stateStartedAt: null }) });
-    if (shell.kind !== "restored") throw new Error("expected restored");
+    const errored = plan(s, { row: null, error: true });
+    if (errored.kind !== "restored") throw new Error("expected restored");
     expect(opsOf(s, TERM_KEY).writeSlot).toBeNull();
-    expect(textsOf(shell.effects)).toEqual(["排队的消息还没发出：这个终端已经没有 agent 了，请重新选择。仍保留在队列中，稍后自动再试；/queue 可查看或清空。"]);
+    expect(textsOf(errored.effects)).toEqual(["排队的消息还没发出：Orca 暂时不可用。仍保留在队列中，稍后自动再试；/queue 可查看或清空。"]);
     expect(s.queue[TERM_KEY]!.map((m) => m.id)).toEqual(["m1"]);
     // 同一条消息接着核对异常：不再提示。
     claimDequeue(s, TERM_KEY, "op-verify2");
@@ -862,9 +873,9 @@ describe("终端发送两步（核对 → 发送）", () => {
     const fresh = stateOf(boundOf(termTarget(), termRow("done")));
     placeQueued(fresh, TERM_KEY, msg("m9"), "tail");
     claimDequeue(fresh, TERM_KEY, "op-verify");
-    const errored = plan(fresh, { row: null, error: true });
-    if (errored.kind !== "restored") throw new Error("expected restored");
-    expect(textsOf(errored.effects)).toEqual(["排队的消息还没发出：Orca 暂时不可用。仍保留在队列中，稍后自动再试；/queue 可查看或清空。"]);
+    const errored2 = plan(fresh, { row: null, error: true });
+    if (errored2.kind !== "restored") throw new Error("expected restored");
+    expect(textsOf(errored2.effects)).toEqual(["排队的消息还没发出：Orca 暂时不可用。仍保留在队列中，稍后自动再试；/queue 可查看或清空。"]);
   });
 
   it("终端不在了：写槽释放、这条报告；消息留在队首，解绑由 R2 的绑定丢失处理", () => {
@@ -876,7 +887,7 @@ describe("终端发送两步（核对 → 发送）", () => {
     expect(textsOf(outcome.effects)).toEqual(["绑定的终端已不存在，消息未发送。"]);
   });
 
-  it("手发的核对结果：忙了按普通消息入队；普通 shell 手发照发；出队遇普通 shell 拒发", () => {
+  it("手发的核对结果：忙了按普通消息入队；普通 shell 手发照发；出队遇普通 shell 照常发", () => {
     const busy = stateOf(boundOf(termTarget(), termRow("done")));
     opsOf(busy, TERM_KEY).writeSlot = "op-v"; // 手发核对的写槽
     const planBusy = planTerminalSend(busy, {
@@ -899,17 +910,19 @@ describe("终端发送两步（核对 → 发送）", () => {
     if (planShell.kind !== "ready") throw new Error("expected ready");
     expect(planShell.effect.text).toBe("hi");
 
-    // 出队（hand 为 null，含打断排队后的那条）遇到普通 shell：拒发、留在队首。
+    // 出队（hand 为 null，含打断排队后的那条）遇到普通 shell：照常发送、移进在途。
     const dequeue = stateOf(boundOf(termTarget(), termRow("done")));
-    placeQueued(dequeue, TERM_KEY, msg("m1", "给 agent 的"), "tail");
+    placeQueued(dequeue, TERM_KEY, msg("m1", "给 shell 的"), "tail");
     opsOf(dequeue, TERM_KEY).writeSlot = "op-v";
     const planDequeue = planTerminalSend(dequeue, {
       key: TERM_KEY, opId: "op-v",
       label: { kind: "verify", generation: 1, target: termTarget(), hand: null },
       row: rawRow("done", { agent: null, state: null, stateStartedAt: null }), error: false,
     });
-    if (planDequeue.kind !== "restored") throw new Error("expected restored");
-    expect(textsOf(planDequeue.effects)).toEqual(["排队的消息还没发出：这个终端已经没有 agent 了，请重新选择。仍保留在队列中，稍后自动再试；/queue 可查看或清空。"]);
+    if (planDequeue.kind !== "ready") throw new Error("expected ready");
+    expect(planDequeue.effect.text).toBe("给 shell 的");
+    expect(dequeue.inFlight[TERM_KEY]!.id).toBe("m1");
+    expect(dequeue.queue[TERM_KEY]).toBeUndefined();
   });
 
   it("手发核对通过：不移动在途，步骤直接派发（手发的写盘失败不挡发送）", () => {

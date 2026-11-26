@@ -50,13 +50,13 @@ orca-feishu 只回应一个用户，用 open_id 识别。open_id 以 `ou_` 开�
 
 ## 4. 安装并启动
 
-在运行 `orcad` 的机器上全局安装（需要 Node.js 22 或更高版本）：
+在运行 `orcad` 的机器上从最新的 GitHub Release 全局安装（需要 Node.js 22 或更高版本）：
 
 ```bash
-npm install -g @nerdneilsfield/orca-feishu
+npm install -g https://github.com/nerdneilsfield/orca-feishu/releases/latest/download/orca-feishu.tgz
 ```
 
-安装后得到命令 `orca-feishu`。`orca-feishu --help` 打印用法。
+安装后得到命令 `orca-feishu`。`orca-feishu --help` 打印用法。要装某一个固定版本，用那个版本自己的附件：`npm install -g https://github.com/nerdneilsfield/orca-feishu/releases/download/v<版本>/orca-feishu-<版本>.tgz`。
 
 配置全部来自环境变量。必填的三项如下，可以在启动进程的 shell 里设置：
 
@@ -171,13 +171,13 @@ orca-feishu 不必在 `orcad` 之后启动。Orca 连不上期间，卡片上显
 重新全局安装最新版本，然后重启进程：
 
 ```bash
-npm install -g @nerdneilsfield/orca-feishu@latest
+npm install -g https://github.com/nerdneilsfield/orca-feishu/releases/latest/download/orca-feishu.tgz
 systemctl --user restart orca-feishu.service
 ```
 
 不用 systemd 时，停掉前台进程再重新运行 `orca-feishu`。
 
-预发布版本（版本号里带 `-`，例如 `0.5.0-rc.1`）发布在 `next` 标签下，上面的命令不会安装它。要试用，用 `npm install -g @nerdneilsfield/orca-feishu@next`。
+上面的 `latest` 链接始终指向最新的正式版。预发布版本（版本号里带 `-`，例如 `0.5.0-rc.1`）在 Release 页面上标为 prerelease，这个链接不会指向它。要试用，直接装那个版本：`npm install -g https://github.com/nerdneilsfield/orca-feishu/releases/download/v<版本>/orca-feishu-<版本>.tgz`。
 
 旧版本使用的 `FEISHU_*`、`STATE_FILE` 和 `ORCA_CLI` 不再读取。升级时，把环境文件里的变量名改成新名字：`ORCA_FEISHU_APP_ID`、`ORCA_FEISHU_APP_SECRET`、`ORCA_FEISHU_OWNER_OPEN_ID`、`ORCA_FEISHU_DOMAIN`、`ORCA_FEISHU_STATE_FILE`、`ORCA_FEISHU_ORCA_CLI`。默认的状态文件路径没有变，所以没有设置过 `STATE_FILE` 的不用改它。
 
@@ -202,7 +202,7 @@ systemctl --user restart orca-feishu.service
 ```bash
 systemctl --user disable --now orca-feishu.service
 rm ~/.config/systemd/user/orca-feishu.service
-npm uninstall -g @nerdneilsfield/orca-feishu
+npm uninstall -g orca-feishu
 ```
 
 停止 orca-feishu 不影响 Orca 里的任何 agent 和终端。它不会删除状态文件和旁边的 `jobs/` 目录。想清掉它们，自己删除 `~/.orca-feishu/`。

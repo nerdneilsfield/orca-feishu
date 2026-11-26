@@ -50,13 +50,13 @@ Alternatively, call the **Obtain user ID via email or mobile number** API, which
 
 ## 4. Install and start
 
-On the machine that runs `orcad`, install globally (Node.js 22 or later):
+On the machine that runs `orcad`, install globally from the latest GitHub Release (Node.js 22 or later):
 
 ```bash
-npm install -g @nerdneilsfield/orca-feishu
+npm install -g https://github.com/nerdneilsfield/orca-feishu/releases/latest/download/orca-feishu.tgz
 ```
 
-This installs the command `orca-feishu`. `orca-feishu --help` prints its usage.
+This installs the command `orca-feishu`. `orca-feishu --help` prints its usage. To install one exact version, use that release's own asset: `npm install -g https://github.com/nerdneilsfield/orca-feishu/releases/download/v<version>/orca-feishu-<version>.tgz`.
 
 All configuration comes from environment variables. The three required ones can be set in the shell that starts the process:
 
@@ -168,16 +168,16 @@ Stopping orca-feishu does not stop agents, because they run inside `orcad`. A tu
 
 ## Upgrade
 
-Install the latest version globally, then restart the process:
+Install the latest release again, then restart the process:
 
 ```bash
-npm install -g @nerdneilsfield/orca-feishu@latest
+npm install -g https://github.com/nerdneilsfield/orca-feishu/releases/latest/download/orca-feishu.tgz
 systemctl --user restart orca-feishu.service
 ```
 
 Without systemd, stop the foreground process and run `orca-feishu` again.
 
-Prerelease versions, those with a `-` in the version such as `0.5.0-rc.1`, are published under the `next` tag and are not installed by the command above. To try one, use `npm install -g @nerdneilsfield/orca-feishu@next`.
+That `latest` link always points at the newest stable release. A prerelease, one whose version contains a `-` such as `0.5.0-rc.1`, is marked as a prerelease on the Release page and is never the release that link serves. To try one, install that release on its own: `npm install -g https://github.com/nerdneilsfield/orca-feishu/releases/download/v<version>/orca-feishu-<version>.tgz`.
 
 Older versions used `FEISHU_*`, `STATE_FILE` and `ORCA_CLI`. These are no longer read. When you upgrade, rename the variables in your environment file: `ORCA_FEISHU_APP_ID`, `ORCA_FEISHU_APP_SECRET`, `ORCA_FEISHU_OWNER_OPEN_ID`, `ORCA_FEISHU_DOMAIN`, `ORCA_FEISHU_STATE_FILE`, `ORCA_FEISHU_ORCA_CLI`. The default state file path did not change, so if you never set `STATE_FILE`, leave it alone.
 
@@ -202,7 +202,7 @@ Stop the process with Ctrl-C, or stop and remove the service:
 ```bash
 systemctl --user disable --now orca-feishu.service
 rm ~/.config/systemd/user/orca-feishu.service
-npm uninstall -g @nerdneilsfield/orca-feishu
+npm uninstall -g orca-feishu
 ```
 
 Stopping orca-feishu does not affect any agent or terminal in Orca. It does not delete the state file or the `jobs/` directory next to it. Delete `~/.orca-feishu/` yourself if you want them gone.

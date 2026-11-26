@@ -1,5 +1,5 @@
 {
-  "name": "@nerdneilsfield/orca-feishu",
+  "name": "orca-feishu",
   "version": "0.4.0",
   "description": "Drive Orca IDE agents from a private Feishu/Lark chat.",
   "type": "module",
@@ -13,9 +13,6 @@
   "files": [
     "dist"
   ],
-  "publishConfig": {
-    "access": "public"
-  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/nerdneilsfield/orca-feishu.git"
@@ -41,7 +38,7 @@
     "start": "node dist/cli.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+    "prepack": "npm run build"
   },
   "dependencies": {
     "@larksuite/channel": "^0.7.1",

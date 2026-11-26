@@ -39,7 +39,7 @@ Chat 形态依赖无文档的 RPC。RPC 不可用，或与当前 Orca 版本不�
 2. 在运行 `orcad` 的机器上全局安装：
 
    ```bash
-   npm install -g @nerdneilsfield/orca-feishu
+   npm install -g https://github.com/nerdneilsfield/orca-feishu/releases/latest/download/orca-feishu.tgz
    ```
 
 3. 设置环境变量并启动。使用 Lark（国际版）时再设 `ORCA_FEISHU_DOMAIN=lark`。也可以把变量写进文件，用 `orca-feishu --env-file <文件路径>` 读入。

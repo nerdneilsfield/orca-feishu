@@ -39,7 +39,7 @@ Chat mode depends on the undocumented RPC. When the RPC is unreachable, or does 
 2. On the machine that runs `orcad`, install globally:
 
    ```bash
-   npm install -g @nerdneilsfield/orca-feishu
+   npm install -g https://github.com/nerdneilsfield/orca-feishu/releases/latest/download/orca-feishu.tgz
    ```
 
 3. Set the environment variables and start. For Lark (international), also set `ORCA_FEISHU_DOMAIN=lark`. You can instead put the variables in a file and load it with `orca-feishu --env-file <path>`.

@@ -76,7 +76,7 @@ interface BoundView {
 
 - **收到文字**：步骤完成去重（`deliveries` 以飞书 `messageId` 为键，不变）、命令解析、按上面的发送方式处理、写盘，登记回复飞书的效果。`closing` 期间手发一律拒绝（与现在一致），队列保留不出队。
 - **推进队列**：每个步骤结束前检查一次当前绑定目标：不忙、队列非空、可用性允许、不在退避中，就取队首，先把它移进在途记录并写盘；**写盘成功才派发发送**，写盘失败则放回队首、不派发，提示一次“状态写盘失败，排队的消息暂停发送”，该目标进入退避，下一个成功 `tick` 时重试（同一故障只提示一次）。
-- **`sent` 的设置点**：在派发真正的写调用（Chat `sendChat`、终端 `terminal send`）的那个步骤里设置，基线取该步骤里的回合标识。终端的发送因此拆成两步：先登记 `verifyTerminal`，它从登记起就**占写槽**（而不是读槽），所以核对期间终端是忙的，不会再出队、不会并发手发、`/close` 会被拒绝；终端出队时，消息在核对通过、即将派发 `send` 的那个步骤里才移进在途并写盘。核对内容是：存在、有 agent 行、刷新句柄，出队还要求不在 `working`。核对结果回来后，步骤再判断一次是否仍可发送，可以就设 `sent` 并登记 `send`。核对自身触发的轮询发生在 `sent` 之前，不会被误认成本轮结束；`send` 内部的立即轮询发生在 `sent` 之后，`done→done` 能被识别。
+- **`sent` 的设置点**：在派发真正的写调用（Chat `sendChat`、终端 `terminal send`）的那个步骤里设置，基线取该步骤里的回合标识。终端的发送因此拆成两步：先登记 `verifyTerminal`，它从登记起就**占写槽**（而不是读槽），所以核对期间终端是忙的，不会再出队、不会并发手发、`/close` 会被拒绝；终端出队时，消息在核对通过、即将派发 `send` 的那个步骤里才移进在途并写盘。核对内容是：存在、刷新句柄；手发不要求 agent 行（普通 shell 终端是“新开终端”的正常用途），出队（含打断排队后的那条）还要求不在 `working` 且有 agent 行。核对结果回来后，步骤再判断一次是否仍可发送，可以就设 `sent` 并登记 `send`。核对自身触发的轮询发生在 `sent` 之前，不会被误认成本轮结束；`send` 内部的立即轮询发生在 `sent` 之后，`done→done` 能被识别。
 - **发送结果**（结清本操作）：`ok` → 删在途；`not_connected`、`incompatible` → 放回队首、撤销 `sent`、该目标进入退避，至少等到下一个在此之后开始的成功 `tick` 才重试（同一条消息连续失败只提示一次）；`rejected`、`not_found` → 删在途、撤销 `sent`、报告；`prompt_blocked` → 删在途、撤销 `sent`、报告“可能已写进输入框但没有提交”、不重发；`unknown` → 删在途、保留 `sent` 继续观察（可能已提交）、报告不确定、不重发。
 - **终端按键**：卡片点击进入步骤，校验 token、绑定，把 `{ key, stateStartedAt, generation, reply }` 加入 `pendingKeys`（每个按键都带它点击时对应的提示和绑定代次，取自被点击的那张卡）；写槽空闲时取一个，登记“刷新终端”效果（同样占写槽，直到发键与读画面结束或比对失败才释放），结果回来后比对：绑定代次未变、终端仍在该提示（状态与 `stateStartedAt` 等于按键记下的值），才登记发键效果，发完再读画面；不一致就不发，并作废剩余同提示的按键。连按 ↓ ↓ Enter 依次执行，不被拒绝。
 - **读（Chat）**：`tick` 时若可用、读槽空闲，登记 `readChatTurn`。它的结果事件里，若有待处理请求或有未结算的请求卡，紧接着登记 `readChatRequests`（同一读槽）。这样请求读取不会被回合读取挤掉。`view === "unknown"` 时第一次成功读取只作基线。
@@ -233,3 +233,115 @@ R2 很大，实现 agent 可以按能通过类型检查的阶段推进，但只�
 ## 现状（并发地图摘要）
 
 2026-11-25 对 `4e5b466` 的只读调研：入口有飞书消息（并发、不被等待）、卡片回调（同一聊天串行、最多 2.5 秒）、`onPoll`（依次调 `startup`、`liveReplies.poll`、`pumpQueue`）、`onChange`、`flushQueue`、`onChatGone`、`onAgentLeft`、`startup` 重试、切换后台任务、`/shell` 定时器、`close`。`pollOnce` 会在 `getTerminalFresh`、`send`、`sendKey` 的 await 中途重入轮询回调。超时：CLI 读 15 秒、写 60 秒；RPC 30 秒；飞书 HTTP 20 秒；写卡 15 秒；关闭宽限 10 秒。
+
+## R2 实施记录
+
+R2 一次切换：`session.ts` 全部入口改为执行器步骤；`orca.ts` 换成 `onTick`；`index.server.ts` 先建执行器并装入磁盘绑定、再 `channel.start`、再投递 `startup`；`live-replies.ts` 只留回合判定与卡片内容纯函数；`notifications.ts` 只留未绑定提醒纯函数；`contracts.ts` 去掉 `LiveReplies`/`BindingScope`/`onChange`/`onPoll` 与旧 `SessionController`。持久状态仍是版本 3、格式不变。
+
+“删除的机制”一节列出的旧机制已全部删除（`sending`、`flushing`、`closingChats`、`chatWrites`/`serializeChatWrite`、`keyWrite`、`switching` 标志、`saveChain`、live-replies 的 `reading` 与 `valid(v)`/`version`、`pumpQueue`、`flushQueue`/`flushQueueOnce` 复查、`onTurnSettled`/`onChatGone`/`onAgentLeft`、`startupState` 重试循环、`waitInterrupt`/`waitChatInterrupt`、await 后的 `isCurrentScope` 复查）。`state.ts` 用槽、`BoundView`、纯规则取代它们。
+
+### 分工
+
+前一个实现 agent（GLM-5.3）完成了绝大部分：`state.ts` 的领域规则与测试、`session.ts` 的步骤化重写、`orca.ts` 的 `onTick`、`live-replies.ts`/`notifications.ts` 纯函数化、`index.server.ts` 装配与大部分测试重写；它撞到用量上限时 `npm test` 有 24 个失败。接手后我做的是：判断这 24 个失败的归属并修完，修补 R2.md 余下的交付，写本节。下面“实现修正”与“测试与设计不符”两小节即接手后的改动；其余代码是前一个 agent 的。
+
+### 验收表对应测试
+
+事件序列测试在 `test/session.test.ts`（48 个），纯规则测试在 `test/state.test.ts`（R1 起就有，按同一张表命名）：
+
+| 验收行 | 测试 |
+| --- | --- |
+| 选中已结束的空闲 Chat | session「选中已结束的空闲 Chat：第一次读取只作基线，不发旧回合的卡和提醒」 |
+| 绑定后第一次读取前发消息 | session「绑定后第一次读取前发消息：按忙入队；读到基线后空闲才发出，回复卡与提醒属于新回合」 |
+| 切回正在运行或等待审批的 Chat | session「切回正在运行的 Chat…」；state「切回正在运行的 Chat：queue 入队；steer 按语义直发」 |
+| 启动后、启动核对完成前收到文字或轮询成功 | session「启动后、启动核对完成前收到文字：按忙处理入队」；state「loadBoundView：磁盘绑定装成 unknown…」 |
+| 启动核对与 tick 的读取 | session「启动核对与 tick 的读取共用读槽：不会并行登记两次」；state「启动核对与 tick 的读取共用读槽…」 |
+| 启动核对结果迟到，绑定已切到 B | session「启动核对结果迟到，绑定已切到 B：只结清本操作，不改 B 的视图」 |
+| 启动时 Chat 一直读不到状态 | session「启动时 Chat 一直读不到状态：连续 3 个成功轮询后提示一次，不随重试清零」；state「状态一直读不到…」 |
+| 读到空闲并出队后桌面开始新回合 | 已知限制，不测 |
+| 出队后、发送结果回来前切走 | session「出队后、发送结果回来前切走：发送结果仍清理在途记录、按结果放回」；state「出队后切走、发送结果才回来：仍按结果结清（放回队首），不动新绑定」 |
+| `/close` 期间手发 | session「/close 期间手发（queue、steer、interrupt）一律拒绝…」；state「关闭中一律拒发…」 |
+| 在 A 上 `/close`、期间切到 B | session「在 A 上 /close、期间切到 B…」；state「在 A 上 /close、期间切到 B：A 的写槽与关闭状态保留…」 |
+| steer 下第一条在途、第二条到达、再 `/close` | session「steer 下第一条在途、第二条到达、再 /close…」；state「steer 下第一条在途…」 |
+| `/close` 结果不确定 | session「/close 结果不确定：丢弃队列并列出…」；state「结果不确定：丢弃队列并列出丢掉的消息…」 |
+| 切换核对进行中手发文字 | session「切换核对进行中手发文字：回“切换中”，不发送」；state「切换进行中一律拒发…」 |
+| interrupt：取消 A 后已开始 B | session「interrupt：取消成功后等受理回合结束；换了新回合 B 在跑也算生效…」 |
+| interrupt：当前回合没有 `turnId` | session「interrupt：没有回合 turnId 时只入队，不取消」；state「interrupt：当前回合没有 turnId…」 |
+| 终端核对自身触发的轮询看到 `done→done` | session「终端核对自身触发的轮询看到 done→done 不当作结束…」 |
+| 出队写盘失败 | session「出队写盘失败：不发送…」（Chat）与「出队写盘失败：终端出队在核对通过、写盘成功才派发」；state「出队写盘失败：放回队首…」 |
+| 发送结果 `not_connected` | session「发送结果 not_connected：放回队首，至少等下一个成功 tick 再试」；state同名 |
+| interrupt：受理时是 A、执行时已是 B | session「interrupt：消息先入队首再取消；受理时是 A、执行时已是 B…」；state「受理时是 A、执行时已切到 B…」 |
+| interrupt：取消失败、超时、切换、进程退出 | session「interrupt：受理后切到别的目标：消息留在原目标的队首」；state「取消失败、超时：提示一次，消息仍在队首…」；退出由队列持久化与重装覆盖（state「loadBoundView…」） |
+| 审批卡发卡途中切换、请求读取倒序 | session「审批卡发卡途中切换：刚发出的卡收到 messageId 后置过期」 |
+| 读回合后紧接读请求 | session「读回合后有待处理请求：接续读请求列表并发卡；点击后写回“已允许”」与「请求读取不倒序…」 |
+| 旧运行时的错误迟到 | `test/orca.test.ts`「旧运行时发出的请求在新运行时才回来报错：不把健康的运行时降级」 |
+| 终端：短回合在立即轮询里 `done→done` | session「短回合 done→done：send 之后的周期识别为本轮结束，提醒一次」 |
+| 终端：旧卡按键 / FIFO 剩余键比对不一致 | session「桌面已处理提示 A 并弹出 B：旧卡按键不发…」；state「桌面已处理提示 A 并弹出 B：比对不一致不发…」 |
+| 终端：连按 ↓ ↓ Enter | session「连按 ↓ ↓ Enter：依次发出，一次只发一个」；state同名 |
+| 终端：`/close` 期间手发、切换期间迟到结果 | session「终端 /close 期间手发…」与「新的切换取代旧的…」 |
+| 写盘失败 | session「写盘失败：执行器继续运行，槽被释放，无永久忙」 |
+| 效果抛错或超时 | session「效果抛错：按 unknown 结清，槽释放，执行器继续」；state「效果抛错/超时（结果 unknown 一类）也释放写槽…」 |
+| `/shell` 与会话操作交错 | session「/shell pwd：启动、结果卡发回；重启后照样跟进，状态文件里 shellJobs 与队列并存」 |
+
+### 实现修正（接手后）
+
+- `doneProbe`（启动可用性探测）现在把探测结果写回 `state.availability`，并把 `state.connected` 置真。否则探测返回 `available` 后、第一个成功 tick 之前，手发仍会按初始 `unreachable` 被拒、切换按未连接被拒——生产里 `orca.start()` 会先投一个 tick 遮住这个窗口，测试暴露了它。
+- 终端“已发出、快照一直 done 没观察到”的收尾改为直接走画面兜底（登记 `readScreen` purpose `final`），不再先设 `finalWait` 等 3 个周期；与旧实现一致（旧 `finalize` 在 unobserved 分支就是用 `screenFallback`，只有 `done` 变化事件才等回填）。
+- 修掉六处 `cardEffect(…, () => writeCard(() => feishu.updateCard(…)))` 的双重包裹：`cardEffect` 已经用 `writeCard` 包裹过一次，内层再包导致 `cardChain` 自等（外层的 `run` 等内层，内层又等外层的 `cardChain`），要等满 10 秒写卡超时才放行；表现为 `/close` 期间切换后卡住。改成直接传 `() => feishu.updateCard(…)`。
+- 终端发送前核对发现终端不在了（`row === null`）时，除报告外按“绑定丢失”处理：`loseBinding` 丢队列、解绑、回选择卡（带 `expected` 目标，切走时不误伤）。设计把这一步留给 R2。
+
+### 删除的测试与理由
+
+旧测试按“并发机制 + 各自模块内部状态”来写，重构后那些机制不存在了，逐条改成事件序列测试：
+
+- `test/live-replies.test.ts`：旧文件 50 个 `it`（回复卡、忙闲、需要处理卡、unobserved、agent 离开、Chat 回合、审批提问、取消、结论与可用性、审阅修复二/四轮）。这些行为现在由纯函数（`turnEnded`、`chatReplyView`、`requestCardOf`、`renderRequestCard`、`respondNote`、`newAttention`、`writeIntervalElapsed`）+ 执行器步骤实现；纯函数测试保留、场景测试迁到 `test/session.test.ts` 的事件序列。
+- `test/notifications.test.ts`：旧文件 10 个 `it`（`registerNotifications` 订阅 `onChange`/`onPoll`、去重、绑定判断）。`registerNotifications` 已删除，改为 `unboundNotice`/`noticeKey` 纯函数测试；发送、去重与绑定判断的序列测试在 `session.test.ts`「tick：未绑定终端的回合结束发短卡…」。
+- `test/session.test.ts`：旧文件 112 个 `it`（选择终端、忙闲、队列、打断、关闭、切换、按键、/history、/shell、在途记录、Chat 四轮审阅修复等）。与行为相关的迁成 48 个事件序列测试；只验证旧并发机制（`sending`/`flushing`/`switching`/`serializeChatWrite`/`saveChain`/`startupPending` 等在途复查）的用例删除，对应语义改由 R1 的 `test/state.test.ts` 纯规则测试覆盖。
+- `test/channel.test.ts`：`SessionController` 换成新接口（`postStartup`/`postTick`/`idle`），删掉不再存在的 `liveReplies`、`pumpQueue`、`currentScope`、`markNotified` 桩；`channel` 的 2.5 秒竞速测试保留。
+- `test/orca.test.ts`：`onPoll`/`onChange` 测试改为 `onTick`（成功带变化与可用性、失败只有 seq、seq 单调）。
+
+### 测试与设计不符（按设计改测试）
+
+先前 agent 留下的测试里有若干与设计或既有行为不符，按行为修正（不改弱断言）：
+
+- 多处在效果被 gate 按住时用 `await drive.text()/card()/tick()`，而 `idle()` 明确要等效果回投，会挂死。新增 `drive.post()`（投递不等 idle）与 `drive.postCard()`（返回响应 Promise、不等 idle），这些用例改用 `post`/`postCard` + `flush`。
+- `chatTurns` 脚本按“启动核对读一次、tick 再读一次”共两次读取来写；原来有几处少放一项，导致手发时已空闲。补齐脚本。
+- 选择卡动作（`select_terminal`/`select_chat`）要求 `pickerMessageId`/`pickerRevision` 与真实发出的那张卡一致；原来几处拿一个从没发过的 `"picker-card"`/revision 1 去点，被当成过期。这些“切换”场景改用短卡动作 `switch_terminal`/`switch_chat`（本来就为短卡切换准备），或在关掉的目标上验证“已关闭”标记。
+- 终端完成提醒的期望少了手发的“Orca 已受理…”一条（既有行为一直有）；补上。`/close` 当前绑定分支只发一条文字（丢弃列表并进这一条），原来写的 `lines().at(-2)` 应为 `at(-1)`；非当前绑定分支才是两条。
+- `/queue clear` 清掉打断等待后，不该再有“打断没有生效”提示，期望由 1 改为 0，并补断言打断确已受理。
+- 启动时 Chat 接口不可用会先发“上次绑定的 Chat 现在只读…”，手发拒绝文案是最后一条；断言改为看最后一条并包含只读提示。
+- 终端“发送结果 not_found”用例原来没让终端消失、也没造排队消息；改为发消息前把终端从快照删掉，验证“绑定丢失回选择卡”。写盘失败用例先空闲手发（照发）再忙时入队，做出队写盘失败。效果抛错用例按设计（unknown 保留 `sent`）先走完观察期再发下一条。
+- 只读查询用例断言用真实卡片生成器，`/overview` 卡里没有字面 `"workspace"`，改用工作区名 `master`。
+- 请求读取次数：启动读取与 tick 读取各接续一次请求读取，实际是 2 次（原写 1 次）。
+
+### 冒烟
+
+本机 `~/.orca/cli/bin/orca-ide status --json` 返回 `runtime_unavailable`（`Orca is usually busy or restarting` 一类），等约 30 秒重试仍不可用。按任务约定不启动/重启 Orca，**真实冒烟跳过**，未在测试 worktree 里做任何操作、未新建测试仓库文件。R3 需在 orcad 可用时补跑：Chat 全部场景、终端发消息/连按键/切换/`/close`、`/shell`。
+
+### 补回的覆盖
+
+R2 删掉的旧测试里有一批验证的是用户可见行为，读代码看没有回归，但丢了回归保护。按 `/tmp/orca-feishu-chat/R2-TESTS.md` 的 12 组补成事件序列测试（`test/session.test.ts`，33 个），预期取自 `7b7c46a` 的旧测试：
+
+| 组 | 测试名 |
+| --- | --- |
+| 重启/在途 | 「重启时发现在途记录：不重发，提示“可能已经发出”，记录清掉」；「出队前先把队首移进在途并落盘：发送途中队列里没有它」 |
+| `/shell` | 「危险命令确认后按原样执行；引号与管道不切碎；cwd 是绑定 workspace 目录」；「/shell 列出任务、/shell log 看输出、/shell kill 发终止信号」；「shell 任务结束后结果只发一次，重开也不重复报告」 |
+| 选择卡/多终端 | 「选 workspace → 选终端 → 绑定；运行中的终端不发送任何东西」；「新开终端（普通 shell）绑定后：手发 echo hi 照常送进终端」；「目标终端不存在时不切换，保留原绑定」；「同一个 paneKey 换了新句柄：发送前刷新绑定，用新句柄发」；「选择卡：新开终端、启动 agent（终端形态）自动绑定；/new 建 workspace；/sessions 弹卡」 |
+| 安全 | 「群聊里点被转发的短卡或选择卡：一律拒绝，绑定不变」 |
+| 去重 | 「未绑定、命令期间消费过的消息，重投后不会穿透到终端」 |
+| 目标消失 | 「终端 agent 行消失：回复卡封口，清队列并说明丢了哪几条」；「Chat 会话不在了（读到 null）：解绑」；「隐藏导致的行消失不解绑：绑定与队列都保留，也不发提醒」 |
+| 回复卡 | 「取消按钮带当前回合 turnId」；「建卡失败时完成的正文并进提醒」；「/clear：回复卡封口为会话已清空，不发完成提醒」；「回合结论：失败与已取消是回复卡与提醒的标题」；「回复卡更新间隔不少于 1 秒」 |
+| 审批与提问 | 「revision 变了换卡（旧卡标注），旧 token 与未知 token 都被拒」；「无法显示的请求发提示卡；空字段审批照发；纯自由文本提问提示去 Orca」；「Chat 接口不可用时审批与取消回固定文案」 |
+| `/history` | 「终端 /history more 向前翻；读不到记录回退到终端画面」；「翻页按钮只认发出的那张卡」；「Chat RPC 分页：/history more 带上一页的 olderCursor」 |
+| 未绑定提醒 | 「未绑定终端进入 waiting 发短卡；点击后切换并把卡改成当前」；「未绑定 Chat 回合结束发短卡；点击后切换」；「已绑定目标的轮次结束不发短卡」 |
+| 终端队列 | 「一次轮次结束只发第一条；队列满会拒绝」；「出队被拒（rejected）：移出队列并说明」 |
+| 文案 | 「/status、/sessions 在未绑定与 Orca 未连接时的回复」；「/close 带多余参数回用法；agent CLI 自己的斜杠命令当普通文字转发」 |
+
+补测过程中发现四处回归（设计“文案不变”，且不在“行为变化”里），已修代码：
+
+- `/shell log <id>` 读输出后不发结果卡：登记 tail 效果时没有把任务记录挂到操作上，`doneShell` 的 `tail` 分支拿不到 job 就返回。补上 `opRecords.set(opId, { job })`。
+- `/status` 在 Orca 未连接（该周期失败）时不回“Orca 未连接，无法读取当前终端状态。”：`sendStatus` 缺连通性判断，会走成“当前终端不可用”。补 `!state.connected` 分支。
+- 出队（在途记录里那条）被 `rejected` / `not_found` / `unknown` 时用通用文案，丢掉了“排队消息「…」”的引用。`settleSend` 现在对在途消息按其结果用旧文案（手发仍用通用结论）；`test/state.test.ts` 里三条只验证通用文案的断言一并改正（它们编码了这次回归）。
+
+- 普通 shell 终端（没有 agent 行）的手发被拒：核对把“有 agent 行”也要求在手发上，于是“新开终端 → 发命令”这条正常路径走不通。已改：手发（queue 直发、steer）只要求存在并刷新句柄；只有出队与打断（打断的消息也走出队）仍要求有 agent 行，没有时出队的消息报告未发送。设计正文原写“核对要求有 agent 行”过宽，已改；`test/state.test.ts` 里按它写的断言一并改正。
+
+

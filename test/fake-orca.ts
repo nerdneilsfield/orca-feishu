@@ -12,6 +12,7 @@ import type {
   TerminalKey,
   TerminalRef,
   TerminalSummary,
+  TickEvent,
   TranscriptEntry,
   Target,
   WorkspaceSummary,
@@ -101,6 +102,8 @@ export class FakeOrca implements OrcaPort {
   freshScript: Array<TerminalSummary | null | "throw"> = [];
   /** 设置后 getTerminalFresh 先等它：用来把一次切换按在“核对中”。 */
   freshGate: Promise<void> | null = null;
+  /** 多个核对按住的闸门，按先后取用（先点 B 再点 C 的场景）。 */
+  freshGates: Array<Promise<void>> = [];
   /** 设置后 send / listTerminals 先等它。 */
   sendGate: Promise<void> | null = null;
   listGate: Promise<void> | null = null;
@@ -121,8 +124,8 @@ export class FakeOrca implements OrcaPort {
   /** launchAgent 之后 agent 行有没有马上进快照。真实的 orcad 要等 agent 自己报到，所以默认没有。 */
   launchRowReported = false;
 
-  private changeHandlers = new Set<(change: StatusChange) => void>();
-  private pollHandlers = new Set<() => void>();
+  private tickHandlers = new Set<(tick: TickEvent) => void>();
+  private tickSeq = 0;
 
   row(paneKey: string): TerminalSummary | null {
     for (const w of this.workspaces) {
@@ -132,7 +135,7 @@ export class FakeOrca implements OrcaPort {
     return null;
   }
 
-  /** 换掉快照里的一行，并像适配层那样在有变化时投递一次事件。 */
+  /** 换掉快照里的一行，并像适配层那样在有变化时投递一次周期。 */
   setRow(next: TerminalSummary | null): void {
     const previous = next ? this.row(next.paneKey) : this.row(PANE);
     const paneKey = next?.paneKey ?? PANE;
@@ -145,10 +148,16 @@ export class FakeOrca implements OrcaPort {
     this.emit({ key: paneKey, previous, next, worktreeId: w.id });
   }
 
-  /** 一个轮询周期，带这一周期的变化（可以没有）。 */
+  /** 一个轮询周期，带这一周期的变化（可以没有）；失败的周期用 emitFailed。 */
   emit(...changes: StatusChange[]): void {
-    for (const handler of this.pollHandlers) handler();
-    for (const change of changes) for (const handler of this.changeHandlers) handler(change);
+    const tick: TickEvent = { seq: ++this.tickSeq, ok: true, availability: this.chatAvailabilityState, changes };
+    for (const handler of this.tickHandlers) handler(tick);
+  }
+
+  /** 一个失败的轮询周期：只有 seq。 */
+  emitFailed(): void {
+    const tick: TickEvent = { seq: ++this.tickSeq, ok: false };
+    for (const handler of this.tickHandlers) handler(tick);
   }
 
   async start(): Promise<void> {}
@@ -168,7 +177,8 @@ export class FakeOrca implements OrcaPort {
   }
   async getTerminalFresh(ref: TerminalRef): Promise<TerminalSummary | null> {
     this.freshCalls.push({ ...ref });
-    if (this.freshGate) await this.freshGate;
+    const gate = this.freshGates.length > 0 ? this.freshGates.shift()! : this.freshGate;
+    if (gate) await gate;
     this.emit();
     const scripted = this.freshScript.shift();
     if (scripted === "throw") throw new Error("cli failed");
@@ -307,13 +317,9 @@ export class FakeOrca implements OrcaPort {
     return result;
   }
 
-  onChange(handler: (change: StatusChange) => void): () => void {
-    this.changeHandlers.add(handler);
-    return () => { this.changeHandlers.delete(handler); };
-  }
-  onPoll(handler: () => void): () => void {
-    this.pollHandlers.add(handler);
-    return () => { this.pollHandlers.delete(handler); };
+  onTick(handler: (tick: TickEvent) => void): () => void {
+    this.tickHandlers.add(handler);
+    return () => { this.tickHandlers.delete(handler); };
   }
   /** 新终端默认出现在 terminal list 里（适配层的修改类调用返回前会立即轮询）。 */
   private listNew(ref: TerminalRef, title: string): void {

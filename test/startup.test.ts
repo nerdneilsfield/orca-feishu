@@ -81,9 +81,9 @@ describe("startup assembly with a restored binding", () => {
     const shutdown = await startBridge(config, { ...t, shell: fakeShell() });
     shutdowns.push(shutdown);
     expect(events[0]).toBe("channel.start");
-    expect(events).toEqual(["channel.start", "text", "card"]);
+    // startup 事件在执行器里跑：核对（效果）回来才发文字与选择卡。
+    await vi.waitFor(() => expect(events).toEqual(["channel.start", "text", "card"]));
     expect(t.feishu.sendText.mock.calls[0]![1]).toContain("上次绑定的终端已不在");
-    expect(t.session()!.currentScope()).toBeNull();
     expect(JSON.stringify(t.feishu.sendCard.mock.calls[0]![1])).toContain("选择 workspace");
   });
 

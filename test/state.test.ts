@@ -82,6 +82,7 @@ function boundOf(target: Target, view: "unknown" | TargetView): BoundView {
   return {
     target, generation: 1, view, sent: null, interrupt: null, turn: null,
     requests: new Map(), readFailures: 0, readFailureNotified: false,
+    lastMessage: null, finalWait: null, endedTurnIds: new Set(), baselineTurnId: null, attention: null,
   };
 }
 function stateOf(bound: BoundView | null): SessionState {
@@ -96,7 +97,7 @@ function msg(id: string, text = id): QueuedMessage {
   return { id, text, at: 1000 };
 }
 function keyPress(key: PendingKey["key"], generation = 1): PendingKey {
-  return { key, state: "waiting", stateStartedAt: 100, generation, reply: null, ref: { worktreeId: "w1", paneKey: TERM_KEY, handle: "term_1" } };
+  return { key, state: "waiting", stateStartedAt: 100, generation, reply: () => {}, ref: { worktreeId: "w1", paneKey: TERM_KEY, handle: "term_1" } };
 }
 const sendLabel = (target: Target, generation = 1) =>
   ({ kind: "send", generation, target, runtimeId: "rt-1" }) as const;
@@ -469,7 +470,7 @@ describe("发送结果的结清", () => {
 
   it("rejected / prompt_blocked：删在途、撤销 sent、报告；不放回", () => {
     const rejected = inFlightChat();
-    expect(textsOf(settle(rejected.s, rejected.opId, { ok: false, reason: "rejected" }))).toEqual(["Orca 拒绝了这条消息，消息未发送。"]);
+    expect(textsOf(settle(rejected.s, rejected.opId, { ok: false, reason: "rejected" }))).toEqual(["排队消息「第一条」没有发出（Orca 拒绝了它）。"]);
     expect(rejected.s.queue[CHAT_KEY]).toBeUndefined();
     expect(rejected.s.bound!.sent).toBeNull();
 
@@ -485,7 +486,7 @@ describe("发送结果的结清", () => {
     placeQueued(notFound.s, CHAT_KEY, msg("m2", "后面那条"), "tail");
     const effects = settle(notFound.s, notFound.opId, { ok: false, reason: "not_found" });
     expect(textsOf(effects)).toEqual([
-      "这个 Chat 会话已不在，消息未发送。",
+      "排队消息「第一条」没有发出：这个 Chat 会话已不在。",
       "这个 Chat 会话已不在，已解除绑定，丢掉 1 条排队消息：后面那条。请重新选择终端。",
     ]);
     expect(notFound.s.bound).toBeNull();
@@ -505,7 +506,7 @@ describe("发送结果的结清", () => {
     const effects = settle(s, opId, { ok: false, reason: "unknown" });
     expect(s.inFlight[CHAT_KEY]).toBeUndefined();
     expect(s.bound!.sent).not.toBeNull();
-    expect(textsOf(effects)).toEqual(["发送结果不确定，请到 Orca 核对，未自动重发"]);
+    expect(textsOf(effects)).toEqual(["排队消息「第一条」不确定是否送达，请看 Orca。"]);
   });
 
   it("出队后切走、发送结果才回来：仍按结果结清（放回队首），不动新绑定", () => {
@@ -716,8 +717,8 @@ describe("切换核对", () => {
     s.availability = "available";
     loadBoundView(s, chatTarget()); // 启动装填：A，generation 1
     const previous = s.bound!;
-    previous.turn = { turnId: "t0", cancelToken: "tok" };
-    previous.requests.set("i1", { itemId: "i1", state: "open", messageId: "mid-1" });
+    previous.turn = { turnId: "t0", cancelToken: "tok", messageId: null, sealed: false, creationFailed: false, startedAt: 100, view: { title: "x", phase: "处理中", updatedAt: 100, startedAt: 100, text: "", incomplete: false, tool: null, screen: null } };
+    previous.requests.set("i1", { itemId: "i1", state: "open", messageId: "mid-1", sessionId: "s1", revision: 1, kind: "approval", note: null, title: "x", toolName: "", description: "", detail: "", question: "", hint: null, options: [] });
     expect(startSwitch(s, { target: chatTarget("s2"), opId: "op-sw" })).toEqual({ ok: true });
     const adoption = settleSwitchCheck(s, { opId: "op-sw", target: chatTarget("s2"), result: { ok: true, view: runningChat("t9") } });
     if (adoption.kind !== "adopted") throw new Error("expected adopted");
@@ -726,11 +727,12 @@ describe("切换核对", () => {
     expect(s.bound!.generation).toBe(2);
     expect(s.bound!.view).toEqual(runningChat("t9"));
     expect(adoption.previous).toBe(previous);
-    expect(adoption.effects).toEqual([{
-      kind: "expireCards",
-      turn: { turnId: "t0", cancelToken: "tok" },
-      requests: [{ itemId: "i1", state: "open", messageId: "mid-1" }],
-    }]);
+    expect(adoption.effects).toHaveLength(1);
+    const expire = adoption.effects[0]!;
+    if (expire.kind !== "expireCards") throw new Error("expected expireCards");
+    expect(expire.turn?.turnId).toBe("t0");
+    expect(expire.turn?.cancelToken).toBe("tok");
+    expect(expire.requests.map((r) => [r.itemId, r.state, r.messageId])).toEqual([["i1", "open", "mid-1"]]);
   });
 
   it("核对失败：清掉「切换进行中」，保留原绑定并报告", () => {
@@ -875,7 +877,7 @@ describe("终端发送两步（核对 → 发送）", () => {
     expect(textsOf(outcome.effects)).toEqual(["绑定的终端已不存在，消息未发送。"]);
   });
 
-  it("手发的核对结果：忙了按普通消息入队；agent 退出则丢弃并报告", () => {
+  it("手发的核对结果：忙了按普通消息入队；普通 shell 手发照发；出队遇普通 shell 拒发", () => {
     const busy = stateOf(boundOf(termTarget(), termRow("done")));
     opsOf(busy, TERM_KEY).writeSlot = "op-v"; // 手发核对的写槽
     const planBusy = planTerminalSend(busy, {
@@ -887,16 +889,28 @@ describe("终端发送两步（核对 → 发送）", () => {
     expect(busy.queue[TERM_KEY]!.map((m) => m.id)).toEqual(["m1"]);
     expect(textsOf(planBusy.effects)).toEqual(["已排队（第 1 条），本轮结束后发送。发 /queue 可查看。"]);
 
-    const gone = stateOf(boundOf(termTarget(), termRow("done")));
-    opsOf(gone, TERM_KEY).writeSlot = "op-v";
-    const planGone = planTerminalSend(gone, {
+    // 普通 shell（没有 agent 行）的手发照发：核对只要求存在、刷新句柄；新开终端就是这种。
+    const shell = stateOf(boundOf(termTarget(), termRow("done")));
+    opsOf(shell, TERM_KEY).writeSlot = "op-v";
+    const planShell = planTerminalSend(shell, {
       key: TERM_KEY, opId: "op-v",
       label: { kind: "verify", generation: 1, target: termTarget(), hand: { id: "m1", text: "hi", at: 1 } },
       row: rawRow("done", { agent: null, state: null, stateStartedAt: null }), error: false,
     });
-    if (planGone.kind !== "dropped") throw new Error("expected dropped");
-    expect(gone.queue[TERM_KEY]).toBeUndefined();
-    expect(textsOf(planGone.effects)).toEqual(["agent 已退出，消息未发送。"]);
+    if (planShell.kind !== "ready") throw new Error("expected ready");
+    expect(planShell.effect.text).toBe("hi");
+
+    // 出队（hand 为 null，含打断排队后的那条）遇到普通 shell：拒发、留在队首。
+    const dequeue = stateOf(boundOf(termTarget(), termRow("done")));
+    placeQueued(dequeue, TERM_KEY, msg("m1", "给 agent 的"), "tail");
+    opsOf(dequeue, TERM_KEY).writeSlot = "op-v";
+    const planDequeue = planTerminalSend(dequeue, {
+      key: TERM_KEY, opId: "op-v",
+      label: { kind: "verify", generation: 1, target: termTarget(), hand: null },
+      row: rawRow("done", { agent: null, state: null, stateStartedAt: null }), error: false,
+    });
+    if (planDequeue.kind !== "restored") throw new Error("expected restored");
+    expect(textsOf(planDequeue.effects)).toEqual(["排队的消息还没发出：这个终端已经没有 agent 了，请重新选择。仍保留在队列中，稍后自动再试；/queue 可查看或清空。"]);
   });
 
   it("手发核对通过：不移动在途，步骤直接派发（手发的写盘失败不挡发送）", () => {

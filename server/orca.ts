@@ -19,6 +19,7 @@ import type {
   TerminalKey,
   TerminalRef,
   TerminalSummary,
+  TickEvent,
   TranscriptEntry,
   WorkspaceSummary,
 } from "./contracts.js";
@@ -477,8 +478,9 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
   let closed = false;
   let timer: NodeJS.Timeout | undefined;
   let chain: Promise<void> = Promise.resolve();
-  const handlers = new Set<(change: StatusChange) => void>();
-  const pollHandlers = new Set<() => void>();
+  /** 周期序号：每个 doPoll 开始时分配，随 tick 投递；执行器按它判断退避何时解除。 */
+  let pollSeq = 0;
+  const tickHandlers = new Set<(tick: TickEvent) => void>();
   /** address 缺失的行，用 terminal list 补上的句柄。 */
   const handleByPane = new Map<string, string>();
   /**
@@ -592,38 +594,38 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     };
   }
 
-  function emit(change: StatusChange): void {
-    for (const handler of handlers) {
-      try { handler(change); } catch (err) { logError("orca.handler.failed", err); }
+  /** 投递一个周期：失败只有 seq；成功带变化列表与当时的可用性。投递本身同步，处理在接收方。 */
+  function notifyTick(tick: TickEvent): void {
+    for (const handler of tickHandlers) {
+      try { handler(tick); } catch (err) { logError("orca.tick.handler.failed", err); }
     }
   }
 
-  /** 每个轮询周期一次，失败的轮询也算；成功的周期里先于这一周期的变化事件。 */
-  function notifyPoll(): void {
-    for (const handler of pollHandlers) {
-      try { handler(); } catch (err) { logError("orca.poll.handler.failed", err); }
-    }
-  }
-
-  function diff(prev: Map<string, Entry>, next: Map<string, Entry>): void {
+  /** 快照差分：新出现、有变化、消失的行 → 变化列表（随 tick 一起投递）。 */
+  function diff(prev: Map<string, Entry>, next: Map<string, Entry>): StatusChange[] {
+    const changes: StatusChange[] = [];
     for (const [key, e] of next) {
       const before = prev.get(key);
-      if (!before) emit({ key, previous: null, next: e.summary, worktreeId: e.worktreeId });
-      else if (!sameTurn(before.summary, e.summary)) emit({ key, previous: before.summary, next: e.summary, worktreeId: e.worktreeId });
+      if (!before) changes.push({ key, previous: null, next: e.summary, worktreeId: e.worktreeId });
+      else if (!sameTurn(before.summary, e.summary)) changes.push({ key, previous: before.summary, next: e.summary, worktreeId: e.worktreeId });
     }
     for (const [key, e] of prev) {
-      if (!next.has(key)) emit({ key, previous: e.summary, next: null, worktreeId: e.worktreeId });
+      if (!next.has(key)) changes.push({ key, previous: e.summary, next: null, worktreeId: e.worktreeId });
     }
+    return changes;
   }
 
   async function doPoll(): Promise<void> {
     if (closed) return;
+    // seq 在周期开始时分配：执行器按它判断“退避至少等到在此之后开始的成功周期”。
+    const seq = ++pollSeq;
     let parsed: z.output<typeof psSchema>;
     try {
       parsed = await read(["worktree", "ps", `--limit=${PS_LIMIT}`, "--json"], psSchema);
     } catch (err) {
       if (pollOk) logError("orca.poll.failed", err);
       pollOk = false;
+      notifyTick({ seq, ok: false });
       return;
     }
     const next = new Map<string, Entry>();
@@ -660,6 +662,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     } catch (err) {
       if (pollOk) logError("orca.poll.failed", err);
       pollOk = false;
+      notifyTick({ seq, ok: false });
       return;
     }
     for (const key of handleByPane.keys()) if (!next.has(key)) handleByPane.delete(key);
@@ -672,15 +675,20 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     refreshChatAvailability();
     const previous = entries;
     entries = next;
-    notifyPoll();
     // 只有进程里的第一份成功快照是基线；失败期间保留的旧快照，恢复后照常比较。
-    if (previous) diff(previous, next);
+    const changes = previous ? diff(previous, next) : [];
+    notifyTick({ seq, ok: true, availability: chatAvailabilityCache, changes });
   }
 
   /** 串行轮询：修改类调用在自己完成之后再排一次，不会被一次更早开始的轮询顶替。 */
   function pollOnce(): Promise<void> {
     chain = chain.then(doPoll, doPoll);
     return chain;
+  }
+
+  /** 修改类调用完成后的立即轮询：后台排队即可，调用者不等它，周期完成时走 tick 投递。 */
+  function kickPoll(): void {
+    void pollOnce().catch(() => undefined);
   }
 
   function schedule(): void {
@@ -734,14 +742,14 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     if (text === "") return { ok: false, reason: "rejected", detail: "empty text" };
     const args = ["terminal", "send", `--terminal=${ref.handle}`, `--text=${text}`, ...(enter ? ["--enter"] : []), "--json"];
     const result = classifySend(await call(args, WRITE_TIMEOUT_MS));
-    await pollOnce();
+    kickPoll();
     return result;
   }
 
-  /** 创建类调用的公共部分：失败抛错，成功后立即轮询。 */
+  /** 创建类调用的公共部分：失败抛错，成功后触发一次立即轮询（后台，不阻塞调用者）。 */
   async function mutate<S extends z.ZodType>(args: string[], schema: S): Promise<z.output<S>> {
     const out = await read(args, schema, WRITE_TIMEOUT_MS);
-    await pollOnce();
+    kickPoll();
     return out;
   }
 
@@ -777,6 +785,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     },
 
     async getTerminalFresh(ref) {
+      // 核对要的就是“此刻”的状态：返回前等一次串行轮询完成（结果只投递，不触发同步处理）。
       await pollOnce();
       const row = entries?.get(ref.paneKey);
       if (row && isTerminalSummary(row.summary)) return row.summary;
@@ -956,14 +965,9 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
       return r.ok ? { ok: true } : noted(chatFailure(r), r.runtimeId);
     },
 
-    onChange(handler) {
-      handlers.add(handler);
-      return () => { handlers.delete(handler); };
-    },
-
-    onPoll(handler) {
-      pollHandlers.add(handler);
-      return () => { pollHandlers.delete(handler); };
+    onTick(handler: (tick: TickEvent) => void): () => void {
+      tickHandlers.add(handler);
+      return () => { tickHandlers.delete(handler); };
     },
 
     async listInstalledAgents() {
@@ -989,7 +993,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
 
     async closeTerminal(handle) {
       const c = await call(["terminal", "close", `--terminal=${handle}`, "--json"], WRITE_TIMEOUT_MS);
-      await pollOnce();
+      kickPoll();
       if (c.ok) return { ok: true };
       const detail = failureText(c);
       if (c.kind !== "cli") return { ok: false, reason: "failed", detail };
@@ -1001,7 +1005,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
 
     async createWorkspace(repoId, name) {
       const c = await call(["worktree", "create", `--repo=id:${repoId}`, `--name=${name}`, "--no-parent", "--json"], WRITE_TIMEOUT_MS);
-      await pollOnce();
+      kickPoll();
       if (!c.ok) return { ok: false, detail: c.message };
       const parsed = createdWorktreeSchema.safeParse(c.result);
       return parsed.success

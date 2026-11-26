@@ -35,7 +35,7 @@ function harness(psOutputs: ExecResult[], other: (args: string[]) => ExecResult 
   };
   const port = createOrcaPort({ cli: "orca-ide", pollMs: 3_600_000, exec });
   const changes: StatusChange[] = [];
-  port.onChange((c) => changes.push(c));
+  port.onTick((tick) => { if (tick.ok) changes.push(...(tick.changes ?? [])); });
   return { port, calls, changes };
 }
 
@@ -112,8 +112,10 @@ describe("事件", () => {
     await port.start();
     expect(changes).toEqual([]);
 
-    // 轮询通过公开的 getTerminalFresh 触发（定时器的周期设得很长）。
+    // 轮询通过公开的 getTerminalFresh 触发（定时器的周期设得很长）；触发的轮询在后台串行，
+    // 每个周期消费一份脚本输出，等它们排完再断言。
     for (let i = 0; i < 6; i++) await port.getTerminalFresh(REF);
+    await vi.waitFor(() => expect(changes).toHaveLength(5));
     expect(changes.map((c) => [c.previous?.state ?? null, c.next?.state ?? null, c.previous?.lastAssistantMessage ?? null, c.next?.lastAssistantMessage ?? null])).toEqual([
       ["done", "working", null, null],
       ["working", "done", null, null],
@@ -134,35 +136,39 @@ describe("事件", () => {
     await port.start();
     expect(port.isReady()).toBe(true);
     await port.getTerminalFresh(REF).catch(() => undefined);
-    expect(port.isReady()).toBe(false);
+    await vi.waitFor(() => expect(port.isReady()).toBe(false));
     expect(port.listWorkspaces()[0]!.agents[0]!.state).toBe("working");
     expect(changes).toEqual([]);
     await port.getTerminalFresh(REF);
-    expect(port.isReady()).toBe(true);
-    expect(changes).toHaveLength(1);
+    await vi.waitFor(() => expect(port.isReady()).toBe(true));
+    await vi.waitFor(() => expect(changes).toHaveLength(1));
     expect(changes[0]).toMatchObject({ previous: { state: "working" }, next: { state: "done", lastAssistantMessage: "ALPHA" } });
     await port.close();
   });
 
-  it("onPoll 只在成功的轮询周期调用，先于这个周期的变化事件；失败的轮询不计数", async () => {
+  it("onTick 把周期与变化合成一个事件：成功带变化与可用性，失败只有 seq；修改类调用触发的轮询照常投递", async () => {
     const { port } = harness([
       ps("ps-idle"), // 基线
       working(), // done -> working
       { stdout: "", stderr: "connect ECONNREFUSED", failure: "other" }, // 失败
       ps("ps-idle", (a) => [{ ...a[0], stateStartedAt: 2000 }]), // working -> done
     ]);
-    const log: string[] = [];
-    port.onChange(() => log.push("change"));
-    port.onPoll(() => log.push("poll"));
+    const ticks: Array<{ seq: number; ok: boolean; changes: number }> = [];
+    port.onTick((tick) => ticks.push({ seq: tick.seq, ok: tick.ok, changes: tick.changes?.length ?? 0 }));
     await port.start();
-    expect(log).toEqual(["poll"]);
+    expect(ticks).toEqual([{ seq: 1, ok: true, changes: 0 }]);
     await port.getTerminalFresh(REF);
-    expect(log).toEqual(["poll", "poll", "change"]);
-    // 失败的轮询不触发 onPoll：回复卡的收尾计数、中断核对都不能被失败周期推着走。
+    await vi.waitFor(() => expect(ticks).toHaveLength(2));
+    expect(ticks[1]).toEqual({ seq: 2, ok: true, changes: 1 });
+    // 失败的轮询投递 { ok: false }：执行器按它把 CLI 判成未连接。
     await port.getTerminalFresh(REF).catch(() => undefined);
-    expect(log).toEqual(["poll", "poll", "change"]);
+    await vi.waitFor(() => expect(ticks).toHaveLength(3));
+    expect(ticks[2]!.ok).toBe(false);
     await port.getTerminalFresh(REF);
-    expect(log).toEqual(["poll", "poll", "change", "poll", "change"]);
+    await vi.waitFor(() => expect(ticks).toHaveLength(4));
+    expect(ticks[3]).toEqual({ seq: 4, ok: true, changes: 1 });
+    // seq 在周期开始时分配、单调递增。
+    expect(ticks.map((t) => t.seq)).toEqual([1, 2, 3, 4]);
     await port.close();
   });
 
@@ -171,7 +177,7 @@ describe("事件", () => {
     await port.start();
     expect(port.isReady()).toBe(false);
     await port.getTerminalFresh(REF);
-    expect(port.isReady()).toBe(true);
+    await vi.waitFor(() => expect(port.isReady()).toBe(true));
     expect(changes).toEqual([]);
     await port.close();
   });

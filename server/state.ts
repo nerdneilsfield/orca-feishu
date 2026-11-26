@@ -9,12 +9,17 @@
 
 import type {
   AgentState,
+  CardAction,
+  CardResponse,
   ChatAvailability,
   ChatResult,
   ChatTurnView,
+  FeishuCard,
   QueuedMessage,
   SendBehavior,
   SendResult,
+  ShellJob,
+  StatusChange,
   Target,
   TargetSummary,
   TerminalKey,
@@ -55,8 +60,8 @@ export interface PendingKey {
   state: AgentState;
   stateStartedAt: number | null;
   generation: number;
-  /** 点击回调的应答：结果给出后由 R2 调用（R1 只携带）。 */
-  reply: unknown;
+  /** 点击回调的应答：发键效果结束（或比对失败）时由步骤调用。 */
+  reply: (r: CardResponse) => void;
   /** 点击时的终端引用。 */
   ref: TerminalRef;
 }
@@ -74,17 +79,62 @@ export type TurnBaseline =
   | { kind: "chat"; turnId: string | null }
   | { kind: "terminal"; stateStartedAt: number | null; lastMessage: string | null };
 
-/** 当前回合的回复卡（R2 与 live-replies 对接；R1 只承载身份与取消 token）。 */
+/**
+ * 当前回合的回复卡。R1 只承载身份；R2 的步骤把内容（view）与写卡进度也放这里，
+ * 写卡 I/O 全部是效果，节流由 session 的写协调器负责。
+ */
 export interface TurnCard {
   turnId: string | null;
   cancelToken: string;
+  /** 建卡在途或没建成时为 null；建卡失败（creationFailed）后不再写。 */
+  messageId: string | null;
+  /** 封口后不再更新，留到下一回合开始才换掉。 */
+  sealed: boolean;
+  creationFailed: boolean;
+  startedAt: number;
+  view: import("./contracts.js").ReplyView;
 }
 
-/** 一张审批/提问/需要处理卡（内容生成与写卡在 R2；R1 只承载身份与状态）。 */
+/**
+ * 一张审批/提问卡。R1 只承载身份与状态；R2 把内容也放这里（过期、换卡、写回都要用），
+ * token 只在本进程内有意义。终端的“需要处理卡”不在这张表里（见 BoundView.attention）。
+ */
 export interface RequestCard {
   itemId: string;
   state: "open" | "settled" | "expired";
   messageId: string | null;
+  /** 这张卡属于哪个会话：点击时以它为准，并且必须仍是当前绑定的会话。 */
+  sessionId: string;
+  revision: number;
+  kind: "approval" | "question" | "unreadable";
+  /** 已处理或已作废的说明，写进卡片；建卡途中被作废的，建完照它补写。 */
+  note: string | null;
+  title: string;
+  // 审批
+  toolName: string;
+  description: string;
+  detail: string;
+  // 提问
+  question: string;
+  /** 多问题 / 多选 / 自由文本：只显示内容，提示去 Orca 回答。 */
+  hint: string | null;
+  options: Array<{ token: string; label: string; optionId: string; questionId: string | null }>;
+}
+
+/**
+ * 终端“需要处理卡”：waiting/blocked 时发的那张画面加按键按钮的卡。
+ * state 与 stateStartedAt 是按键比对的凭据（“终端仍在该提示”），seq 让同一张卡
+ * 的同一个键能再按（SDK 按 value 去重）。
+ */
+export interface AttentionCard {
+  messageId: string | null;
+  screen: string[];
+  seq: number;
+  expired: boolean;
+  /** 这张卡画的是哪个提示；点击校验与按键比对都用它。 */
+  state: AgentState;
+  stateStartedAt: number | null;
+  terminal: TerminalSummary;
 }
 
 /**
@@ -129,12 +179,23 @@ export interface BoundView {
   interrupt: { turnId: string | null; polls: number; cancelDone: boolean; messageId: string } | null;
   /** 当前回合回复卡。 */
   turn: TurnCard | null;
-  /** Chat 审批/提问卡或终端需要处理卡，键为 itemId。 */
+  /** Chat 审批/提问卡，键为 itemId。 */
   requests: Map<string, RequestCard>;
   /** 状态未知期间连续读回合失败的次数；成功读取清零。 */
   readFailures: number;
   /** 读失败的提示已发过一次；成功读取清零。 */
   readFailureNotified: boolean;
+  // ---- 回合判定的记忆（R2；都是内存态，不持久化）----
+  /** 终端：最近一次见到的非空 lastAssistantMessage（finalText 判断“正文是不是新的”用）。 */
+  lastMessage: string | null;
+  /** 终端：done 之后还在等 lastAssistantMessage 回填；每个成功 tick 递减，归零走画面兜底。 */
+  finalWait: { seen: string | null; remaining: number } | null;
+  /** Chat：已经收尾过的回合，每个只收尾一次（与提醒去重一起防重复）。 */
+  endedTurnIds: Set<string>;
+  /** Chat：绑定/首次读取时正在跑的那一轮：它没变就不算新回合，结束了才算状态变化。 */
+  baselineTurnId: string | null;
+  /** 终端：需要处理卡；null 表示没有开着的。 */
+  attention: AttentionCard | null;
 }
 
 /**
@@ -186,18 +247,70 @@ export type EffectLabel =
   | { kind: "close"; target: Target; runtimeId: string | null }
   | { kind: "readTurn"; generation: number; target: Target; runtimeId: string | null }
   /** 终端按键前的刷新；keyCheck 与发键共用一个操作 id。 */
-  | { kind: "keyCheck"; generation: number; target: Target };
+  | { kind: "keyCheck"; generation: number; target: Target }
+  // ---- R2 新增：其余效果的标签（effectDone 按它分派结清方式）----
+  /** 读待处理请求（Chat）：与 readTurn 共用读槽，在读回合的结果里接续登记。 */
+  | { kind: "readRequests"; generation: number; target: Target }
+  /** 审批/提问应答：结果写卡并回 toast。 */
+  | { kind: "respond"; generation: number; target: Target; itemId: string }
+  /** 读终端画面：purpose 区分用途（进展 / 收尾兜底 / 需要处理卡）。 */
+  | { kind: "readScreen"; generation: number; target: Target; purpose: "reply" | "final" | "attention" }
+  /** 切换核对（startSwitch 记下的操作 id）。 */
+  | { kind: "switch"; target: Target }
+  /** 启动核对：Chat 读回合、终端核对句柄。 */
+  | { kind: "startup"; target: Target }
+  /** 启动时的可用性探测（Chat 绑定）。 */
+  | { kind: "probe"; target: Target }
+  /** 启动/新开/launch 的采纳：成功后按“切换”流程绑定。 */
+  | { kind: "adopt"; surface: "terminal" | "chat"; agent: string | null }
+  /** shell 任务的效果。 */
+  | { kind: "shell"; phase: "start" | "poll" | "kill" | "tail"; jobId: string }
+  /** 发卡：effectDone 按 purpose 把 messageId 记到对应位置。 */
+  | { kind: "card"; purpose: CardPurpose }
+  /** 发文字：结果无处理，失败由执行器记日志。 */
+  | { kind: "notice" }
+  /** 只读查询（/history、/status、/overview、listTerminals、agent 列表、/new）。 */
+  | { kind: "query"; purpose: QueryPurpose };
 
-/** 领域事件：R2 从各入口（飞书、卡片、轮询、效果结果）投递进执行器。 */
+/** 发卡效果的用途：effectDone 据此决定把返回的 messageId 记到哪。 */
+export type CardPurpose =
+  | "picker"          // 第一层选择卡：记 binding.pickerMessageId（落盘）
+  | "pickerLevel"     // 第二层选择卡（在原卡上更新）：记 binding.pickerWorkspaceId（落盘）
+  | "navigation"      // help/overview 等：记内存 navigationCards
+  | "history"         // 历史卡：记翻页位置与 navigationCards
+  | "reply"           // 回复卡：记 turn.messageId
+  | "request"         // 审批/提问卡：记 requests.<itemId>.messageId
+  | "attention"        // 需要处理卡：记 attention.messageId
+  | "event"           // 未绑定短卡、shell 确认/结果卡等：不用记
+  | "current";        // /status、切换后点的那张卡的就地更新：不用记
+
+/** 只读查询效果的种类。 */
+export type QueryPurpose =
+  | "history" | "chatHistory" | "status" | "overview" | "listTerminals"
+  | "installedAgents" | "agentPicker" | "surfacePicker" | "workspaceCreate";
+
+/**
+ * 领域事件：R2 从各入口（飞书、卡片、轮询、定时器、效果结果）投递进执行器。
+ * tick 带 `changes`：适配层把 onChange 与 onPoll 合并成一个周期事件，seq 在周期
+ * 开始时分配（退避按它判断“在此之后开始”）。
+ */
 export type SessionEvent =
   | { type: "text"; messageId: string; chatId: string; text: string }
-  /** 成功的轮询周期；seq 在周期开始时分配（退避按它判断“在此之后开始”）。 */
-  | { type: "tick"; seq: number; availability: ChatAvailability }
-  | { type: "tickFailed" }
+  | { type: "card"; messageId: string; chatId: string; action: CardAction; respond: (r: CardResponse) => void }
+  | { type: "tick"; seq: number; availability: ChatAvailability; changes: StatusChange[] }
+  | { type: "tickFailed"; seq: number }
   | { type: "startup" }
+  /** 回复卡写协调器到点：节流间隔已满，看看有没有积压的内容要写。 */
+  | { type: "cardDue" }
+  /** shell 轮询定时器：只投递，步骤里决定要不要登记轮询效果。 */
+  | { type: "shellPoll" }
   | { type: "effectDone"; opId: OpId; label: EffectLabel; outcome: { ok: true; value: unknown } | { ok: false; error: unknown } };
 
-/** R1 的纯函数登记的效果；R2 把每种接到对应的 I/O（飞书 / Orca）。 */
+/**
+ * 纯函数与步骤共同登记的效果；R2 的翻译层把每种接到对应的 I/O（飞书 / Orca / shell）。
+ * R1 的成员保持原形状（showPicker / expireCards 是“意图”：翻译层展开成发卡与写卡）；
+ * R2 新增的成员是直接的单一 I/O 调用。
+ */
 export type SessionEffect =
   | { kind: "sendText"; chatId: string; text: string }
   | { kind: "showPicker"; chatId: string }
@@ -210,7 +323,28 @@ export type SessionEffect =
   | { kind: "verifyTerminal"; opId: OpId; label: EffectLabel; ref: TerminalRef }
   | { kind: "sendTerminal"; opId: OpId; label: EffectLabel; ref: TerminalRef; text: string }
   | { kind: "refreshTerminal"; opId: OpId; label: EffectLabel; ref: TerminalRef }
-  | { kind: "sendKey"; opId: OpId; label: EffectLabel; ref: TerminalRef; key: TerminalKey };
+  | { kind: "sendKey"; opId: OpId; label: EffectLabel; ref: TerminalRef; key: TerminalKey }
+  // ---- R2 新增 ----
+  | { kind: "readChatTurn"; opId: OpId; label: EffectLabel; sessionId: string }
+  | { kind: "readChatRequests"; opId: OpId; label: EffectLabel; sessionId: string }
+  | { kind: "readChatHistory"; opId: OpId; label: EffectLabel; sessionId: string; before: string | null; limit: number }
+  | { kind: "readScreen"; opId: OpId; label: EffectLabel; handle: string; maxLines: number }
+  | { kind: "readTranscript"; opId: OpId; label: EffectLabel; sessionId: string; limit: number }
+  | { kind: "listTerminals"; opId: OpId; label: EffectLabel; worktreeId: string }
+  | { kind: "readStatus"; opId: OpId; label: EffectLabel }
+  | { kind: "listInstalledAgents"; opId: OpId; label: EffectLabel }
+  | { kind: "probeChat"; opId: OpId; label: EffectLabel }
+  | { kind: "respondChat"; opId: OpId; label: EffectLabel; sessionId: string; itemId: string; revision: number; optionId: string; questionId: string | null }
+  | { kind: "createTerminal"; opId: OpId; label: EffectLabel; worktreeId: string }
+  | { kind: "launchAgent"; opId: OpId; label: EffectLabel; worktreeId: string; agent: string }
+  | { kind: "launchChat"; opId: OpId; label: EffectLabel; worktreeId: string; agent: string }
+  | { kind: "createWorkspace"; opId: OpId; label: EffectLabel; repoId: string; name: string }
+  | { kind: "sendCard"; opId: OpId; label: EffectLabel; chatId: string; card: FeishuCard }
+  | { kind: "updateCard"; opId: OpId; label: EffectLabel; messageId: string; card: FeishuCard }
+  | { kind: "shellStart"; opId: OpId; label: EffectLabel; command: string; cwd: string; chatId: string }
+  | { kind: "shellPoll"; opId: OpId; label: EffectLabel; job: ShellJob }
+  | { kind: "shellKill"; opId: OpId; label: EffectLabel; job: ShellJob }
+  | { kind: "shellTail"; opId: OpId; label: EffectLabel; job: ShellJob; maxChars: number };
 
 // ───────── 装配 ─────────
 
@@ -244,6 +378,11 @@ export function loadBoundView(state: SessionState, target: Target): BoundView {
     requests: new Map(),
     readFailures: 0,
     readFailureNotified: false,
+    lastMessage: null,
+    finalWait: null,
+    endedTurnIds: new Set(),
+    baselineTurnId: null,
+    attention: null,
   };
   state.bound = view;
   return view;
@@ -668,10 +807,10 @@ export function planTerminalSend(state: SessionState, input: TerminalVerifyInput
     releaseSlot(state, key, "write", opId);
     return { kind: "dropped", effects: [{ kind: "sendText", chatId: state.chatId, text: "绑定的终端已不存在，消息未发送。" }] };
   }
-  if (row.agent === null) {
-    // 只剩普通 shell：agent 已经退出（核对要求“有 agent 行”）。排队消息是给 agent 的。
+  if (row.agent === null && !hand) {
+    // 只剩普通 shell：agent 已经退出。出队（含打断排队后的那条）的消息是给 agent 的，
+    // 不能当命令写进 shell；手发不受此限（“新开终端”就是普通 shell，见设计“sent 的设置点”）。
     releaseSlot(state, key, "write", opId);
-    if (hand) return { kind: "dropped", effects: [{ kind: "sendText", chatId: state.chatId, text: "agent 已退出，消息未发送。" }] };
     return { kind: "restored", effects: queueRetryNotice(state, key, "这个终端已经没有 agent 了，请重新选择") };
   }
   if (row.state === "working") {
@@ -764,15 +903,18 @@ export function settleSend(
     clearSent();
     return effects;
   }
+
   // rejected / not_found / prompt_blocked / unknown：在途不再保留。
   if (message) delete state.inFlight[key];
   if (ops) ops.retryNoticedFor = null;
+  // 排队的消息（在途记录里那条）说清楚是哪一条；手发的用通用结论。
+  const queued = message !== null;
+  const quote = (what: string): string => `排队消息「${headText(message!.text)}」${what}`;
   if (result.reason === "rejected") {
-    report(OUTCOME_TEXT.rejected);
+    report(queued ? quote("没有发出（Orca 拒绝了它）。") : OUTCOME_TEXT.rejected);
     clearSent();
   } else if (result.reason === "not_found" && label.target.kind === "chat") {
-    // Chat 的 not_found：会话不在了——报告并解绑、回选择卡（与现在的 loseBinding 一致）。
-    report("这个 Chat 会话已不在，消息未发送。");
+    report(queued ? quote("没有发出：这个 Chat 会话已不在。") : "这个 Chat 会话已不在，消息未发送。");
     clearSent();
     if (isCurrent && bound) {
       const dropped = dropTargetQueue(state, key);
@@ -782,16 +924,22 @@ export function settleSend(
       effects.push({ kind: "showPicker", chatId: state.chatId });
     }
   } else if (result.reason === "not_found") {
-    report(OUTCOME_TEXT.not_found);
+    report(queued ? quote("没有发出（目标已不存在）。") : OUTCOME_TEXT.not_found);
     clearSent();
   } else if (result.reason === "prompt_blocked") {
     report(OUTCOME_TEXT.prompt_blocked);
     clearSent();
   } else {
     // unknown：可能已提交。删在途、保留 sent 继续观察、报告不确定、不重发。
-    report(OUTCOME_TEXT.unknown);
+    report(queued ? quote(`不确定是否送达，请看${label.target.kind === "chat" ? " Orca" : "终端"}。`) : OUTCOME_TEXT.unknown);
   }
   return effects;
+}
+
+/** 排队消息的报告里引用正文时截断（与 session 的 head 一致）。 */
+function headText(text: string): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > 30 ? `${line.slice(0, 30)}…` : line;
 }
 
 // ───────── 关闭 ─────────
@@ -801,16 +949,23 @@ export type CloseOutcome =
   | { ok: true }
   | { ok: false; reason: "not_found" | "gone" | "unknown" | "not_connected" | "incompatible" | "still_running" | "rejected" | "failed"; detail?: string };
 
-/** /close 受理：切换核对进行中拒绝；写槽被占当场拒绝（不排队等待）；否则设 closing、占写槽、登记关闭效果。 */
+/** /close 受理：切换核对进行中拒绝；已在关闭中或写槽被占当场拒绝（不排队等待）；否则设 closing、占写槽、登记关闭效果。 */
 export function startClose(
   state: SessionState,
   input: { target: Target; opId: OpId; runtimeId: string | null },
-): { ok: true; effects: SessionEffect[] } | { ok: false; reason: "switching" | "busy" | "unavailable"; effects: SessionEffect[] } {
+): { ok: true; effects: SessionEffect[] } | { ok: false; reason: "switching" | "closing" | "busy" | "unavailable"; effects: SessionEffect[] } {
   const { target, opId, runtimeId } = input;
   const key = targetKey(target);
   const ops = opsOf(state, key);
   if (state.switching !== null) {
     return { ok: false, reason: "switching", effects: [{ kind: "sendText", chatId: state.chatId, text: "切换中，请稍后再关闭。" }] };
+  }
+  if (ops.closing !== null) {
+    // 上一个 /close 还在等结果（closing 占着写槽）：文案与现有实现一致。
+    return {
+      ok: false, reason: "closing",
+      effects: [{ kind: "sendText", chatId: state.chatId, text: target.kind === "chat" ? "这个 Chat 正在关闭，请稍候。" : "这个终端正在关闭，请稍候。" }],
+    };
   }
   if (ops.writeSlot !== null) {
     return { ok: false, reason: "busy", effects: [{ kind: "sendText", chatId: state.chatId, text: "正在发送，稍后再关" }] };
@@ -937,7 +1092,7 @@ export interface SwitchCheckResult {
   ok: boolean;
   /** 读到的视图（核对读了才有）；Chat 只查快照没读时为 null，采纳后按“未知”处理。 */
   view: TargetView | null;
-  why?: "not-connected" | "terminal-starting" | "terminal-gone" | "chat-gone" | "chat-unavailable";
+  why?: "not-connected" | "terminal-starting" | "terminal-gone" | "chat-gone" | "chat-unavailable" | "create-failed";
 }
 
 /** 切换核对结果的采纳（设计“切换”）。 */
@@ -981,6 +1136,7 @@ export function settleSwitchCheck(
         : result.why === "terminal-starting" ? "未切换：目标终端还在启动，请稍后再试，保留原绑定。"
         : result.why === "terminal-gone" ? "未切换：目标终端不存在，保留原绑定。"
         : result.why === "chat-gone" ? "未切换：找不到这个 Chat 会话，保留原绑定。"
+        : result.why === "create-failed" ? "未能启动或新开这个目标，保留原绑定。"
         : "未切换：Chat 接口不可用，核对不了这个会话，保留原绑定。")
       : "未切换：这个目标刚刚被关闭，保留原绑定。";
     return { kind: "failed", effects: [{ kind: "sendText", chatId: state.chatId, text }] };
@@ -997,6 +1153,11 @@ export function settleSwitchCheck(
     requests: new Map(),
     readFailures: 0,
     readFailureNotified: false,
+    lastMessage: null,
+    finalWait: null,
+    endedTurnIds: new Set(),
+    baselineTurnId: null,
+    attention: null,
   };
   const effects: SessionEffect[] = previous !== null
     ? [{ kind: "expireCards", turn: previous.turn, requests: [...previous.requests.values()] }]

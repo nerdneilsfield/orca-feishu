@@ -9,7 +9,7 @@ vi.mock("@larksuite/channel", () => ({
 }));
 
 import { createFeishuChannel } from "../server/channel.js";
-import type { BindingScope, LiveReplies, SessionController } from "../server/contracts.js";
+import type { SessionController } from "../server/contracts.js";
 
 const OWNER = "ou_owner";
 const OTHER = "ou_stranger";
@@ -66,17 +66,12 @@ function makeFakeSdk(): FakeSdk {
 }
 
 function makeSession(over: Partial<SessionController> = {}): SessionController {
-  const liveReplies: LiveReplies = { bind() {}, isBusy: () => false, chatStateUnknown: () => false, markSent() {}, unmarkSent() {}, apply() {}, poll: async () => {}, rotateKeys() {}, refreshAttention: async () => {}, chatTurnId: () => null, respondChatRequest: async () => ({ toast: { type: "success", content: "ok" } }), respondChatCancel: async () => ({ toast: { type: "success", content: "ok" } }), close() {} };
   return {
-    liveReplies,
     handleText: vi.fn().mockResolvedValue(undefined),
     handleCardAction: vi.fn().mockResolvedValue({ toast: { type: "success", content: "ok" } }),
-    startup: vi.fn().mockResolvedValue(undefined),
-    pumpQueue() {},
-    currentScope: (): BindingScope | null => null,
-    boundTargetKey: () => null,
-    boundChatId: () => null,
-    markNotified: vi.fn().mockResolvedValue(true),
+    postStartup: vi.fn(),
+    postTick: vi.fn(),
+    idle: vi.fn().mockResolvedValue(undefined),
     close: vi.fn().mockResolvedValue(undefined),
     ...over,
   };

@@ -265,7 +265,7 @@ describe("发送方式决策", () => {
     const bound = boundOf(chatTarget(), runningChat("t1"));
     const s = stateOf(bound);
     const applied = applySendDecision(s, { decision: decideSend(s, "interrupt"), message: msg("m1", "打断这条"), opId: "op-1" });
-    expect(s.queue[CHAT_KEY]).toEqual([{ id: "m1", text: "打断这条", at: 1000 }]);
+    expect(s.queue[CHAT_KEY]).toEqual([{ id: "m1", text: "打断这条", at: 1000, forAgent: true }]);
     expect(applied.effects[0]!.kind).toBe("cancelChat");
     expect(applied.effects[0]).toMatchObject({ turnId: "t1", sessionId: "s1" });
     expect(opsOf(s, CHAT_KEY).writeSlot).toBe("op-1");
@@ -359,14 +359,14 @@ describe("推进队列", () => {
     placeQueued(chat, CHAT_KEY, msg("m1"), "tail");
     placeQueued(chat, CHAT_KEY, msg("m2"), "tail");
     const claimedChat = claimDequeue(chat, CHAT_KEY, "op-1");
-    expect(claimedChat).toEqual({ message: msg("m1"), inFlight: true });
+    expect(claimedChat).toEqual({ message: { ...msg("m1"), forAgent: true }, inFlight: true });
     expect(chat.inFlight[CHAT_KEY]!.id).toBe("m1");
     expect(chat.queue[CHAT_KEY]!.map((m) => m.id)).toEqual(["m2"]);
     expect(opsOf(chat, CHAT_KEY).writeSlot).toBe("op-1");
     const term = stateOf(boundOf(termTarget(), termRow("done")));
     placeQueued(term, TERM_KEY, msg("m1"), "tail");
     const claimedTerm = claimDequeue(term, TERM_KEY, "op-2");
-    expect(claimedTerm).toEqual({ message: msg("m1"), inFlight: false });
+    expect(claimedTerm).toEqual({ message: { ...msg("m1"), forAgent: true }, inFlight: false });
     expect(term.queue[TERM_KEY]!.map((m) => m.id)).toEqual(["m1"]); // 仍在队首
     expect(term.inFlight[TERM_KEY]).toBeUndefined();
     expect(opsOf(term, TERM_KEY).writeSlot).toBe("op-2");

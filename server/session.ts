@@ -61,6 +61,7 @@ import {
   OUTCOME_TEXT,
   droppedText,
   headLine,
+  isForAgent,
   planTerminalSend,
   releaseSlot,
   reopenOnSnapshot,
@@ -596,6 +597,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     const inTurn = bound.lastMessage;
     bound.view = next === null ? "unknown" : { kind: "terminal", row: next };
     if (next?.lastAssistantMessage) bound.lastMessage = next.lastAssistantMessage;
+    // 观察到新回合（stateStartedAt 变了，或 agent 行消失）：上一回合若还挂着收尾等待，
+    // 先把它以“不完整”收尾（提醒照发），再处理新回合；它的兜底读取不再发起。
+    if (bound.finalWait && (next === null || next.stateStartedAt !== bound.finalWait.row.stateStartedAt)) {
+      settleFinalWaitIncomplete(ctx);
+    }
     // 快照看到了这次发送（working，或新的 stateStartedAt），它就不再算“已发出、未观察到”。
     if (bound.sent !== null) {
       const baseline = bound.sent.baseline;
@@ -624,11 +630,14 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         t.sealed = true;
         writeReplyCardNow(ctx, t, terminalEndedView(t, now()));
       }
-      // 排队消息是给 agent 的，不能当命令写进 shell：丢掉并说明。
+      // 排队消息里“给 agent 的”不能当命令写进 shell：丢掉并说明；普通 shell 上合法排队的
+      // 命令留着。在途记录属于正在进行的发送，只由那次发送的结果结清，这里不动它。
       const key = targetKey(target);
-      const dropped = persisted.queue[key] ?? [];
+      const queued = persisted.queue[key] ?? [];
+      const dropped = queued.filter(isForAgent);
       if (dropped.length > 0) {
-        delete persisted.queue[key];
+        const kept = queued.filter((m) => !isForAgent(m));
+        if (kept.length > 0) persisted.queue[key] = kept; else delete persisted.queue[key];
         const ok = await ctx.save();
         if (ok) markSaved(state); else markSaveRetry(state);
         notice(ctx, state.chatId, `终端的 agent 已退出，${droppedText(dropped)}。`);
@@ -677,6 +686,19 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
   }
 
+  /**
+   * 上一回合的收尾等待就此作废：以“不完整，正文请看 /history”收尾并发完成提醒。收尾等待
+   * 只有一个槽，新回合开始或旧回合的兜底读取到期前，先把它落定，A 的提醒才不会被后续回合
+   * 冲掉、也不让后续回合的状态/画面替它收尾。
+   */
+  function settleFinalWaitIncomplete(ctx: StepContext<EffectLabel>): void {
+    const bound = state.bound;
+    if (!bound || !bound.finalWait) return;
+    const fw = bound.finalWait;
+    bound.finalWait = null;
+    finalizeTerminalTurn(ctx, fw.row, fw.turn, { text: "", incomplete: true });
+  }
+
   function startTerminalTurn(ctx: StepContext<EffectLabel>, row: TerminalSummary): void {
     const bound = state.bound!;
     const target = bound.target;
@@ -684,11 +706,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     // 新回合开始前，先把上一回合还挂着的收尾兜底收掉：现在读到的是这一新回合的画面，
     // 不能贴进上一回合的卡。上一回合以“不完整”收尾，完成提醒照发——它的收尾等待只属于它，
     // 后续回合的开始与结束都不该把它冲掉或换成别的画面。
-    const waiting = bound.finalWait;
-    if (waiting) {
-      bound.finalWait = null;
-      finalizeTerminalTurn(ctx, waiting.row, waiting.turn, { text: "", incomplete: true });
-    }
+    settleFinalWaitIncomplete(ctx);
     const startedAt = row.stateStartedAt ?? now();
     bound.turn = {
       turnId: null, cancelToken: "", messageId: null, sealed: false, creationFailed: false,
@@ -2520,8 +2538,10 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   /**
-   * 采纳一个终端为当前绑定前：它若已经没有 agent 行（agent 退出、只剩 shell），它上面遗留的
-   * 排队消息是给 agent 的，不能当命令写进 shell。丢弃、落盘并逐条列出（含在途记录）。
+   * 采纳一个终端为当前绑定前：它若已经没有 agent 行（agent 退出、只剩 shell），它上面
+   * “给 agent 的”排队消息不能当命令写进 shell。丢弃这些、落盘并逐条列出；普通 shell 上
+   * 合法排进来的命令（forAgent 明确为 false）留着照常出队。在途记录属于正在进行的发送，
+   * 只由那次发送的结果结清，这里不动它（否则发送随后成功、用户按“没有发出”重发会执行两次）。
    *
    * 走到这里的原因：本进程停机/切走期间 agent 退出，首份快照就是基线，没有“agent 消失”
    * 事件可清队列；上一轮又放开了“普通 shell 照常出队”。之后在这个 shell 上新排的消息
@@ -2530,16 +2550,15 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   async function dropMessagesForExitedAgent(ctx: StepContext<EffectLabel>, bound: NonNullable<SessionState["bound"]>): Promise<void> {
     const key = targetKey(bound.target);
     const queued = state.queue[key] ?? [];
-    const inFlight = state.inFlight[key];
-    if (queued.length === 0 && inFlight === undefined) return;
-    delete state.queue[key];
-    delete state.inFlight[key];
+    const dropped = queued.filter(isForAgent);
+    if (dropped.length === 0) return;
+    const kept = queued.filter((m) => !isForAgent(m));
+    if (kept.length > 0) state.queue[key] = kept; else delete state.queue[key];
     const ops = state.ops.get(key);
     if (ops) ops.retryNoticedFor = null;
     const ok = await ctx.save();
     if (ok) markSaved(state); else markSaveRetry(state);
-    const all = inFlight !== undefined ? [...queued, inFlight] : queued;
-    notice(ctx, state.chatId, `终端里的 agent 已退出，这些排队消息没有发出：${all.map((m) => headLine(m.text)).join("｜")}`);
+    notice(ctx, state.chatId, `终端里的 agent 已退出，这些排队消息没有发出：${dropped.map((m) => headLine(m.text)).join("｜")}`);
   }
 
   /**

@@ -129,6 +129,7 @@ interface BoundView {
 - 写槽被占或状态未知时的 steer 消息按普通消息入队，等回合结束再发（现在是排在前一条发送之后立刻发）。
 - `/close` 结果不确定时丢弃该目标的排队消息并列出（现在是保留）。
 - 已知限制（写进用户文档）：读到空闲到发出之间桌面端恰好开新回合，消息会被并入那一回合；`/close` 生效后若状态写盘持续失败且进程恰好崩溃，重启后会恢复关闭前的绑定与队列。
+- 已知限制（第四轮补）：轮询只看到 `done→done` 的短回合时，上一回合以“不完整”收尾（正文请看 `/history`）；消息正在发送时切走、agent 退出、再切回，可能先后收到两条说法不同的提示（不会重发）。
 - Orca 在会话有待处理审批或提问时，会把普通发送放进它自己的队列（Orca 源码 `journal-sql-send-admission.ts`）。Chat 的忙闲定义已把待处理请求算作忙，所以本程序不会在这时发送。
 
 ## 模块划分
@@ -439,3 +440,18 @@ R2 删掉的旧测试里有一批验证的是用户可见行为，读代码看�
 ### 验证（第三轮）
 
 `npm run typecheck` 通过；`npm test` 连跑 3 次均 13 文件 / 410 通过（R2-FIX2 的 404 + 第三轮 6）；`npm run build` 通过。`void ctx.save`、`.then(() => true` 仍为零；所有 `claimSlot(` 的返回值都检查。真实冒烟复跑 `/tmp/orca-feishu-smoke-full/smoke.ts` 16 项全 PASS（只在测试 worktree 里操作，结束时 `agent list` 与该 worktree 的 `terminal list` 均空，未动其他 workspace/终端/Chat，未重启或停止 orcad，未打印 authToken）。
+
+## 代码审阅处理（第四轮）
+
+两位外部审阅者复审 `934b8cf` 后提出的 2 项阻断（Gemini 判可发布，GPT-6.2 判两项）。逐条修法与测试如下，规则同前：先在公开入口按事件顺序写会失败的测试（已验证修复前 5 条新测试全红、修复后全绿）；重启/落盘断言查 `drive.lastSnapshot()`。
+
+1. 【阻断】shell 命令可能被执行两次。上一轮的 `dropMessagesForExitedAgent` 在采纳没有 agent 行的终端时把**在途记录**也删了并提示“没有发出”。场景：普通 shell A 的一条排队命令已发起发送、未回执 → 切到 B → 切回 A → 清理删掉在途并报“没有发出” → 发送随后成功 → 用户按提示重发，执行两次。它还会丢掉在 shell 上合法排进来的命令。
+   - 修法：`QueuedMessage` 增加可选字段 `forAgent?: boolean`，入队（`placeQueued`）时按当时的目标判定：Chat、或终端当下有 agent 行 → `true`；普通 shell（agent === null）→ `false`；视图未知 → 保守 `true`。清理（`dropMessagesForExitedAgent` 与“agent 行消失”那条路径）只丢弃 `forAgent !== false` 的排队消息并逐条列出，其余保留照常出队；旧状态文件没有这个字段的消息按 agent 处理（保守）。清理不再碰在途记录——它属于正在进行的发送，只由那次发送的结果结清。持久状态版本仍为 3，`store.ts` 的 schema 接受这个可选字段，不需要迁移。
+   - 测试：「清理不碰在途：shell 命令已发起发送时切走再切回，不报“没有发出”，发送结果照常」；「shell 上合法排队的命令切走切回后仍发出（不因采纳时的清理被丢）」；「旧文件无字段的消息按 agent 处理丢弃；同一队列里明确标记的 shell 命令保留并发出」。
+2. 【阻断】终端回合收尾仍可能被后续回合打乱。场景一：A 等正文时，B 在两次轮询之间完成，快照只看到 `done→done`，不经 `startTerminalTurn`，B 直接清掉了 A 的等待，A 没有完成提醒。场景二：B 首次被看到时已经是 `waiting`，A 的兜底读取把 B 的审批画面贴进 A 的完成卡。
+   - 修法：把“上一回合仍在收尾等待时观察到新回合”统一成 `settleFinalWaitIncomplete` 一个入口。`applyTerminalChange` 里只要观察到同一终端出现新回合（`stateStartedAt` 变化，或 agent 行消失，不论新状态是 `working`、`waiting`、`blocked` 还是 `done`），先把 A 以“不完整，正文请看 /history”收尾并发完成提醒，再处理新回合；`startTerminalTurn` 也改调同一个入口（幂等）。A 的兜底读取只在没有新回合时才发起——新回合一到就把 `finalWait` 清掉，`stepTick` 的兜底自然不再发起。
+   - 测试：「A 等正文时 B 在两次轮询之间跑完（只看到 done→done）：A 以“不完整”收尾，B 的正文不进 A 的卡」；「A 等正文时 B 首次被看到就是 waiting：A 以“不完整”收尾，B 的审批画面不贴进 A 的卡」。
+
+### 验证（第四轮）
+
+`npm run typecheck` 通过；`npm test` 连跑 3 次均 13 文件 / 415 通过（R2-FIX3 的 410 + 第四轮 5；`state.test.ts` 两处队列断言的期望随 `forAgent` 字段更新）；`npm run build` 通过。`void ctx.save`、`.then(() => true` 仍为零；所有 `claimSlot(` 的返回值都检查。真实冒烟复跑 `/tmp/orca-feishu-smoke-full/smoke.ts` 16 项全 PASS（约束同前）。

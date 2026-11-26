@@ -431,6 +431,13 @@ export interface QueuedMessage {
   text: string;
   /** 入队时间，用于展示与排序。 */
   at: number;
+  /**
+   * 入队时这条消息是发给 agent 的（Chat，或终端当下有 agent 行）。采纳一个已经没有 agent
+   * 行的终端时，只丢弃这类消息，不把它们当 shell 命令敲进去；明确为 false 的是普通 shell
+   * 上排队的命令，照常出队。旧状态文件没有这个字段：按 true 处理（宁可丢弃并告知，
+   * 也不把它敲进 shell）。
+   */
+  forAgent?: boolean;
 }
 
 /** 每个终端的队列长度上限：排太多说明用错了地方，早报错比默默堆积好。 */

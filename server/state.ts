@@ -475,6 +475,25 @@ export function decideSend(state: SessionState, behavior: SendBehavior): SendDec
 }
 
 /**
+ * 入队时这条消息是不是发给 agent 的（决定它在一台没有 agent 行的终端上是否会成为 shell
+ * 命令）。Chat 恒为 true；终端按当前视图判：有 agent 行 → true，普通 shell（agent === null）
+ * → false；视图还不知道时保守按 true 处理。
+ */
+function queueTargetIsAgent(state: SessionState, key: string): boolean {
+  const bound = state.bound;
+  if (!bound || targetKey(bound.target) !== key) return true;
+  if (bound.target.kind === "chat") return true;
+  const view = bound.view;
+  if (view === "unknown" || view.kind !== "terminal") return true;
+  return view.row.agent !== null;
+}
+
+/** 旧状态文件没有 forAgent 字段：按“排队时目标是 agent”处理（保守，见 QueuedMessage）。 */
+export function isForAgent(message: QueuedMessage): boolean {
+  return message.forAgent !== false;
+}
+
+/**
  * 入队。位置：`"tail"` 普通消息进队尾；`"head"` 打断消息放到队首；
  * `{ after: id }` 已有打断消息在队首时，新的打断消息排在它后面——按内存里
  * `BoundView.interrupt` 记下的消息 id 找位置（打断标记不持久化，重启后那条
@@ -488,8 +507,9 @@ export function placeQueued(
 ): { ok: true; depth: number } | { ok: false; reason: "full" } {
   const list = state.queue[key] ?? (state.queue[key] = []);
   if (list.length >= QUEUE_LIMIT_PER_TERMINAL) return { ok: false, reason: "full" };
+  const entry: QueuedMessage = { ...message, forAgent: queueTargetIsAgent(state, key) };
   if (placement === "tail") {
-    list.push(message);
+    list.push(entry);
     return { ok: true, depth: list.length };
   }
   let at = 0;
@@ -497,7 +517,7 @@ export function placeQueued(
     const found = list.findIndex((m) => m.id === placement.after);
     at = found >= 0 ? found + 1 : 0;
   }
-  list.splice(at, 0, message);
+  list.splice(at, 0, entry);
   return { ok: true, depth: at + 1 };
 }
 

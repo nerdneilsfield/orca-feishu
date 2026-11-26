@@ -41,17 +41,19 @@ Selecting a Chat does not replay anything. The turn that had already ended is no
 
 If you send a message while the agent is still on the previous turn, `/behavior` decides what happens. Send `/behavior` to see the setting, and `/behavior queue`, `/behavior steer` or `/behavior interrupt` to change it. The setting applies to every target and survives a restart.
 
-A Chat that was just bound but whose turn state has not been read yet also counts as busy: whichever setting is active, the message is queued and the bot answers "正在读取会话状态，消息已排队，读取完成后本轮结束后发送。".
+A target that was just selected, switched to or restarted into also counts as busy until the bot has read its state, and so does one that is still sending an earlier message. Until then, whichever setting is active, the message is queued and the bot answers "正在读取会话状态，消息已排队，读取完成后本轮结束后发送。".
 
 - `queue` (default): the message waits and is sent when the turn ends. The bot answers "已排队（第 n 条），本轮结束后发送。发 /queue 可查看。".
-- `steer`: the message goes to the agent at once. Orca merges it into the running Chat turn; in a terminal it is typed into the running terminal.
-- `interrupt`: the running turn is stopped first, then the message is sent. In terminal mode the bot sends Esc; in Chat mode it cancels the current turn and sends only once that turn has ended and no other turn is running. If the stop does not take effect, or another turn has started in the meantime, the message is queued instead and the bot answers "打断没有生效，已排队，本轮结束后发送。". If the Chat interface turns out to be incompatible at that point, the message is queued as well and the bot answers "打断没有生效，已排队：当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。接口恢复且本轮结束后发送。".
+- `steer`: the message goes to the agent at once. Orca merges it into the running Chat turn; in a terminal it is typed into the running terminal. This happens only if the state has been read, no other message is being sent, and the target is not closing or waiting for an interrupt; otherwise the message is queued like a normal one and sent when the turn ends.
+- `interrupt`: the message is put at the front of the queue, then the running turn is stopped. In terminal mode the bot sends Esc; in Chat mode it cancels the current turn and sends only once that turn has ended and no other turn is running. If the stop does not take effect, or another turn has started in the meantime, the message stays queued and the bot answers "打断没有生效，已排队，本轮结束后发送。". The same answer comes when no interrupt is started at all, because the state has not been read yet, another message is being sent, an earlier interrupt is still waiting, or (Chat only) the current turn has no turn ID; the message is then only queued. If the queue is full the message is refused and nothing is interrupted. If the Chat interface turns out to be incompatible at that point, the message is queued as well and the bot answers "打断没有生效，已排队：当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。接口恢复且本轮结束后发送。".
 
 While an `interrupt` is still waiting for the turn to stop, the next message is queued. It does not start a second interrupt.
 
+Text sent while a switch is in progress is not sent; the bot answers "切换中：此消息未发送，请切换后重发。". A target that is being closed refuses messages as well.
+
 In terminal mode, whether Esc stops a turn depends on the agent CLI.
 
-Send `/queue` to list the queued messages of the current target, and `/queue clear` to remove them. Each target holds at most 20 messages; further ones are refused. The full queue rules are in [Reference](./reference.md#busy-handling-and-the-queue).
+Send `/queue` to list the queued messages of the current target, and `/queue clear` to remove them. Each target holds at most 20 messages; further ones are refused. A terminal's queue moves only when the turn is done, not while the agent waits at a prompt, and commands queued on a plain shell terminal go out as usual. If the state file cannot be written, queued messages pause, the bot says "状态写盘失败，排队的消息暂停发送", and sending resumes when the write works again. The full queue rules are in [Reference](./reference.md#busy-handling-and-the-queue).
 
 ## Answer an agent that needs you
 
@@ -101,7 +103,7 @@ These actions are on the second-level picker card ("Orca · 选择终端") or ar
 
 **Switch.** Press **切换** on another target in the picker. The bot first checks that the target still exists. If it does not, the bot answers "未切换" with the reason and keeps the old binding.
 
-**Close.** Send `/close` to close the current target. The bot does not ask for confirmation. The binding is removed, the target's queue is dropped, the bot lists the queued messages it dropped, and it sends a new picker. Closing a Chat needs the Chat interface to be available. While a Chat is being closed, a message sent to it is not delivered and the bot answers "这个 Chat 正在关闭，消息未发送。"; a second `/close` before the first one finishes answers "这个 Chat 正在关闭，请稍候。".
+**Close.** Send `/close` to close the current target. The bot does not ask for confirmation. The binding is removed, the target's queue is dropped, the bot lists the queued messages it dropped, and it sends a new picker. Closing a Chat needs the Chat interface to be available. While a target is being closed, a message sent to it is not delivered and the bot answers "这个 Chat 正在关闭，消息未发送。" ("这个终端正在关闭，消息未发送。" for a terminal); a second `/close` before the first one finishes answers "这个 Chat 正在关闭，请稍候。". If a message is still being sent, `/close` is refused with "正在发送，稍后再关"; during a switch it gets "切换中，请稍后再关闭。". If the outcome of the close is uncertain, the bot treats the target as closed, answers "关闭结果不确定，已解除绑定，丢掉 n 条排队消息：……" and lists the dropped messages.
 
 **Create a workspace.** Send `/new <name>` to create a workspace in the project of the current target. A target must be bound, because it tells the bot which project to use. On success the bot answers "已创建 workspace「<name>」。发 /sessions 刷新后就能选它。". Some projects require a decision about running setup that the CLI cannot make. The bot then asks you to create the workspace in the Orca desktop app.
 

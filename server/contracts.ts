@@ -40,10 +40,8 @@ export type SendResult =
    * 确定没有送达：CLI 明确拒绝或请求没有发出。可以重试。
    * 只有 `prompt_blocked` 特殊：Orca 是先写文本、再在发 Enter 前检查的，所以被拒时文本可能已经
    * 进了输入框，只是没有提交（`terminal-agent-prompt.ts:125,167`）。它不开新轮次，但不保证输入框是空的。
-   * `incompatible` 只有 Chat 会返回：运行时与本程序对不上（方法不存在、鉴权失败、指纹不匹配），
-   * 不是 Orca 拒绝了这条内容；要到运行时换了才可能恢复。
    */
-  | { ok: false; reason: "not_connected" | "not_found" | "prompt_blocked" | "rejected" | "incompatible"; detail?: string }
+  | { ok: false; reason: "not_connected" | "not_found" | "prompt_blocked" | "rejected"; detail?: string }
   /** 不能证明没有送达：超时、传输中断、输出无法解析、runtime_timeout。不得自动重发。 */
   | { ok: false; reason: "unknown"; detail?: string };
 
@@ -52,17 +50,6 @@ export const TERMINAL_KEYS = ["enter", "esc", "up", "down", "tab", "1", "2", "3"
 export type TerminalKey = (typeof TERMINAL_KEYS)[number];
 
 export interface StatusChange { key: string; previous: TargetSummary | null; next: TargetSummary | null; worktreeId: string }
-
-/**
- * 适配层的周期事件：成功带这一周期的变化列表与当时的可用性；失败只有 seq。
- * seq 在周期开始时分配、单调递增；退避按“在此之后开始的成功周期”解除。
- */
-export interface TickEvent {
-  seq: number;
-  ok: boolean;
-  availability?: ChatAvailability;
-  changes?: StatusChange[];
-}
 
 export interface TranscriptEntry { role: "user" | "assistant"; text: string; tools: string[] }
 
@@ -109,12 +96,7 @@ export type ChatRequest =
   | { itemId: string; revision: number; kind: "approval"; toolName: string; description: string; detail: string;
       options: Array<{ id: string; label: string }> }
   | { itemId: string; revision: number; kind: "question";
-      questions: Array<{ id: string; question: string; multiSelect: boolean; options: Array<{ id: string; label: string }> }> }
-  /**
-   * 等着处理、但本程序看不懂的请求：不认识的请求种类，或字段形状对不上。
-   * 不能当作没有：上层发一张“无法显示，请到 Orca 处理”的卡，同一个 itemId 只发一次。
-   */
-  | { itemId: string; kind: "unreadable" };
+      questions: Array<{ id: string; question: string; multiSelect: boolean; options: Array<{ id: string; label: string }> }> };
 
 export type ChatResult =
   | { ok: true }
@@ -193,11 +175,12 @@ export interface OrcaPort {
     Promise<{ ok: true; target: { kind: "chat"; worktreeId: string; sessionId: string } } | { ok: false; reason: "unsupported" | "failed"; detail: string }>;
   closeChat(sessionId: string): Promise<ChatResult>;
 
+  onChange(handler: (change: StatusChange) => void): () => void;
   /**
-   * 周期投递：每个轮询周期一次，成功带变化列表与当时的可用性，失败只有 seq
-   * （seq 在周期开始时分配；修改类调用触发的立即轮询也走这里，不触发同步回调）。
+   * 每个**成功的**轮询周期调用一次，先于这个周期的变化事件（失败的轮询不调用：
+   * 回复卡读画面、等最终正文的回填、以及中断之后的核对都按它计数，把失败的轮询算进去会提前收尾）。
    */
-  onTick(handler: (tick: TickEvent) => void): () => void;
+  onPoll(handler: () => void): () => void;
   listInstalledAgents(): Promise<Array<{ id: string; name: string }>>;
   createTerminal(worktreeId: string): Promise<TerminalRef>;
   /** agent launch --agent=<id> --surface terminal --worktree=id:<id>。 */
@@ -210,6 +193,12 @@ export interface OrcaPort {
 }
 
 // ───────── 绑定与轮次 ─────────
+
+export interface BindingScope {
+  readonly generation: number;
+  readonly target: Target;
+  readonly chatId: string;
+}
 
 /** 回复卡的阶段。前三个表示轮次还在进行中。 */
 export const PHASE = {
@@ -245,60 +234,35 @@ export interface ReplyView {
 }
 
 /**
- * 会话控制器：channel 与装配的入口。全部入口只投递事件进执行器，真正的工作在步骤里做；
- * 步骤登记的效果完成后，结果作为事件回到执行器（见 server/executor.ts、server/state.ts）。
+ * 绑定终端的忙闲与回复卡。Orca 没有 turnId，轮次何时开始、何时结束、
+ * 最终正文是什么，规则都在实现里；session 和 notifications 只问它。
  */
-export interface SessionController {
+export interface LiveReplies {
+  bind(scope: BindingScope | null): void;
+  /** 终端有 agent，且正在 working，或本进程刚发出、快照还没观察到。waiting、blocked 不算忙。 */
+  isBusy(scope: BindingScope | null): boolean;
+  /** 调用 CLI 发送**之前**登记这条消息：orca.send 返回前会先轮询一次，回来再登记就晚了。 */
+  markSent(scope: BindingScope): void;
+  /** 撤销 markSent：这次发送确定没送达（含 prompt_blocked），不会开新轮次。unknown 不撤销。 */
+  unmarkSent(scope: BindingScope): void;
+  /** 绑定目标的那一行变了；next 为 null 表示行消失。别的目标的变化被忽略。Chat 绑定不看快照行。 */
+  apply(change: StatusChange): void;
+  /** 每个轮询周期一次：读画面，推进最终正文的等待。 */
+  poll(): Promise<void>;
+  /** 需要处理卡上刚收到一次点击：给那张卡的按钮换一组 value。 */
+  rotateKeys(scope: BindingScope): void;
   /**
-   * 投递一条文字：入执行器即返回，不等步骤（去重、命令解析、发送决策都在步骤里）。
-   * handler 抛错等于消息凭空消失，所以这里也不抛。
+   * 按下键之后重新读终端画面，用新的 seq 和新画面更新需要处理卡；返回的 Promise 在写完卡之后
+   * （或超时/过期/被换掉时）完成。session 在卡片回调里 await 它。
    */
-  handleText(msg: IncomingText): Promise<void>;
-  /**
-   * 投递一个卡片动作并等 toast：步骤能立即判定的当场 resolve；
-   * 要等效果结果的（审批/提问、取消、按键、切换）在效果结束时 resolve。
-   * channel 的 2.5 秒竞速不变：超时先回 loading，迟到结果体现在卡片上。
-   */
-  handleCardAction(evt: IncomingCardAction): Promise<CardResponse>;
-  /** 投递启动事件（channel.start 之后）：核对磁盘上的绑定、报告遗留的在途记录。 */
-  postStartup(): void;
-  /** 适配层的周期投递（orca.onTick 的接收端）。 */
-  postTick(tick: TickEvent): void;
-  /**
-   * 测试与有序收尾用：队列排空、没有步骤在跑、派发的效果都已回投时完成。
-   * 有永不完成的效果时它不会完成。
-   */
-  idle(): Promise<void>;
-  /** 停止接收新事件，等当前步骤与已派发效果结束；未处理的事件丢弃。 */
-  close(): Promise<void>;
-}
-
-export interface FeishuChannel {
-  port: FeishuPort;
-  /** 注册 message / cardAction 监听并 connect()。session 就绪后才会被调用。 */
-  start(session: SessionController): Promise<void>;
-  /** 注销监听并 disconnect()。必须幂等，重复调用不报错。 */
-  stop(): Promise<void>;
-}
-
-export interface SessionDeps {
-  ownerOpenId: string;
-  store: Store;
-  orca: OrcaPort;
-  feishu: FeishuPort;
-  cards: CardBuilders;
-  /** 执行宿主机命令。与 Orca 无关，所以单独注入。 */
-  shell: ShellPort;
-  /** 未绑定终端或拿不到目录时的默认工作目录。 */
-  defaultCwd: string;
-  /** 后台任务的结果轮询周期，默认 2 秒。测试用它把等待压到毫秒级。 */
-  shellPollMs?: number;
-  /** 回复卡写协调器的节流间隔，默认 1 秒。测试用它压到毫秒级。 */
-  cardWriteIntervalMs?: number;
-  /** 测试注入时钟。 */
-  now?: () => number;
-  /** 生成卡片按钮的短 token；默认 crypto 随机。 */
-  newToken?: () => string;
+  refreshAttention(scope: BindingScope): Promise<void>;
+  /** 绑定的 Chat 当前回合的 turnId；没有进行中的回合时 null。忙时 interrupt 用它。 */
+  chatTurnId(scope: BindingScope | null): string | null;
+  /** Chat 审批/提问卡上的一个按钮：校验 token、复检绑定、写回，返回给用户的 toast。 */
+  respondChatRequest(scope: BindingScope, token: string): Promise<CardResponse>;
+  /** Chat 回复卡上的“取消”按钮。 */
+  respondChatCancel(scope: BindingScope, token: string): Promise<CardResponse>;
+  close(): void;
 }
 
 export interface HistoryMessage {
@@ -431,13 +395,6 @@ export interface QueuedMessage {
   text: string;
   /** 入队时间，用于展示与排序。 */
   at: number;
-  /**
-   * 入队时这条消息是发给 agent 的（Chat，或终端当下有 agent 行）。采纳一个已经没有 agent
-   * 行的终端时，只丢弃这类消息，不把它们当 shell 命令敲进去；明确为 false 的是普通 shell
-   * 上排队的命令，照常出队。旧状态文件没有这个字段：按 true 处理（宁可丢弃并告知，
-   * 也不把它敲进 shell）。
-   */
-  forAgent?: boolean;
 }
 
 /** 每个终端的队列长度上限：排太多说明用错了地方，早报错比默默堆积好。 */
@@ -573,11 +530,6 @@ export interface CardBuilders {
     hint: string | null;
   }): FeishuCard;
   /**
-   * Chat 有一个待处理请求本程序显示不了：没有按钮，只提示到 Orca 处理。
-   * note 非空时表示这个请求已经不在了（已在别处处理），标题带“已过期”。
-   */
-  chatUnreadable(input: { title: string; note: string | null }): FeishuCard;
-  /**
    * 需要处理卡：终端画面加按键按钮；expired 为 true 时去掉按钮。
    * seq 进到每个按钮的 value 里：SDK 按 value 的前 128 个字符去重，seq 不变的话同一个键在这张卡上只能按一次。
    */
@@ -605,7 +557,7 @@ export type CardAction =
   | { action: "pick_surface"; surface: "terminal" | "chat"; worktreeId: string; agent: string; pickerRevision: number }
   | { action: "switch_terminal"; worktreeId: string; paneKey: string }
   | { action: "switch_chat"; worktreeId: string; sessionId: string }
-  | { action: "chat_option"; t: string }
+  | { action: "chat_option"; o: number; t: string }
   | { action: "chat_cancel"; t: string };
 
 /** channel 已完成鉴权、私聊及消息类型校验。 */
@@ -625,6 +577,66 @@ export interface IncomingCardAction {
 export type ToastType = "success" | "info" | "error" | "warning" | "loading";
 // type 而非 interface：SDK 的 CardActionResponse 是 Record<string, unknown>，interface 没有索引签名，赋不过去。
 export type CardResponse = { toast: { type: ToastType; content: string } };
+
+// ───────── session 层对外接口（channel.ts / index.server.ts / notifications.ts 调用）─────────
+
+export interface SessionController {
+  /** 必须快速返回，不得等待 Agent turn。回复通过 FeishuPort 发出。 */
+  handleText(msg: IncomingText): Promise<void>;
+  /** 同步给出即时 toast；耗时处理自行放后台，完成后用 FeishuPort.updateCard 写回。 */
+  handleCardAction(evt: IncomingCardAction): Promise<CardResponse>;
+  liveReplies: LiveReplies;
+  /**
+   * 飞书连上之后调用：核对上次绑定的终端是否还在，开始跟进它，推进队列。
+   * Orca 还没有一份成功的快照时什么都不做，下一次轮询再试；只真正执行一次。
+   */
+  startup(): Promise<void>;
+  /**
+   * 每个成功的轮询周期调用一次：绑定终端空闲（不忙、state 为 done）且队列非空时推进一次。
+   * 切走再切回、核对失败、队首被拒之后，队列靠它自己继续走。
+   */
+  pumpQueue(): void;
+  currentScope(): BindingScope | null;
+  /** 绑定目标的 targetKey（终端是 paneKey，Chat 是 chat:<sessionId>），不看是否正在切换。通知用它判断一个目标是不是绑定的那个。 */
+  boundTargetKey(): string | null;
+  /** 绑定所在的聊天；所有者还没跟机器人说过话时为 null。未绑定终端的提醒发到这里。 */
+  boundChatId(): string | null;
+  /** 通知幂等记录。返回 true 表示首次（应当发送），false 表示已处理过。 */
+  markNotified(key: string): Promise<boolean>;
+  /** 停止接收新事务并等待在途写盘完成。 */
+  close(): Promise<void>;
+}
+
+export interface FeishuChannel {
+  port: FeishuPort;
+  /** 注册 message / cardAction 监听并 connect()。session 就绪后才会被调用。 */
+  start(session: SessionController): Promise<void>;
+  /** 注销监听并 disconnect()。必须幂等，重复调用不报错。 */
+  stop(): Promise<void>;
+}
+
+export interface SessionDeps {
+  ownerOpenId: string;
+  store: Store;
+  orca: OrcaPort;
+  feishu: FeishuPort;
+  cards: CardBuilders;
+  /** 执行宿主机命令。与 Orca 无关，所以单独注入。 */
+  shell: ShellPort;
+  /** 未绑定终端或拿不到目录时的默认工作目录。 */
+  defaultCwd: string;
+  /** 后台任务的结果轮询周期，默认 2 秒。测试用它把等待压到毫秒级。 */
+  shellPollMs?: number;
+  /** 测试注入时钟。 */
+  now?: () => number;
+}
+
+export interface NotificationDeps {
+  /** session 尚未就绪时返回 null，此时事件直接忽略。 */
+  session: () => SessionController | null;
+  feishu: FeishuPort;
+  cards: CardBuilders;
+}
 
 // ───────── 配置（index.server.ts 读取后注入）─────────
 

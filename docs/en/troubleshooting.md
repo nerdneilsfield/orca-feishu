@@ -42,8 +42,6 @@ When the button does show a message, look it up:
 
 | Message | Cause | What to do |
 | --- | --- | --- |
-| "卡片已过期，请重新打开" | You pressed an old picker card; a newer picker was sent after it | Send `/sessions` and use the newest card. |
-| "卡片已过期，请重新打开 /help" | The navigation card is no longer valid, for example after a target switch | Send `/help`. |
 | "无操作权限" | The person who pressed is not `ORCA_FEISHU_OWNER_OPEN_ID` | Use the owner's account. |
 | "请求无效，请使用最新卡片重试" | The button's payload is not a known action | Send `/sessions` or `/status` for a new card. |
 | "提示已变化，请看最新的卡" | A terminal's prompt changed after this card was sent | Use the newest "Orca · 需要处理" card. |
@@ -98,13 +96,13 @@ If the bot says "当前 Orca 版本的 Chat 接口与本程序不兼容，请到
 
 **What to do.** Answer the request in the Orca desktop app. The Chat waits until then; the card then notes "这个请求已经在别处处理了。". The log line `orca.chat.request.unreadable` names the fields that did not match.
 
-## The bot says the target is being closed, switched or sent to
+## The bot says the Chat is being closed
 
-**Symptom.** After a text: "这个 Chat 正在关闭，消息未发送。" ("这个终端正在关闭，消息未发送。" for a terminal) or "切换中：此消息未发送，请切换后重发。". After `/close`: "这个 Chat 正在关闭，请稍候。", "切换中，请稍后再关闭。" or "正在发送，稍后再关".
+**Symptom.** "这个 Chat 正在关闭，消息未发送。" after a text, or "这个 Chat 正在关闭，请稍候。" after a second `/close`.
 
-**Cause.** The message or `/close` arrived before an earlier `/close`, switch or send had returned. A message that arrives after the close could wake the closed session again, so nothing is sent to a target that is being closed, and nothing is queued for it. Text sent during a switch is not sent either.
+**Cause.** You sent the message while a `/close` of that Chat had not returned yet. A message that arrives after the close could wake the closed session again, so nothing is sent to a Chat that is being closed, and nothing is queued for it.
 
-**What to do.** Wait for "已关闭当前 Chat，已解除绑定。" and the new picker, or for the switch or send to finish, then send again. To keep talking to a target, do not close it; a refused message was not sent. If `/close` answers "关闭结果不确定，已解除绑定，丢掉 n 条排队消息：……", the bot treated the target as closed and listed the dropped messages; check in Orca and resend if you need to.
+**What to do.** Wait for "已关闭当前 Chat，已解除绑定。" and the new picker. To keep talking to a Chat, do not close it; the message was not sent.
 
 ## A terminal handle is no longer valid
 
@@ -139,11 +137,7 @@ orca-feishu learns about changes by polling every 2 seconds and has no event str
 - A Chat you just selected does not announce the turn that had already ended, and a turn that was already running then gets its card only when it ends.
 - The reply card updates at most once a second, and Feishu accepts at most 5 updates per second for one message.
 - In terminal mode the answer appears on the reply card only when the turn ends. When the card cannot be written, the answer is attached to the alert text.
-- After a restart, a Chat that is still busy keeps its queued messages until that turn ends. A message sent right after selecting, switching or restarting, before the state has been read, is queued too.
-- A terminal's queue moves only when the turn is done, not while the agent waits at a prompt.
-- If polling only sees a short turn go from ended to ended, the previous turn's reply card closes as incomplete; read the text with `/history`.
-- If the state file cannot be written, queued messages pause and the bot says "状态写盘失败，排队的消息暂停发送". Check the permissions and free space of the state file's directory; sending resumes on the next successful poll after the write works.
-- If a terminal's agent quits while you are switched away or orca-feishu is stopped, the messages queued for it are dropped and the bot answers "终端里的 agent 已退出，这些排队消息没有发出：……". They are never typed into the shell as commands; resend them if you need to.
+- After a restart, a Chat that is still busy keeps its queued messages until that turn ends.
 
 If nothing updates at all, first check that polling works, as described under "Orca 未连接".
 

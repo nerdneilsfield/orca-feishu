@@ -52,7 +52,7 @@ A command must be the whole message. Any other text is a prompt: with a target b
 | `/behavior` | Shows how messages sent while the agent is busy are handled. `/behavior queue`, `/behavior steer` and `/behavior interrupt` change it. The choice is saved. |
 | `/queue` | Lists the queued messages of the current target. `/queue clear` removes them. |
 | `/new <name>` | Creates a workspace named `<name>` in the project of the current target's workspace. Reply: "已创建 workspace「<name>」。发 /sessions 刷新后就能选它。" |
-| `/close` | Closes the current terminal or Chat without asking for confirmation, removes the binding and its queue, and sends a new picker. While the target is being closed, a message sent to it is refused with "这个 Chat 正在关闭，消息未发送。" ("这个终端正在关闭，消息未发送。" for a terminal), and a second `/close` gets "这个 Chat 正在关闭，请稍候。" (likewise for a terminal). If a message is still being sent, `/close` is refused at once with "正在发送，稍后再关"; while a target switch is in progress it gets "切换中，请稍后再关闭。". If the outcome of the close is uncertain, the target is treated as closed and the bot answers "关闭结果不确定，已解除绑定，丢掉 n 条排队消息：……", listing each dropped message. |
+| `/close` | Closes the current terminal or Chat without asking for confirmation, removes the binding and its queue, and sends a new picker. While a Chat is being closed, a message sent to it is refused with "这个 Chat 正在关闭，消息未发送。", and a second `/close` gets "这个 Chat 正在关闭，请稍候。". |
 | `/shell <command>` | Runs a command on the host. See [Shell commands](#shell-commands). |
 | `/shell` | Lists the 5 most recent shell jobs. |
 | `/shell log <id>` | Shows the current output of a job. |
@@ -70,7 +70,7 @@ All cards come from the bot and use Feishu card schema 2.0. A navigation row at 
 
 ### Picking
 
-Picking is two levels, in one card that is edited in place. When a newer picker is sent, older picker cards stop working ("卡片已过期，请重新打开").
+Picking is two levels, in one card that is edited in place. Older picker and navigation cards keep working.
 
 | Card | Content | Buttons |
 | --- | --- | --- |
@@ -129,25 +129,24 @@ They are sent only after the bot knows your chat, that is, once a binding record
 
 ## Busy handling and the queue
 
-A target counts as busy while it is working, while an earlier message is still being sent, or right after you sent it something that polling has not yet seen. A Chat that waits for an approval or a question is also busy. So is a target that was just selected, switched to or restarted into, until the bot has read its state — while that is unknown, every `/behavior` queues the message and the bot answers "正在读取会话状态，消息已排队，读取完成后本轮结束后发送。". If a Chat's turn state keeps failing to read (several poll cycles in a row), the bot says once "读取会话状态失败（<code>），排队的消息暂不发送，请到 Orca 查看"; queued messages are kept and sent once the read recovers. `/behavior` chooses what happens to a message sent in that time:
+A target counts as busy while it is working, or right after you sent it something that polling has not yet seen. A Chat that waits for an approval or a question is also busy, and so is a Chat that was just bound but whose turn state has not been read yet — while that is unknown, every `/behavior` queues the message and the bot answers "正在读取会话状态，消息已排队，读取完成后本轮结束后发送。". If that read keeps failing (several poll cycles in a row), the bot says once "读取会话状态失败（<code>），排队的消息暂不发送，请到 Orca 查看"; queued messages are kept and sent once the read recovers. `/behavior` chooses what happens to a message sent in that time:
 
 | Setting | Meaning | Bot confirms with |
 | --- | --- | --- |
 | `queue` (default) | Wait until the turn ends, then send. | "已排队（第 n 条），本轮结束后发送。发 /queue 可查看。" |
-| `steer` | Send to the agent at once. A terminal gets the text typed into it; Orca merges it into the running Chat turn. It is sent directly only if the state has been read, no other message is being sent, and the target is not closing or waiting for an interrupt; otherwise the message is queued like a normal one and sent when the turn ends. | The normal acceptance message, or the queued reply. |
-| `interrupt` | The message is put at the front of the queue first, then the interrupt starts. Terminal: send Esc, wait up to 3 polls for the agent to stop, then send. Chat: cancel the current turn, send once it has ended and no other turn is running. If it does not stop, or another turn has started, the message stays at the front and goes out when the target is next idle. If the state has not been read yet, another message is being sent, an earlier interrupt is still waiting, or (Chat only) the current turn has no turn ID, no interrupt is started and the message is only queued. If the queue is full the message is refused and nothing is interrupted. | The normal acceptance message, or "打断没有生效，已排队，本轮结束后发送。". When the Chat interface turns out to be incompatible: "打断没有生效，已排队：当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。接口恢复且本轮结束后发送。" |
+| `steer` | Send to the agent at once. A terminal gets the text typed into it; Orca merges it into the running Chat turn. | The normal acceptance message. |
+| `interrupt` | Terminal: send Esc, wait up to 3 polls for the agent to stop, then send. Chat: cancel the current turn, send once it has ended and no other turn is running. If it does not stop, or another turn has started, queue the message instead. | The normal acceptance message, or "打断没有生效，已排队，本轮结束后发送。". When the Chat interface turns out to be incompatible: "打断没有生效，已排队：当前 Orca 版本的 Chat 接口与本程序不兼容，请到 Orca 里操作。接口恢复且本轮结束后发送。" |
 
-In a terminal, Esc stops a turn only if the agent CLI treats it that way. After a failed interrupt, the message is never sent into the turn that is still running, nor into a turn that started after the cancel. While an `interrupt` is still waiting, the next message is queued; a second interrupt is not started. While the target is being closed or a switch is in progress, every setting refuses the message: "这个 Chat 正在关闭，消息未发送。" ("这个终端正在关闭，消息未发送。" for a terminal) or "切换中：此消息未发送，请切换后重发。". The setting is global, not per target, and survives restarts.
+In a terminal, Esc stops a turn only if the agent CLI treats it that way. After a failed interrupt, the message is never sent into the turn that is still running, nor into a turn that started after the cancel. While an `interrupt` is still waiting, the next message is queued; a second interrupt is not started. The setting is global, not per target, and survives restarts.
 
 Queue rules:
 
 - Each target has its own queue, first in first out, with room for 20 messages. A message beyond that is refused: "队列已满（上限 20 条），本条未加入。先发 /queue 查看或清空。"
-- When the bound target is idle, the first message is sent, and the next one waits until that turn ends, so each queued message gets a turn of its own. A terminal's queue moves only when its agent state is "空闲" (the turn is done), not while it waits at a prompt. Commands queued on a plain shell terminal (no agent) go out as usual. Only the bound target's queue moves; if you switch away and back, it resumes once the target is idle.
+- When the bound target is idle, the first message is sent, and the next one waits until that turn ends, so each queued message gets a turn of its own. A terminal's queue moves only when its agent state is "空闲". Only the bound target's queue moves; if you switch away and back, it resumes once the target is idle.
 - If Orca cannot be reached, the message stays at the front and is tried again after Orca comes back. The bot tells you once.
 - If a terminal is waiting for you to answer a prompt, the message may already be typed into the input box without being submitted. It is removed from the queue and the bot asks you to check the terminal; it is not sent again.
 - If Orca refuses the message or the target no longer exists, the message is removed and the bot says which one. If the result of a send is uncertain, the message is also removed and the bot asks you to check. It is never sent twice.
-- If the agent quits or the binding is lost (terminal closed, `orcad` restarted, Chat session gone), the queue is dropped and the bot lists what was lost. If a terminal's agent quits while you are switched away or orca-feishu is stopped, then when you select that terminal again or the process restarts, the messages that were queued for the agent are dropped too and the bot answers "终端里的 agent 已退出，这些排队消息没有发出：……"; they must not be typed into the shell as commands. Commands queued on the shell itself are not affected.
-- If the state file cannot be written, a message being dequeued is not sent and stays at the front, and the bot says once "状态写盘失败，排队的消息暂停发送". The next successful poll tries again, and sending resumes once the write works.
+- If the agent quits or the binding is lost (terminal closed, `orcad` restarted, Chat session gone), the queue is dropped and the bot lists what was lost.
 - While the Chat interface is unavailable, the front message stays in the queue, the bot says why, and it is retried when the interface returns. That includes a send that finds the interface incompatible: the message is kept, not dropped as refused.
 - The queue is saved in the state file, and a restart carries on with it. A Chat that is still busy when the process starts keeps its queue waiting until that turn ends. A message that was being sent when the process stopped is not sent again; the bot tells you it may already have gone out.
 
@@ -251,10 +250,7 @@ The log goes to the process's standard output and error as lines of the form `[o
 
 - One Orca runtime, one bot, one user, private chat only. Workspaces on other Orca hosts (SSH, paired servers) are not listed.
 - Text and rich-text messages only.
-- Orca is polled every 2 seconds and has no event stream. A turn that starts and ends between two polls and was not sent from this chat may not be announced. If polling only sees a short turn go from ended to ended, the previous turn's reply card closes as incomplete; read the text with `/history`.
-- If the desktop app starts a new turn after the bot saw the target idle but before the message went out, the message is merged into that turn.
-- After `/close` takes effect, if writing the state file keeps failing and the process crashes at that moment, the restart restores the binding and queue from before the close.
-- If you switch away while a message is being sent, the agent quits, and you switch back, you may get two differently worded notices. The message is not sent again.
+- Orca is polled every 2 seconds and has no event stream. A turn that starts and ends between two polls and was not sent from this chat may not be announced.
 - Events are not stored. A turn that ends while orca-feishu is stopped is not announced when it starts again. A turn that had already ended when you selected the Chat is not announced either, and a turn that was already running then gets its card only when it ends.
 - A pending Chat request that this program cannot display, for example a kind a newer Orca introduced, is announced as "无法显示" and has to be handled in Orca.
 - The reply card does not stream the answer. During a turn it shows the screen or the latest tool calls, and the answer appears when the turn ends. In terminal mode the final answer is at most 8,000 characters, a limit of Orca's; the reply card itself shows at most 12,000.

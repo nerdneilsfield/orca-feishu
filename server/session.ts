@@ -1,187 +1,48 @@
-import { randomBytes } from "node:crypto";
+import { CHAT_UNAVAILABLE_TEXT, QUEUE_LIMIT_PER_TERMINAL, RECORD_LIMIT, SHELL_JOB_LIMIT } from "./contracts.js";
 import type {
-  Binding,
+  BindingScope,
+  CardAction,
   CardResponse,
-  ChatRequest,
+  ChatAvailability,
   ChatResult,
   ChatSummary,
   ChatTurnView,
   DeliveryState,
+  FeishuCard,
+  FeishuPort,
   IncomingCardAction,
   IncomingText,
   OrcaPort,
   PersistedState,
-  PendingShellCommand,
-  QueuedMessage,
-  ReplyView,
   SendResult,
   SessionController,
   SessionDeps,
-  ShellJob,
-  StatusChange,
+  StatusSnapshot,
   Target,
+  TargetSummary,
   TerminalRef,
   TerminalSummary,
-  TickEvent,
   ToastType,
   WorkspaceSummary,
 } from "./contracts.js";
-import { CHAT_UNAVAILABLE_TEXT, isTerminalSummary, PHASE, RECORD_LIMIT, SHELL_JOB_LIMIT, targetKey } from "./contracts.js";
-import { createExecutor, type EffectDone, type Executor, type StepContext } from "./executor.js";
-import {
-  applySendDecision,
-  canAdvance,
-  checkPendingKey,
-  claimDequeue,
-  claimSlot,
-  clearQueue,
-  decideSend,
-  emptySessionState,
-  type AttentionCard,
-  type EffectLabel,
-  type HandMessage,
-  type OpId,
-  type PendingKey,
-  type RequestCard,
-  type SessionEffect,
-  type SessionEvent,
-  type SessionState,
-  type SwitchCheckResult,
-  type TurnBaseline,
-  type TurnCard,
-  loadBoundView,
-  markSaveRetry,
-  markSaved,
-  markSentAtDispatch,
-  noteReadFailure,
-  noteReadSuccess,
-  onTick as ruleOnTick,
-  onTickFailed,
-  opsOf,
-  OUTCOME_TEXT,
-  droppedText,
-  headLine,
-  isForAgent,
-  planTerminalSend,
-  releaseSlot,
-  reopenOnSnapshot,
-  reopenTarget,
-  settleCancel,
-  type CloseOutcome,
-  settleClose,
-  settleEsc,
-  settleSend,
-  settleSwitchCheck,
-  sendBaseline,
-  startClose,
-  startSwitch,
-  takePendingKey,
-  undoClaim,
-} from "./state.js";
-import {
-  type TokenMaker,
-  chatClearedView,
-  chatFinalView,
-  chatReplyView,
-  expiredReplyView,
-  isPromptState,
-  newAttention,
-  renderRequestCard,
-  requestCardOf,
-  respondNote,
-  SCREEN_LINES,
-  terminalEndedView,
-  terminalFinalView,
-  terminalProgressView,
-  terminalTurnView,
-  turnEnded,
-  writeIntervalElapsed,
-} from "./live-replies.js";
-import { noticeKey, unboundNotice } from "./notifications.js";
-import { readChatHistoryPage, readHistory, type ChatHistoryPosition, type HistoryPosition } from "./history.js";
+import type { PendingShellCommand, QueuedMessage, SendBehavior, ShellJob } from "./contracts.js";
+import { targetKey } from "./contracts.js";
 import { describeRisk } from "./shell.js";
-import { idHint, logError, logInfo } from "./log.js";
+import { createLiveReplies, isPromptState } from "./live-replies.js";
+import { readChatHistoryPage, readHistory, type ChatHistoryPosition, type HistoryPosition } from "./history.js";
+import { logError, logInfo } from "./log.js";
 
-// channel 负责外部输入校验；这里负责全部会话状态。状态只在执行器的步骤里改：
-// 步骤只读写内存，持久状态有变化时写一次盘；一切外部 I/O（Orca、飞书、shell）都是效果，
-// 结果作为 effectDone 事件回到执行器（docs/plans/2026-11-25-session-executor.md）。
+// channel 负责外部输入校验；这里负责绑定、去重、转发和卡片动作。
+// SWITCHING 只存在于内存；持久化的永远是最后一次成功的 Binding。
 
-/** 写卡串行链的单次上限：超时后放行下一张卡，不让一次挂起的 API 阻断所有卡片。 */
+let scopeGeneration = 0;
+
+/** 写卡串行链的单次上限：超时后放行下一张卡，不让一次挂起的 API 阻断所有翻页。 */
 const CARD_WRITE_TIMEOUT_MS = 10_000;
-/** done 之后 lastAssistantMessage 最多再等几个轮询周期，之后走画面兜底。 */
-const FINAL_WAIT_POLLS = 3;
-/** 已发出之后，快照一直没观察到这次发送：过这么多周期就按本轮结束收尾。 */
-const UNOBSERVED_POLLS = 5;
-/** 结果回传的正文上限。完整日志留在文件里，正文只给结论。 */
-const SHELL_LOG_TAIL = 3000;
-/** 后台任务的结果轮询周期，默认 2 秒。 */
-const SHELL_POLL_MS_DEFAULT = 2_000;
-/** 回复卡节流的默认间隔。 */
-const WRITE_INTERVAL_MS_DEFAULT = 1_000;
-/** navigationCards 的容量：帮卡/历史卡不需要无限记。 */
-const NAVIGATION_CARD_LIMIT = 32;
-
-/** 一个操作在执行器外的附加记录：效果结果按它回 toast、记 deliveries、写卡、取上下文。 */
-interface OpRecord {
-  respond?: (r: CardResponse) => void;
-  /** 这条发送对应的飞书 messageId：结果回来记 deliveries。 */
-  messageId?: string;
-  /** 终端按键：比对失败或发完时回 toast 用。 */
-  pending?: PendingKey;
-  /** 发键之后的读画面结束时要释放的写槽。 */
-  releaseWrite?: OpId;
-  /** 审批/提问应答：结果写卡与 toast 用。 */
-  request?: RequestCard;
-  option?: { optionId: string; label: string };
-  /** shell 效果对应的任务；killConfirm 表示这是 kill 前的死活确认。 */
-  job?: ShellJob;
-  killConfirm?: boolean;
-  /** 危险命令的确认卡：发送失败时按这个 id 清掉 pending 并报告。 */
-  shellConfirm?: string;
-  /** 回复卡收尾：写卡失败时把正文并进提醒；成功只发短句。 */
-  finalize?: { reminder: string; view: ReplyView; chatId: string };
-  /** 回复卡写效果对应的回合（进展写卡）。 */
-  turn?: TurnCard;
-  /** 读画面收尾/进展：发起时的那张回复卡，结果回来只用于它，不写到新回合的卡上。 */
-  screenTurn?: TurnCard | null;
-  /** 收尾兜底画面：发起收尾时的那一行（新回合开始后仍用它组装旧回合的最终卡）。 */
-  screenRow?: TerminalSummary;
-  /** 需要处理卡的建卡效果：过期时拿到 messageId 后补写。 */
-  attention?: AttentionCard;
-  /** 会话卡写竞争：写卡时号已被更新的点击取代就丢弃。 */
-  epoch?: number;
-  /** 切换/启动类的目标与摘要。 */
-  target?: Target;
-  created?: boolean;
-  /** 只读查询发起时的绑定代次：结果回来代次变了就丢弃。 */
-  generation?: number;
-  workspaceId?: string;
-  agent?: string;
-  page?: number;
-  pickerRev?: number;
-  /** 就地更新的那张卡的 messageId（第二层选择卡、agent 列表、切换后改成当前目标）。 */
-  cardMessageId?: string | null;
-  /** 通用文本上下文（如 /new 的名字）。 */
-  text?: string;
-  /** 回复卡“取消”按钮的点击（与打断的 cancelChat 区分）。 */
-  cancelButton?: boolean;
-  /** 终端按键的两阶段：refresh（刷新核对）或 send（发键完成）。 */
-  keyPhase?: "refresh" | "send";
-  history?: { chat: boolean; position: HistoryPosition | null; chatPosition: ChatHistoryPosition | null };
-}
-
-/** 切换核对效果的返回：终端核对或 Chat 快照/回合读取的结果。 */
-interface SwitchProbe {
-  ok: boolean;
-  why?: SwitchCheckResult["why"];
-  terminal?: TerminalSummary | null;
-  chat?: ChatSummary | null;
-  view?: ChatTurnView | null;
-}
-
-function toast(type: ToastType, content: string): CardResponse {
-  return { toast: { type, content } };
-}
+/** 告诉用户丢了哪些排队消息时，每条取前面多少字。 */
+const DROPPED_HEAD = 30;
+/** 发完 Esc 之后，最多等几个轮询周期看当前轮次有没有被打断。 */
+const INTERRUPT_WAIT_POLLS = 3;
 
 function short(id: string): string {
   return `…${id.slice(-6)}`;
@@ -191,90 +52,103 @@ function logErr(scope: string, err: unknown, sensitive: readonly string[] = []):
   logError("session.failed", err, { scope }, sensitive);
 }
 
+function scopeKey(scope: BindingScope): string {
+  return targetKey(scope.target);
+}
+
+/** 绑定的 Chat 摘要（快照里没有时为 null）。 */
+function chatSummaryOf(orca: OrcaPort, sessionId: string): ChatSummary | null {
+  for (const w of orca.listWorkspaces()) {
+    const found = w.chats.find((c) => c.sessionId === sessionId);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** 刚开出来的终端还没进快照时，用调用返回的句柄拼一个“启动中”的摘要。 */
+function startingSummary(ref: TerminalRef, agent: string | null): TerminalSummary {
+  return { paneKey: ref.paneKey, handle: ref.handle, title: agent ?? "shell", agent, state: null, stateStartedAt: null, sessionId: null, lastAssistantMessage: null, tool: null };
+}
+
+/** 快照里还没有这个 Chat 的行时（刚建还没发过消息、被隐藏）用的摘要：只知道它属于哪个 workspace。 */
+function startingChat(target: Extract<Target, { kind: "chat" }>, agent: string | null, state: ChatSummary["state"] = "done"): ChatSummary {
+  return { sessionId: target.sessionId, worktreeId: target.worktreeId, agent, title: agent ?? "Chat", state, stateStartedAt: null, lastAssistantMessage: null };
+}
+
 /** CLI 的错误详情压成一行、限长，用在给用户看的句子里。 */
 function detailLine(detail: string): string {
   const line = detail.replace(/\s+/g, " ").trim();
   return line.length > 200 ? `${line.slice(0, 200)}…` : line;
 }
 
-const BEHAVIOR_LABEL: Record<PersistedState["sendBehavior"], string> = {
-  queue: "排队（本轮结束后再发）",
-  steer: "插入（直接发到正在跑的终端）",
-  interrupt: "打断（先发 Esc，轮次停下后再发；没停下就排队）",
+function head(text: string): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > DROPPED_HEAD ? `${line.slice(0, DROPPED_HEAD)}…` : line;
+}
+
+function droppedText(dropped: readonly QueuedMessage[]): string {
+  if (dropped.length === 0) return "";
+  return `丢掉 ${dropped.length} 条排队消息：${dropped.map((q) => head(q.text)).join("｜")}`;
+}
+
+/** 一次发送给用户看的结论。 */
+type Outcome = "accepted" | "unknown" | Exclude<SendResult, { ok: true }>["reason"];
+
+const OUTCOME_TEXT: Record<Outcome, string> = {
+  accepted: "Orca 已受理（非任务完成），进展将在回复卡显示。",
+  unknown: "发送结果不确定，请到 Orca 核对，未自动重发",
+  not_found: "当前终端不可用（不存在或已关闭），消息未发送，请重新选择终端。",
+  not_connected: "Orca 未连接，消息未发送",
+  // Orca 先写文本、再在发 Enter 前检查提示，所以被拒时文本可能已经进了输入框。
+  prompt_blocked: "agent 正在等待你处理提示，这条消息可能已写进输入框但没有提交，请看终端。",
+  rejected: "Orca 拒绝了这条消息，消息未发送。",
 };
-
-function isSendResult(value: unknown): value is SendResult {
-  return typeof value === "object" && value !== null && "ok" in value;
-}
-
-function isChatResult(value: unknown): value is ChatResult {
-  return typeof value === "object" && value !== null && "ok" in value;
-}
-
-/** 效果结果里的终端行：形状对得上才算，unknown 不会混进来。 */
-function asTerminalSummary(value: unknown): TerminalSummary | null {
-  return typeof value === "object" && value !== null && "paneKey" in value ? value as TerminalSummary : null;
-}
 
 export async function createSession(deps: SessionDeps): Promise<SessionController> {
   const { ownerOpenId, store: storeDep, orca, feishu, cards } = deps;
   const now = deps.now ?? Date.now;
-  const newToken: TokenMaker = deps.newToken ?? (() => randomBytes(8).toString("hex"));
-  const writeInterval = deps.cardWriteIntervalMs ?? WRITE_INTERVAL_MS_DEFAULT;
-  const shellPollMs = deps.shellPollMs ?? SHELL_POLL_MS_DEFAULT;
 
-  const persisted: PersistedState = await storeDep.load();
-  /** 会话状态（执行器内唯一可变）：queue / inFlight 与持久状态共享同一引用。 */
-  const state: SessionState = {
-    ...emptySessionState(),
-    queue: persisted.queue,
-    inFlight: persisted.inFlight,
-    sendBehavior: persisted.sendBehavior,
-    chatId: persisted.binding?.chatId ?? "",
-  };
-  // 执行器构造时（channel.start 之前）就把磁盘上的绑定装成 view "unknown"：任何早到的文字都按忙处理。
-  if (persisted.binding?.target) loadBoundView(state, persisted.binding.target);
-  let binding: Binding = persisted.binding ?? {
-    chatId: "",
-    openId: ownerOpenId,
-    target: null,
-    bindingRevision: 0,
-    pickerMessageId: null,
-    pickerRevision: 0,
-    pickerWorkspaceId: null,
-  };
-
-  // ---- 内存态（不持久化；只在步骤里改）----
-  const opRecords = new Map<OpId, OpRecord>();
-  /** 帮卡 / 总览 / 历史这类卡的点击校验。 */
-  const navigationCards = new Map<string, { generation: number; chatId: string }>();
+  let state: PersistedState = await storeDep.load();
+  let switching = false;
+  let closed = false;
+  let generation = ++scopeGeneration;
+  /** startup() 的进度：Orca 还没有成功的快照时留在 pending，每次轮询再试。 */
+  let startupState: "pending" | "running" | "done" = "pending";
   /** position 是终端的翻页位置（只有画面时为 null）；chatPosition 是 Chat 的，终端为 null。 */
-  let history: { position: HistoryPosition | null; chatPosition: ChatHistoryPosition | null; messageId: string; chatId: string } | null = null;
+  let history: { position: HistoryPosition | null; chatPosition: ChatHistoryPosition | null } | null = null;
+  let historyChain: Promise<void> = Promise.resolve();
   /** 第二层选择卡上每个终端的引用：点“切换”时不必再跑一次 terminal list。 */
   let terminalRefs: ReadonlyMap<string, TerminalRef> = new Map();
-  /** 选择、刷新、翻页画的是同一张卡：点击时同步取号，写卡前号变了就丢弃。 */
-  let sessionCardEpoch = 0;
-  /** 回复卡写协调器：每秒最多一次、只写最新内容（节流由 cardDue 事件驱动）。 */
-  const writer: {
-    /** 待写记录按回复卡（回合）分开：新回合的进展不覆盖上一回合还没写出的终态与完成提醒。 */
-    pending: Map<TurnCard, { turn: TurnCard; view: ReplyView; finalize?: { reminder: string; view: ReplyView; chatId: string } }>;
-    writing: boolean; lastWriteAt: number; timer: ReturnType<typeof setTimeout> | null;
-  } = { pending: new Map(), writing: false, lastWriteAt: -Infinity, timer: null };
-  /** 飞书卡片写串行链：同一张卡的更新不会乱序落，一次挂住的 API 只拖住兜底时长。 */
-  let cardChain: Promise<unknown> = Promise.resolve();
-  /** shell 轮询定时器：只投递事件。 */
-  let shellPoll: ReturnType<typeof setInterval> | null = null;
-  let shellSeq = 0;
-  let closed = false;
-  /** startup 事件是否已处理：之前不派发读取、不出队。 */
-  let startupDone = false;
-  /** 本进程启动前落盘的在途记录（构造时快照）；stepStartup 只清这些。 */
-  const startupLeftovers: Array<[string, QueuedMessage]> = Object.entries(state.inFlight);
-  /** 同一任务的 shell 轮询还没回来：不发下一轮。 */
-  const shellPolling = new Set<string>();
+  /** 按键串行：同一张卡上连着按，键要按顺序到终端。 */
+  let keyWrite: Promise<unknown> = Promise.resolve();
+  /** 正在出队的终端：轮次结束和启动可能同时触发，不能把队首发两次。 */
+  const flushing = new Set<string>();
+  /**
+   * 正在发送的终端：CLI 调用没返回、interrupt 还在等，都算忙。第二条消息进队列。
+   * 同步占位（在任何 await 之前），两个几乎同时到达的 handler 才不会都直发。
+   */
+  const sending = new Set<string>();
+  /** 等下一个轮询周期的 Promise，close() 时全部结束，不能永远挂起。 */
+  const pollWaiters = new Set<() => void>();
+  /** 队首因为 not_connected 留在队里时，提示只发一次，避免每个轮询周期都发。 */
+  const retryNotice = new Map<string, string>();
 
-  // ---- 快照查询（同步内存，不是 I/O；步骤里随时可用）----
+  function currentScope(): BindingScope | null {
+    const binding = state.binding;
+    const target = binding?.target;
+    return !closed && !switching && binding && target
+      ? { generation, target, chatId: binding.chatId }
+      : null;
+  }
 
+  function isCurrentScope(scope: BindingScope): boolean {
+    const binding = state.binding;
+    return !closed && !switching && generation === scope.generation
+      && binding !== null && binding.target !== null
+      && targetKey(binding.target) === scopeKey(scope) && binding.chatId === scope.chatId;
+  }
+
+  /** 快照里某个 paneKey 的 agent 行；普通 shell 终端没有这一行。 */
   function rowOf(paneKey: string): TerminalSummary | null {
     for (const w of orca.listWorkspaces()) {
       const found = w.agents.find((a) => a.paneKey === paneKey);
@@ -283,32 +157,95 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return null;
   }
 
-  function chatSummaryOf(sessionId: string): ChatSummary | null {
-    for (const w of orca.listWorkspaces()) {
-      const found = w.chats.find((c) => c.sessionId === sessionId);
-      if (found) return found;
+  /**
+   * 同一个 paneKey 可能换了新句柄（终端重开、句柄重新签发）：用快照里的最新句柄刷新绑定并落盘。
+   * 返回刷新后应该用的 TerminalRef；绑定已经不在这个终端时原样返回 scope 的终端。
+   */
+  async function refreshHandle(scope: BindingScope, fresh: TerminalSummary | null): Promise<TerminalRef> {
+    if (scope.target.kind !== "terminal") throw new Error("refreshHandle requires a terminal binding");
+    const scopeRef = scope.target;
+    const asRef = (t: { worktreeId: string; paneKey: string; handle: string }): TerminalRef => ({ worktreeId: t.worktreeId, paneKey: t.paneKey, handle: t.handle });
+    const binding = state.binding;
+    const target = binding?.target;
+    if (!target || target.kind !== "terminal" || target.paneKey !== scopeRef.paneKey) return asRef(scopeRef);
+    if (!fresh?.handle || fresh.handle === target.handle) return asRef(target);
+    state.binding = { ...binding, target: { ...target, handle: fresh.handle } };
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save handle refresh", err);
     }
-    return null;
+    const updated = state.binding?.target;
+    return updated && updated.kind === "terminal" ? asRef(updated) : { ...asRef(scopeRef), handle: fresh.handle };
   }
 
-  function workspaceOf(target: Target): WorkspaceSummary | null {
-    return orca.listWorkspaces().find((w) => w.id === target.worktreeId) ?? null;
+  /** 核对绑定终端并把句柄刷新到最新；getTerminalFresh 返回 null 表示终端不存在。Chat 绑定返回 null。 */
+  async function verifyBound(scope: BindingScope): Promise<TerminalSummary | null> {
+    if (scope.target.kind !== "terminal") return null;
+    const target = scope.target;
+    const fresh = await orca.getTerminalFresh({ worktreeId: target.worktreeId, paneKey: target.paneKey, handle: target.handle });
+    if (fresh?.handle && fresh.handle !== target.handle) await refreshHandle(scope, fresh);
+    return fresh;
   }
 
-  function boundTitle(): string {
-    const bound = state.bound;
-    if (!bound) return "Chat";
-    if (bound.target.kind === "chat") return chatSummaryOf(bound.target.sessionId)?.title ?? "Chat";
-    return (bound.view !== "unknown" && bound.view.kind === "terminal" ? bound.view.row.title : rowOf(bound.target.paneKey)?.title) ?? "Chat";
+  const liveReplies = createLiveReplies({
+    orca,
+    feishu,
+    cards,
+    now,
+    // 轮次收尾的 finally 里会走到这里：卡片或提醒出错也不会把队列卡住。
+    onTurnSettled: (scope) => flushQueue(scopeKey(scope)),
+    onAgentLeft: (scope) => { void dropQueue(scopeKey(scope), "终端的 agent 已退出"); },
+    onChatGone: (scope) => { void loseBinding("这个 Chat 会话已不在", scope.target); },
+  });
+  // 上次绑定的终端要等飞书连上、startup() 核对过之后才开始跟进：
+  // 太早绑定的话，回复卡会发到一个还没连上的飞书。
+
+  // 写盘串行化：所有 save 经同一条 promise 链，避免并发交错。
+  let saveChain: Promise<void> = Promise.resolve();
+  // close() 等待后台任务；最终关闭期限由宿主负责。
+  const pending = new Set<Promise<void>>();
+  // 选择、刷新、翻页画的是同一张卡。点击时同步取号，写卡串行，
+  // 旧请求的结果回来时号已经变了就丢弃，避免盖住更新的点击。
+  let sessionCardEpoch = 0;
+  let cardWrite: Promise<void> = Promise.resolve();
+
+  function nextCardEpoch(): number {
+    sessionCardEpoch += 1;
+    return sessionCardEpoch;
   }
 
-  // ---- 飞书输出 ----
+  function paintSessionCard(epoch: number, messageId: string, card: FeishuCard, expectedGeneration: number): Promise<void> {
+    // 串行链必须能自愈：一次挂住的写卡不能把之后所有翻页/刷新都排到天荒地老。
+    // 同时 RPC 只能在轮到自己时才发：提前调用 write() 会让两次点击并发写同一张卡，
+    // epoch 只能拦住还没开始的写入，拦不住已经上路的请求。
+    const op = cardWrite.then(() => {
+      if (closed || expectedGeneration !== generation || epoch !== sessionCardEpoch) return;
+      return Promise.race([
+        (async () => {
+          await feishu.updateCard(messageId, card);
+        })(),
+        new Promise<void>(resolve => setTimeout(resolve, CARD_WRITE_TIMEOUT_MS)),
+      ]);
+    });
+    cardWrite = op.catch(() => undefined);
+    return op;
+  }
 
-  function writeCard(work: () => Promise<unknown>): Promise<unknown> {
-    const run = cardChain.then(work, work);
-    cardChain = run.catch(() => undefined);
-    // 一次挂住的写不能把之后所有写卡都排到天荒地老；SDK 自身的 20 秒超时兜底。
-    return Promise.race([run, new Promise<unknown>((resolve) => setTimeout(() => resolve(undefined), CARD_WRITE_TIMEOUT_MS))]);
+  function enqueueSave(): Promise<void> {
+    const op = saveChain.then(() => storeDep.save(state));
+    saveChain = op.catch(() => undefined);
+    return op;
+  }
+
+  function runBackground(work: Promise<void>, scope: string): void {
+    const tracked = work.catch((err: unknown) => {
+      logErr(scope, err);
+    });
+    pending.add(tracked);
+    void tracked.finally(() => {
+      pending.delete(tracked);
+    });
   }
 
   async function safeSendText(chatId: string, text: string): Promise<void> {
@@ -319,627 +256,242 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
   }
 
-  function notice(ctx: StepContext<EffectLabel>, chatId: string, text: string): void {
-    ctx.effect({ opId: ctx.nextOpId(), label: { kind: "notice" }, run: () => safeSendText(chatId, text) });
+  function toast(type: ToastType, content: string): CardResponse {
+    return { toast: { type, content } };
   }
 
-  /** 登记一个写卡效果（走写卡链，保证同卡顺序）。run 返回建卡时的 messageId。 */
-  function cardEffect(
-    ctx: StepContext<EffectLabel>,
-    purpose: import("./state.js").CardPurpose,
-    run: () => Promise<unknown>,
-    record?: OpRecord,
-  ): OpId {
-    const opId = ctx.nextOpId();
-    if (record) opRecords.set(opId, record);
-    ctx.effect({ opId, label: { kind: "card", purpose }, run: () => writeCard(run) });
-    return opId;
-  }
-
-  function rememberNavigation(messageId: string, chatId: string): void {
-    navigationCards.set(messageId, { generation: state.generation, chatId });
-    if (navigationCards.size > NAVIGATION_CARD_LIMIT) navigationCards.delete(navigationCards.keys().next().value!);
-  }
-
-  // ---- 持久状态落盘与绑定同步 ----
-
-  function save(): Promise<void> {
-    return storeDep.save(persisted);
-  }
-
-  /** 内存里的去重表也要封顶：只在落盘时裁剪会让长时间运行越走越慢。 */
-  function trimInMemory(): void {
-    const deliveries = Object.keys(persisted.deliveries);
-    if (deliveries.length > RECORD_LIMIT) {
-      for (const key of deliveries.slice(0, deliveries.length - RECORD_LIMIT)) delete persisted.deliveries[key];
-    }
-    if (persisted.notified.length > RECORD_LIMIT) persisted.notified.splice(0, persisted.notified.length - RECORD_LIMIT);
-  }
-
-  /** 记下投递结果，返回给用户看的结论。 */
-  function recordDelivery(messageId: string, result: SendResult): string {
-    const delivery: DeliveryState = result.ok ? "accepted" : result.reason === "unknown" ? "unknown" : "rejected";
-    persisted.deliveries[messageId] = { state: delivery, at: now() };
-    trimInMemory();
-    return result.ok ? "accepted" : result.reason;
-  }
-
-  function ensureBinding(chatId: string): void {
-    if (binding.chatId === "") binding.chatId = chatId;
-    if (state.chatId === "") state.chatId = chatId;
-  }
-
-  /** 绑定翻转（采纳/解绑）后同步到持久记录；步骤随后写盘。 */
-  function syncBinding(target: Target | null, picker?: { messageId: string | null; revision?: number }): void {
-    binding.target = target;
-    binding.bindingRevision += 1;
-    if (picker) {
-      binding.pickerMessageId = picker.messageId;
-      if (picker.revision !== undefined) binding.pickerRevision = picker.revision;
-    }
-    persisted.binding = { ...binding };
-  }
-
-  /**
-   * 绑定的目标保不住了：清掉绑定和它的队列，回选择卡并说明原因。
-   * expected 非空时只在当前绑定仍是这个目标时才动：关一个终端期间切到了别的，不能误伤那一个。
-   */
-  async function loseBinding(ctx: StepContext<EffectLabel>, cause: string, expected?: Target): Promise<void> {
-    const bound = state.bound;
-    if (!bound) return;
-    if (expected && targetKey(bound.target) !== targetKey(expected)) return;
-    expireAllCards(ctx, cause);
-    const key = targetKey(bound.target);
-    const dropped = persisted.queue[key] ?? [];
-    delete persisted.queue[key];
-    delete persisted.inFlight[key];
-    state.bound = null;
-    syncBinding(null);
-    const ok = await ctx.save();
-    if (ok) markSaved(state); else markSaveRetry(state);
-    const chatId = state.chatId;
-    const lost = droppedText(dropped);
-    notice(ctx, chatId, `${cause}，已解除绑定${lost ? `，${lost}` : ""}。请重新选择终端。`);
-    sendPickerCard(ctx, chatId, 0);
-  }
-
-  /** 把当前绑定还开着的卡片全部置为过期（切换/解绑/会话丢失时）。 */
-  function expireAllCards(ctx: StepContext<EffectLabel>, reason: string): void {
-    const bound = state.bound;
-    if (!bound) return;
-    const t = bound.turn && !bound.turn.sealed ? bound.turn : null;
-    if (t) {
-      t.sealed = true;
-      writeReplyCardNow(ctx, t, expiredReplyView(t.view, reason, now()));
-    }
-    for (const card of bound.requests.values()) {
-      if (card.state !== "open") continue;
-      card.state = "expired";
-      card.note ??= reason;
-      if (card.messageId) cardEffect(ctx, "request", () => feishu.updateCard(card.messageId!, renderRequestCard(card, cards)));
-    }
-    const attention = bound.attention;
-    if (attention && !attention.expired) {
-      attention.expired = true;
-      if (attention.messageId) {
-        cardEffect(ctx, "attention", () => feishu.updateCard(attention.messageId!, cards.attention({
-          terminal: attention.terminal, screen: attention.screen, expired: true, seq: attention.seq,
-        })));
-      }
-    }
-    bound.attention = null;
-  }
-
-  // ---- 回复卡的写协调器（每秒最多一次、只写最新内容）----
-
-  function writeReplyCard(chatId: string, turn: TurnCard, view: ReplyView): Promise<string | void> {
-    const card = cards.reply(view);
-    if (turn.messageId) return feishu.updateCard(turn.messageId, card).then(() => undefined);
-    return feishu.sendCard(chatId, card);
-  }
-
-  function scheduleCardDue(): void {
-    if (writer.timer !== null) return;
-    const wait = Math.max(0, writer.lastWriteAt + writeInterval - now());
-    writer.timer = setTimeout(() => {
-      writer.timer = null;
-      executor.post({ type: "cardDue" });
-    }, wait);
-    writer.timer.unref?.();
-  }
-
-  /** 收尾提醒：卡片写不出去（建卡失败）时把正文并进文字提醒，正文不至于丢。 */
-  function noticeFinalize(ctx: StepContext<EffectLabel>, finalize: { reminder: string; view: ReplyView; chatId: string }): void {
-    const { reminder, view, chatId } = finalize;
-    notice(ctx, chatId, view.text ? `${reminder}\n${view.text}` : reminder);
-  }
-
-  /**
-   * 把一条要写的内容记到它自己的回合上（同一回合只留最新一条）。已有收尾信息时不能被
-   * 普通写入覆盖：建卡超时后的重试会用最新内容再写一次，若把 finalize 冲掉，正文与完成
-   * 提醒就丢了（finalize 只可能有一次，新的调用没带 finalize 就沿用已有的）。
-   */
-  function queuePending(turn: TurnCard, view: ReplyView, finalize?: { reminder: string; view: ReplyView; chatId: string }): void {
-    const keepFinalize = finalize ?? writer.pending.get(turn)?.finalize;
-    writer.pending.set(turn, { turn, view, ...(keepFinalize ? { finalize: keepFinalize } : {}) });
-    scheduleCardDue();
-  }
-
-  /**
-   * 回复卡内容变化（进展）：能立即写就写，否则积着等 cardDue（每秒最多一次）。
-   * 立即派发时不留下待写记录——否则节流到期会把同一内容再写一遍、完成提醒发两次。
-   */
-  function offerReplyCard(ctx: StepContext<EffectLabel>, turn: TurnCard, view: ReplyView): void {
-    if (turn.sealed || turn.creationFailed) return;
-    turn.view = view;
-    if (writer.writing || !writeIntervalElapsed(writer.lastWriteAt, now())) {
-      queuePending(turn, view);
+  // 发出新的选择卡：revision +1，记录新 pickerMessageId。本条触发文本不转发。
+  async function sendPicker(chatId: string, page = 0): Promise<void> {
+    if (switching) {
+      await safeSendText(chatId, "切换中，请稍后选择终端。");
       return;
     }
-    writer.pending.delete(turn);
-    writer.writing = true;
-    cardEffect(ctx, "reply", () => writeReplyCard(state.chatId, turn, view), { turn });
-  }
-
-  /**
-   * 收尾/过期这类必须写的内容：建卡在途时不另发一张卡（见“回复卡写协调器”的说明），
-   * 积着等前一次拿到 messageId，cardDue 时会走 updateCard。没有在途写入时立即写，
-   * 不受节流限制。finalize 随 pending 走，延后写卡时提醒仍只发一次。
-   * 建卡已经失败（creationFailed）时把正文并进文字提醒发出（发布版行为）。
-   */
-  function writeReplyCardNow(
-    ctx: StepContext<EffectLabel>,
-    turn: TurnCard,
-    view: ReplyView,
-    finalize?: { reminder: string; view: ReplyView; chatId: string },
-  ): void {
-    turn.view = view;
-    if (turn.creationFailed) {
-      if (finalize) noticeFinalize(ctx, finalize);
-      return;
-    }
-    if (writer.writing) {
-      queuePending(turn, view, finalize);
-      return;
-    }
-    writer.pending.delete(turn);
-    writer.writing = true;
-    cardEffect(ctx, "reply", () => writeReplyCard(state.chatId, turn, view), finalize ? { finalize } : { turn });
-  }
-
-  function stepCardDue(ctx: StepContext<EffectLabel>): void {
-    if (writer.writing || writer.pending.size === 0) return;
-    if (!writeIntervalElapsed(writer.lastWriteAt, now())) {
-      scheduleCardDue();
-      return;
-    }
-    // 每拍写一张卡（写卡串行链一次只推一个）；建卡已失败的直接出文字提醒。
-    for (const [turn, entry] of writer.pending) {
-      writer.pending.delete(turn);
-      if (entry.turn.creationFailed) {
-        if (entry.finalize) noticeFinalize(ctx, entry.finalize);
-        continue;
-      }
-      writer.writing = true;
-      cardEffect(ctx, "reply", () => writeReplyCard(state.chatId, entry.turn, entry.view), entry.finalize ? { finalize: entry.finalize } : { turn: entry.turn });
-      return;
-    }
-  }
-
-  // ---- 效果翻译：把 state.ts 纯函数给出的效果接到对应的 I/O ----
-
-  function dispatchRuleEffects(ctx: StepContext<EffectLabel>, effects: SessionEffect[]): void {
-    for (const e of effects) {
-      switch (e.kind) {
-        case "sendText":
-          notice(ctx, e.chatId, e.text);
-          break;
-        case "showPicker":
-          sendPickerCard(ctx, e.chatId, 0);
-          break;
-        case "expireCards": {
-          // 纯函数只带身份：内容仍挂在旧绑定的卡上（过期总是对开着的卡做的）。
-          const reason = "会话已切换。";
-          const t = e.turn;
-          if (t && !t.sealed) {
-            t.sealed = true;
-            writeReplyCardNow(ctx, t, expiredReplyView(t.view, reason, now()));
-          }
-          for (const card of e.requests) {
-            if (card.state !== "open") continue;
-            card.state = "expired";
-            card.note ??= reason;
-            if (card.messageId) cardEffect(ctx, "request", () => feishu.updateCard(card.messageId!, renderRequestCard(card, cards)));
-          }
-          break;
-        }
-        case "sendChat":
-          ctx.effect({ opId: e.opId, label: e.label, run: () => orca.sendChat(e.sessionId, e.text) });
-          break;
-        case "cancelChat":
-          ctx.effect({ opId: e.opId, label: e.label, run: () => orca.cancelChat(e.sessionId, e.turnId) });
-          break;
-        case "escTerminal":
-          ctx.effect({ opId: e.opId, label: e.label, run: () => orca.sendKey(e.ref, "esc") });
-          break;
-        case "closeChat":
-          ctx.effect({ opId: e.opId, label: e.label, run: () => orca.closeChat(e.sessionId) });
-          break;
-        case "closeTerminal":
-          ctx.effect({ opId: e.opId, label: e.label, run: () => orca.closeTerminal(e.handle) });
-          break;
-        case "verifyTerminal":
-        case "refreshTerminal":
-          ctx.effect({ opId: e.opId, label: e.label, run: () => orca.getTerminalFresh(e.ref) });
-          break;
-        case "sendTerminal":
-          ctx.effect({ opId: e.opId, label: e.label, run: () => orca.send(e.ref, e.text) });
-          break;
-        case "sendKey":
-          ctx.effect({ opId: e.opId, label: e.label, run: () => orca.sendKey(e.ref, e.key) });
-          break;
-        default:
-          logInfo("session.effect.unhandled", { kind: (e as { kind: string }).kind });
-      }
-    }
-  }
-
-  // ---- 终端回合判定 ----
-
-  /** 终端绑定的一行变了；next 为 null 表示行消失（agent 退出或 PTY 关闭）。 */
-  async function applyTerminalChange(ctx: StepContext<EffectLabel>, change: StatusChange): Promise<void> {
-    const bound = state.bound!;
-    if (bound.target.kind !== "terminal") return;
-    const target = bound.target;
-    const previous = bound.view !== "unknown" && bound.view.kind === "terminal" ? bound.view.row : null;
-    const next = isTerminalSummary(change.next) ? change.next : null;
-    const hadSent = bound.sent !== null;
-    const inTurn = bound.lastMessage;
-    bound.view = next === null ? "unknown" : { kind: "terminal", row: next };
-    if (next?.lastAssistantMessage) bound.lastMessage = next.lastAssistantMessage;
-    // 观察到新回合（stateStartedAt 变了，或 agent 行消失）：上一回合若还挂着收尾等待，
-    // 先把它以“不完整”收尾（提醒照发），再处理新回合；它的兜底读取不再发起。
-    if (bound.finalWait && (next === null || next.stateStartedAt !== bound.finalWait.row.stateStartedAt)) {
-      settleFinalWaitIncomplete(ctx);
-    }
-    // 快照看到了这次发送（working，或新的 stateStartedAt），它就不再算“已发出、未观察到”。
-    if (bound.sent !== null) {
-      const baseline = bound.sent.baseline;
-      if (!next || next.state === "working" || next.stateStartedAt !== (baseline.kind === "terminal" ? baseline.stateStartedAt : null)) {
-        bound.sent = null;
-      }
-    }
-    // 打断观察：Esc 发出后状态离开 working 就算生效。
-    if (bound.interrupt !== null && next && next.state !== "working") bound.interrupt = null;
-    // 需要处理卡：state 或 stateStartedAt 一变，旧卡上的按键就不能再用了。
-    const attention = bound.attention;
-    if (attention && (next === null || next.state !== attention.state || next.stateStartedAt !== attention.stateStartedAt)) {
-      expireAttentionCard(ctx, attention);
-      bound.attention = null;
-    }
-    if (turnEnded(previous, next, hadSent)) {
-      bound.sent = null;
-      bound.finalWait = null;
-      endTerminalTurn(ctx, next!, inTurn);
-      return;
-    }
-    if (!next) {
-      // agent 行消失：不会先变成 done。这一轮不会再有结果。
-      const t = bound.turn && !bound.turn.sealed ? bound.turn : null;
-      if (t) {
-        t.sealed = true;
-        writeReplyCardNow(ctx, t, terminalEndedView(t, now()));
-      }
-      // 排队消息里“给 agent 的”不能当命令写进 shell：丢掉并说明；普通 shell 上合法排队的
-      // 命令留着。在途记录属于正在进行的发送，只由那次发送的结果结清，这里不动它。
-      const key = targetKey(target);
-      const queued = persisted.queue[key] ?? [];
-      const dropped = queued.filter(isForAgent);
-      if (dropped.length > 0) {
-        const kept = queued.filter((m) => !isForAgent(m));
-        if (kept.length > 0) persisted.queue[key] = kept; else delete persisted.queue[key];
-        const ok = await ctx.save();
-        if (ok) markSaved(state); else markSaveRetry(state);
-        notice(ctx, state.chatId, `终端的 agent 已退出，${droppedText(dropped)}。`);
-      }
-      return;
-    }
-    // 等回填的收尾：done 且 lastAssistantMessage 有值就落定。
-    if (bound.finalWait && next.state === "done" && next.lastAssistantMessage) {
-      bound.finalWait = null;
-      finalizeTerminalTurn(ctx, next, bound.turn, { text: next.lastAssistantMessage, incomplete: false });
-      return;
-    }
-    if (isPromptState(next.state)) {
-      // 回复卡的阶段切到“等待处理”（画面与正文仍归这张卡）。
-      if (bound.turn && !bound.turn.sealed) {
-        offerReplyCard(ctx, bound.turn, terminalProgressView(bound.turn, next, bound.turn.view.screen, now()));
-      }
-      if (!bound.attention) {
-        bound.attention = newAttention(next);
-        const boundHandle = target.handle;
-        ctx.effect({
-          opId: ctx.nextOpId(),
-          label: { kind: "readScreen", generation: bound.generation, target, purpose: "attention" },
-          run: () => orca.readScreen(next.handle ?? boundHandle, SCREEN_LINES),
-        });
-      }
-      return;
-    }
-    // 轮次开始：state 变成 working（上一状态是 done，或者行刚出现）。
-    // 从 waiting/blocked 回到 working 是同一轮次的继续，不开新卡。
-    if (next.state === "working" && (previous === null || previous.state === "done")) {
-      startTerminalTurn(ctx, next);
-      return;
-    }
-    if (bound.turn && !bound.turn.sealed) {
-      offerReplyCard(ctx, bound.turn, terminalProgressView(bound.turn, next, bound.turn.view.screen, now()));
-    }
-  }
-
-  function expireAttentionCard(ctx: StepContext<EffectLabel>, attention: AttentionCard): void {
-    attention.expired = true;
-    if (attention.messageId) {
-      cardEffect(ctx, "attention", () => feishu.updateCard(attention.messageId!, cards.attention({
-        terminal: attention.terminal, screen: attention.screen, expired: true, seq: attention.seq,
-      })));
-    }
-  }
-
-  /**
-   * 上一回合的收尾等待就此作废：以“不完整，正文请看 /history”收尾并发完成提醒。收尾等待
-   * 只有一个槽，新回合开始或旧回合的兜底读取到期前，先把它落定，A 的提醒才不会被后续回合
-   * 冲掉、也不让后续回合的状态/画面替它收尾。
-   */
-  function settleFinalWaitIncomplete(ctx: StepContext<EffectLabel>): void {
-    const bound = state.bound;
-    if (!bound || !bound.finalWait) return;
-    const fw = bound.finalWait;
-    bound.finalWait = null;
-    finalizeTerminalTurn(ctx, fw.row, fw.turn, { text: "", incomplete: true });
-  }
-
-  function startTerminalTurn(ctx: StepContext<EffectLabel>, row: TerminalSummary): void {
-    const bound = state.bound!;
-    const target = bound.target;
-    if (target.kind !== "terminal") return;
-    // 新回合开始前，先把上一回合还挂着的收尾兜底收掉：现在读到的是这一新回合的画面，
-    // 不能贴进上一回合的卡。上一回合以“不完整”收尾，完成提醒照发——它的收尾等待只属于它，
-    // 后续回合的开始与结束都不该把它冲掉或换成别的画面。
-    settleFinalWaitIncomplete(ctx);
-    const startedAt = row.stateStartedAt ?? now();
-    bound.turn = {
-      turnId: null, cancelToken: "", messageId: null, sealed: false, creationFailed: false,
-      startedAt, view: terminalTurnView(row, startedAt, now()),
-    };
-    offerReplyCard(ctx, bound.turn, bound.turn.view);
-    const handle = target.handle;
-    const op = ctx.nextOpId();
-    opRecords.set(op, { screenTurn: bound.turn });
-    ctx.effect({
-      opId: op,
-      label: { kind: "readScreen", generation: bound.generation, target, purpose: "reply" },
-      run: () => orca.readScreen(handle, SCREEN_LINES),
-    });
-  }
-
-  /** 轮次结束的收尾：正文有了就写最终卡；还没有就等回填（最多 FINAL_WAIT_POLLS 个周期，之后走画面）。 */
-  function endTerminalTurn(ctx: StepContext<EffectLabel>, endRow: TerminalSummary, inTurn: string | null): void {
-    const bound = state.bound!;
-    const t = bound.turn && !bound.turn.sealed ? bound.turn : null;
-    if (t) t.sealed = true;
-    logInfo("live.turn.ended", { paneKey: idHint(endRow.paneKey), hadCard: t !== null });
-    const atDone = endRow.lastAssistantMessage;
-    if (atDone && atDone !== inTurn) {
-      finalizeTerminalTurn(ctx, endRow, t, { text: atDone, incomplete: false });
-      return;
-    }
-    bound.finalWait = { seen: atDone, remaining: FINAL_WAIT_POLLS, turn: t, row: endRow };
-  }
-
-  /** 写最终卡 + 发完成提醒；卡片操作失败才把正文并进提醒（正文不至于丢）。 */
-  function finalizeTerminalTurn(
-    ctx: StepContext<EffectLabel>,
-    endRow: TerminalSummary,
-    turn: TurnCard | null,
-    body: { text: string; incomplete: boolean },
-  ): void {
-    const bound = state.bound;
-    if (!bound) return;
-    // 只在收尾的仍是当前跟踪的那张卡时清 finalWait：兜底画面迟到时可能已在跟踪新回合。
-    if (bound.turn === turn) bound.finalWait = null;
-    const view = terminalFinalView(endRow, turn, body.text, body.incomplete, now());
-    const reminder = `${endRow.title} · ${PHASE.DONE}`;
-    const chatId = state.chatId;
-    if (turn) {
-      writeReplyCardNow(ctx, turn, view, { reminder, view, chatId });
-      return;
-    }
-    cardEffect(ctx, "reply", () => feishu.sendCard(chatId, cards.reply(view)), { finalize: { reminder, view, chatId } });
-  }
-
-  // ---- Chat 回合判定 ----
-
-  /** 读到一帧回合视图：回合开始/结束、忙闲、请求读取的接续都在这里。 */
-  function applyChatView(ctx: StepContext<EffectLabel>, bound: NonNullable<SessionState["bound"]>, view: ChatTurnView): void {
-    if (bound.target.kind !== "chat") return;
-    const previousView = bound.view !== "unknown" && bound.view.kind === "chat" ? bound.view.chat : null;
-    const turnId = view.turn?.turnId ?? null;
-    const running = view.turn?.state === "running";
-    const afterSend = bound.sent !== null && (view.working || running);
-
-    // 已发出、未观察到：看到 working，或 turnId 与发送前的基线不同，就算观察到了。
-    if (bound.sent !== null) {
-      const baseline = bound.sent.baseline;
-      if (view.working || turnId !== (baseline.kind === "chat" ? baseline.turnId : null)) {
-        bound.sent = null;
-      } else if (++bound.sent.polls >= UNOBSERVED_POLLS) {
-        logInfo("live.chat.unobserved", { sessionId: idHint(bound.target.sessionId) });
-        bound.sent = null;
-      }
-    }
-
-    bound.view = { kind: "chat", chat: view };
-    noteReadSuccess(state);
-    const first = previousView === null;
-    // 第一次读取里已经结束的回合是绑定前的事：不再收尾、不提醒。
-    if (first && turnId !== null && !running) bound.endedTurnIds.add(turnId);
-    if (first && !afterSend) {
-      // 绑定后的第一次读取只作基线：当时正在跑的那一轮不变就不算新回合，结束了才算状态变化。
-      bound.baselineTurnId = running ? turnId : null;
-    } else {
-      if (bound.turn) {
-        const tracked = bound.turn;
-        if (turnId === tracked.turnId) {
-          if (view.turn && view.turn.state !== "running") {
-            bound.endedTurnIds.add(tracked.turnId!);
-            bound.turn = null;
-            finishChatTurn(ctx, bound, tracked, view);
-          } else {
-            offerReplyCard(ctx, tracked, chatReplyView({ title: boundTitle(), view, startedAt: tracked.startedAt, cancelToken: tracked.cancelToken, now: now() }));
-          }
-        } else if (turnId === null && !view.working) {
-          // /clear：封口为“会话已清空”，不发完成提醒。
-          tracked.sealed = true;
-          bound.turn = null;
-          writeReplyCardNow(ctx, tracked, chatClearedView({ title: boundTitle(), turn: tracked, now: now() }));
-        } else {
-          // 两次轮询之间旧回合已经结束：用上一帧的 items 找它的正文。
-          bound.endedTurnIds.add(tracked.turnId!);
-          bound.turn = null;
-          finishChatTurn(ctx, bound, tracked, previousView);
-        }
-      }
-      if (!bound.turn && view.turn && !bound.endedTurnIds.has(view.turn.turnId)) {
-        if (running) {
-          // 绑定时就在跑的那一轮没开过卡：还在跑不开，等它结束。
-          if (view.turn.turnId !== bound.baselineTurnId) startChatTurn(ctx, bound, view);
-        } else {
-          // 两次轮询之间整轮跑完了：直接出一张已完成卡 + 提醒。
-          bound.endedTurnIds.add(view.turn.turnId);
-          finishChatTurn(ctx, bound, null, view);
-        }
-      }
-    }
-    // 打断观察：受理时要取消的那个回合不再在跑了（结束、换轮或清空），打断就算生效；
-    // 消息一直在队首，回合空间下来后按出队规则发出。
-    if (bound.interrupt !== null && bound.interrupt.turnId !== null && !(turnId === bound.interrupt.turnId && running)) {
-      bound.interrupt = null;
-    }
-
-    // 审批与提问：有提示、或者还有开着的卡时才读一次完整列表（同一读槽，接续登记，不并行）。
-    if (view.actionablePromptIds.length > 0 || [...bound.requests.values()].some((card) => card.state === "open")) {
-      const target = bound.target;
-      if (opsOf(state, targetKey(target)).readSlot === null) {
-        const opId = ctx.nextOpId();
-        if (claimSlot(state, targetKey(target), "read", opId)) {
-          const sessionId = target.sessionId;
-          ctx.effect({
-            opId,
-            label: { kind: "readRequests", generation: bound.generation, target },
-            run: () => orca.pendingChatRequests(sessionId),
-          });
-        }
-      }
-    }
-  }
-
-  function startChatTurn(ctx: StepContext<EffectLabel>, bound: NonNullable<SessionState["bound"]>, view: ChatTurnView): void {
-    if (bound.target.kind !== "chat") return;
-    const target = bound.target;
-    const startedAt = chatSummaryOf(target.sessionId)?.stateStartedAt ?? now();
-    const turn: TurnCard = {
-      turnId: view.turn!.turnId, cancelToken: newToken(), messageId: null, sealed: false, creationFailed: false,
-      startedAt, view: { ...chatReplyView({ title: boundTitle(), view, startedAt, cancelToken: null, now: now() }), cancelToken: undefined },
-    };
-    turn.view = { ...turn.view, cancelToken: turn.cancelToken };
-    bound.turn = turn;
-    offerReplyCard(ctx, turn, turn.view);
-  }
-
-  /** Chat 一轮结束：封住卡、写最终正文、发完成提醒。 */
-  function finishChatTurn(ctx: StepContext<EffectLabel>, bound: NonNullable<SessionState["bound"]>, turn: TurnCard | null, view: ChatTurnView | null): void {
-    if (turn) turn.sealed = true;
-    const finalView = chatFinalView({ title: boundTitle(), turn, view, now: now() });
-    const reminder = `${boundTitle()} · ${finalView.phase}`;
-    const chatId = state.chatId;
-    if (turn) {
-      writeReplyCardNow(ctx, turn, finalView, { reminder, view: finalView, chatId });
-      return;
-    }
-    cardEffect(ctx, "reply", () => feishu.sendCard(chatId, cards.reply(finalView)), { finalize: { reminder, view: finalView, chatId } });
-  }
-
-  // ---- 审批与提问的对齐 ----
-
-  /**
-   * 读一次完整待处理列表，和处理过的卡对齐：新 item 发卡、revision 变了换卡、
-   * open 的 item 不在列表里了置为“已在别处处理”。列表里出现过、但本进程点过的卡不重发。
-   */
-  function reconcileChatRequests(ctx: StepContext<EffectLabel>, bound: NonNullable<SessionState["bound"]>, requests: ChatRequest[]): void {
-    const sessionId = bound.target.kind === "chat" ? bound.target.sessionId : "";
-    const current = new Map(requests.map((r) => [r.itemId, r]));
-    for (const card of bound.requests.values()) {
-      if (card.state !== "open") continue;
-      const request = current.get(card.itemId);
-      if (!request) {
-        card.state = "expired";
-        card.note = "这个请求已经在别处处理了。";
-        if (card.messageId) cardEffect(ctx, "request", () => feishu.updateCard(card.messageId!, renderRequestCard(card, cards)));
-      } else if (request.kind !== "unreadable" && request.revision !== card.revision) {
-        card.state = "expired";
-        card.note = "请求已更新，请看最新的卡。";
-        if (card.messageId) cardEffect(ctx, "request", () => feishu.updateCard(card.messageId!, renderRequestCard(card, cards)));
-      }
-    }
-    for (const request of requests) {
-      const existing = bound.requests.get(request.itemId);
-      // 看不懂的请求同一个 itemId 只提醒一次，不随 revision 换卡。
-      if (existing && (request.kind === "unreadable" || existing.kind === "unreadable")) continue;
-      // 发过、且（已处理，或者还是同一个 revision）的不再发。
-      if (existing && request.kind !== "unreadable" && (existing.state === "settled" || existing.revision === request.revision)) continue;
-      const card = requestCardOf(request, boundTitle(), sessionId, newToken);
-      bound.requests.set(card.itemId, card);
-      cardEffect(ctx, "request", () => feishu.sendCard(state.chatId, renderRequestCard(card, cards)), { request: card });
-    }
-  }
-
-  // ---- 选择卡 ----
-
-  /** 发第一层选择卡：revision +1，回执后记 pickerMessageId 并落盘。 */
-  function sendPickerCard(ctx: StepContext<EffectLabel>, chatId: string, page: number): void {
-    const nextRev = binding.pickerRevision + 1;
+    const expectedGeneration = generation;
+    const cardEpoch = nextCardEpoch();
+    const nextRev = (state.binding?.pickerRevision ?? 0) + 1;
     const connected = orca.isReady();
     const card = cards.workspacePicker({
       workspaces: connected ? orca.listWorkspaces() : [],
       page,
       pickerRevision: nextRev,
-      currentWorktreeId: binding.target?.worktreeId ?? null,
+      currentWorktreeId: state.binding?.target?.worktreeId ?? null,
       connected,
       truncated: orca.truncated(),
     });
-    binding.pickerRevision = nextRev;
-    binding.pickerWorkspaceId = null;
-    cardEffect(ctx, "picker", () => feishu.sendCard(chatId, card));
-  }
-
-  /** 第二层：先查终端列表（效果），回执后把这张卡换成第二层（另一个效果）。 */
-  function openSessionPicker(ctx: StepContext<EffectLabel>, chatId: string, workspaceId: string, messageId: string, rev: number): void {
-    const workspace = orca.isReady() ? orca.listWorkspaces().find((w) => w.id === workspaceId) ?? null : null;
-    if (!workspace) {
-      notice(ctx, chatId, orca.isReady() ? "这个 workspace 已不可用，请重新打开选择卡。" : "Orca 未连接，读不了终端列表，请稍后刷新。");
+    let messageId: string;
+    try {
+      messageId = await feishu.sendCard(chatId, card);
+    } catch (err) {
+      logErr(`sendCard to ${short(chatId)}`, err);
       return;
     }
-    const opId = ctx.nextOpId();
-    opRecords.set(opId, { workspaceId, pickerRev: rev, cardMessageId: messageId, generation: state.generation, epoch: ++sessionCardEpoch });
-    ctx.effect({ opId, label: { kind: "query", purpose: "listTerminals" }, run: () => orca.listTerminals(workspaceId) });
+    if (closed || expectedGeneration !== generation || cardEpoch !== sessionCardEpoch) return;
+    state.binding = {
+      chatId: state.binding?.chatId ?? chatId,
+      openId: ownerOpenId,
+      target: state.binding?.target ?? null,
+      bindingRevision: state.binding?.bindingRevision ?? 0,
+      pickerMessageId: messageId,
+      pickerRevision: nextRev,
+      pickerWorkspaceId: null,
+    };
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save picker state", err);
+    }
   }
 
-  // ---- shell ----
+  /**
+   * 第二层：展开某个 workspace 下的终端。要点一次 CLI（terminal list），
+   * 所以在后台跑，不在 3 秒的卡片回调里等它。
+   */
+  async function sendSessionPicker(chatId: string, workspaceId: string, messageId: string, rev: number): Promise<void> {
+    let terminals: TerminalSummary[];
+    const workspace = orca.isReady() ? orca.listWorkspaces().find((w) => w.id === workspaceId) ?? null : null;
+    if (!workspace) {
+      await safeSendText(chatId, orca.isReady() ? "这个 workspace 已不可用，请重新打开选择卡。" : "Orca 未连接，读不了终端列表，请稍后刷新。");
+      return;
+    }
+    try {
+      terminals = await orca.listTerminals(workspaceId);
+    } catch (err) {
+      logErr("listTerminals", err);
+      await safeSendText(chatId, "终端列表读取失败，请稍后刷新。");
+      return;
+    }
+    if (closed) return;
+    terminalRefs = new Map(terminals.flatMap((t) => (t.handle ? [[t.paneKey, { worktreeId: workspaceId, paneKey: t.paneKey, handle: t.handle }] as const] : [])));
+    const bound = state.binding?.target ?? null;
+    // 先画卡再记层级：层级落盘即代表这次绘制已经结束（成功或失败），
+    // 否则「刷新留在原层」可能和用户眼前那张卡不一致。
+    await paintSessionCard(
+      nextCardEpoch(),
+      messageId,
+      cards.sessionPicker({
+        workspace,
+        terminals,
+        chats: workspace.chats,
+        pickerRevision: rev,
+        currentPaneKey: bound?.kind === "terminal" ? bound.paneKey : null,
+        currentChatSessionId: bound?.kind === "chat" ? bound.sessionId : null,
+        connected: true,
+        truncated: orca.truncated(),
+      }),
+      generation,
+    );
+    if (state.binding && state.binding.pickerMessageId === messageId) {
+      state.binding = { ...state.binding, pickerWorkspaceId: workspaceId };
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save picker level", err);
+      }
+    }
+  }
 
+  async function sendNavigationCard(chatId: string, card: FeishuCard, expectedGeneration = generation): Promise<void> {
+    if (closed || expectedGeneration !== generation) return;
+    const messageId = await feishu.sendCard(chatId, card);
+  }
+
+  async function sendStatus(chatId: string): Promise<void> {
+    const scope = currentScope();
+    if (!scope) {
+      await safeSendText(chatId, switching ? "切换中，请稍后查询状态。" : "当前未绑定终端，请先选择终端。");
+      return;
+    }
+    if (!orca.isReady()) {
+      await safeSendText(chatId, "Orca 未连接，无法读取当前终端状态。");
+      return;
+    }
+    try {
+      if (scope.target.kind === "chat") {
+        const chat = chatSummaryOf(orca, scope.target.sessionId);
+        if (!isCurrentScope(scope)) return;
+        if (!chat) {
+          await safeSendText(chatId, "这个 Chat 会话不在快照里（可能刚建还没用过，或被隐藏）。");
+          return;
+        }
+        await sendNavigationCard(chatId, cards.chatCurrent({ chat, workspace: workspaceOf(scope), availability: orca.chatAvailabilityCached() }), scope.generation);
+        return;
+      }
+      const terminal = await verifyBound(scope);
+      if (!isCurrentScope(scope)) return;
+      if (!orca.isReady()) {
+        await safeSendText(chatId, "Orca 未连接，无法读取当前终端状态。");
+        return;
+      }
+      if (!terminal) {
+        await safeSendText(chatId, "当前终端不可用（不存在或已关闭），请重新选择终端。");
+        return;
+      }
+      await sendNavigationCard(chatId, cards.current({ terminal, workspace: workspaceOf(scope) }), scope.generation);
+    } catch (err) {
+      logErr("read status", err);
+      if (isCurrentScope(scope)) await safeSendText(chatId, "状态读取失败，请稍后重试。");
+    }
+  }
+
+  function workspaceOf(scope: BindingScope): WorkspaceSummary | null {
+    return orca.listWorkspaces().find((w) => w.id === scope.target.worktreeId) ?? null;
+  }
+
+  function sendHistory(chatId: string, more: boolean): Promise<void> {
+    const requestedGeneration = generation;
+    const work = historyChain.then(async () => {
+      if (closed || requestedGeneration !== generation) return;
+      const scope = currentScope();
+      if (!scope) {
+        await safeSendText(chatId, switching ? "切换中，请稍后重新查询历史。" : "当前未绑定终端，请先选择终端。");
+        return;
+      }
+      if (more && !history) {
+        await safeSendText(chatId, "尚无历史位置，请先发送 /history。");
+        return;
+      }
+      if (scope.target.kind === "chat") {
+        const position = more ? history!.chatPosition : null;
+        // 位置是 RPC 的 olderCursor：接口变得不可用后没有东西可以交给 CLI，位置不动，让用户重新 /history。
+        if (position?.source === "rpc" && orca.chatAvailabilityCached() !== "available") {
+          await safeSendText(chatId, "Chat 接口现在不可用，往前翻不了。请重新发送 /history，改用 CLI 读最近的历史。");
+          return;
+        }
+        if (position && (position.source === "rpc" ? position.olderCursor === null : position.end === 0)) {
+          await safeSendText(chatId, "没有更早的内容了。");
+          return;
+        }
+      } else if (more && !history!.position) {
+        await safeSendText(chatId, "这次 /history 显示的是终端画面，没有更早的内容。");
+        return;
+      }
+      if (!orca.isReady()) {
+        await safeSendText(chatId, "Orca 未连接，历史未读取。");
+        return;
+      }
+      try {
+        if (scope.target.kind === "chat") {
+          // 接口可用时走 RPC 往前翻；不可用时 readChatHistoryPage 自己回退 CLI 的 agent read。
+          const page = await readChatHistoryPage(orca, scope.target.sessionId, more ? history!.chatPosition : null);
+          if (!isCurrentScope(scope)) return;
+          await feishu.sendCard(chatId, cards.chatHistory({
+            chat: chatSummaryOf(orca, scope.target.sessionId) ?? startingChat(scope.target, null),
+            workspace: workspaceOf(scope), messages: page.messages, hasOlder: page.hasOlder, via: page.position.source,
+          }));
+          if (!isCurrentScope(scope)) return;
+          history = { position: null, chatPosition: page.position };
+          return;
+        }
+        const terminal = await verifyBound(scope);
+        if (!isCurrentScope(scope)) return;
+        if (!terminal) {
+          await safeSendText(chatId, "当前终端不可用（不存在或已关闭），无法读取历史。");
+          return;
+        }
+        // 读不到对话记录时 readHistory 自己退回终端画面，不算失败。
+        const page = await readHistory(orca, terminal, more ? history!.position : null);
+        if (!isCurrentScope(scope)) return;
+        await feishu.sendCard(chatId, cards.history({
+          terminal, workspace: workspaceOf(scope), messages: page.messages, hasOlder: page.hasOlder, screen: page.screen,
+        }));
+        if (!isCurrentScope(scope)) return;
+        history = { position: page.position, chatPosition: null };
+      } catch (err) {
+        if (!isCurrentScope(scope)) return;
+        // SDK/CLI 的错误对象可能带着对话正文：只记类型，不记原始消息。
+        logInfo("session.history.failed", { errorType: err instanceof Error ? err.name : typeof err });
+        await safeSendText(chatId, "历史读取或发送失败，位置未推进，请稍后重试。");
+      }
+    });
+    historyChain = work.catch(() => undefined);
+    return work;
+  }
+
+  /** 结果回传的正文上限。完整日志留在文件里，正文只给结论。 */
+  const SHELL_LOG_TAIL = 3000;
+  /** 轮询周期。只为了知道「结束了没有」，不需要更密；有任务在跑时才转。 */
+  const SHELL_POLL_MS = deps.shellPollMs ?? 2000;
+  let shellPoll: NodeJS.Timeout | null = null;
+  let shellPolling = false;
+  let shellSeq = 0;
+
+  /**
+   * 后台任务的默认工作目录：当前绑定终端所在 workspace 的目录。
+   * 拿不到就退回进程目录，而不是猜一个可能不存在的路径。
+   */
+  function resolveShellCwd(): string {
+    const target = state.binding?.target;
+    if (!target || !orca.isReady()) return deps.defaultCwd;
+    return orca.listWorkspaces().find((w) => w.id === target.worktreeId)?.directory ?? deps.defaultCwd;
+  }
+
+  /**
+   * 只在有未结束的任务时轮询。命令跑在独立进程里，退出码写在文件里，
+   * 所以本进程重启后照样能判定结果——这正是「重启 Orca」这类命令要的。
+   */
   function ensureShellPoller(): void {
-    if (closed || shellPoll || !persisted.shellJobs.some((j) => j.endedAt === null)) return;
-    shellPoll = setInterval(() => { executor.post({ type: "shellPoll" }); }, shellPollMs);
+    if (closed || shellPoll || !state.shellJobs.some((j) => j.endedAt === null)) return;
+    shellPoll = setInterval(() => { void pollShellJobs(); }, SHELL_POLL_MS);
     shellPoll.unref();
   }
 
@@ -948,2168 +500,1760 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     shellPoll = null;
   }
 
-  /** 后台任务的默认工作目录：当前绑定终端所在 workspace 的目录。拿不到就退回进程目录。 */
-  function resolveShellCwd(): string {
-    const target = state.bound?.target ?? binding.target ?? null;
-    if (!target || !orca.isReady()) return deps.defaultCwd;
-    return orca.listWorkspaces().find((w) => w.id === target.worktreeId)?.directory ?? deps.defaultCwd;
+  async function pollShellJobs(): Promise<void> {
+    if (closed || shellPolling) return;
+    shellPolling = true;
+    try {
+      let changed = false;
+      for (const job of [...state.shellJobs]) {
+        if (job.endedAt !== null) continue;
+        const next = await deps.shell.poll(job).catch((err: unknown) => {
+          logErr("shell poll", err);
+          return job;
+        });
+        if (next.endedAt === job.endedAt && next.exitCode === job.exitCode) continue;
+        const index = state.shellJobs.findIndex((j) => j.id === job.id);
+        if (index < 0) continue;
+        state.shellJobs[index] = next;
+        changed = true;
+        if (next.endedAt !== null) await reportShellJob(next);
+      }
+      if (changed) await enqueueSave().catch((err) => logErr("save shell jobs", err));
+      if (!state.shellJobs.some((j) => j.endedAt === null)) stopShellPoller();
+    } finally {
+      shellPolling = false;
+    }
   }
 
-  async function handleShellCommand(ctx: StepContext<EffectLabel>, chatId: string, rest: string): Promise<void> {
+  /** 结果用卡片：命令、目录、退出码、耗时和输出要一起看才有意义。 */
+  async function sendShellResult(job: ShellJob): Promise<void> {
+    const output = await deps.shell.readTail(job, SHELL_LOG_TAIL).catch(() => "");
+    try {
+      await feishu.sendCard(job.chatId, cards.shellResult({ job, output }));
+    } catch (err) {
+      logErr("shell result card", err);
+      // 卡片发不出去也不能让结果消失：退回一条文字，至少把退出码说清楚。
+      await safeSendText(job.chatId, `#${job.id} 结果卡片发送失败；退出码 ${job.exitCode ?? "未知"}，日志：${job.logPath}`).catch(() => undefined);
+    }
+  }
+
+  async function reportShellJob(job: ShellJob): Promise<void> {
+    if (job.notified || closed) return;
+    job.notified = true;
+    await sendShellResult(job);
+  }
+
+  async function startShellJob(chatId: string, command: string, cwd: string): Promise<void> {
+    const id = `${now().toString(36)}-${++shellSeq}`;
+    let job: ShellJob;
+    try {
+      job = await deps.shell.start({ id, command, cwd, chatId });
+    } catch (err) {
+      logErr("shell start", err, [command]);
+      await safeSendText(chatId, "命令未能启动。");
+      return;
+    }
+    state.shellJobs.push(job);
+    if (state.shellJobs.length > SHELL_JOB_LIMIT) {
+      // 只丢已经结束的记录。丢掉还在跑的，就等于永远收不到它的结果，
+      // 也丢掉了它的 pid，进程从此没人管。
+      const over = state.shellJobs.length - SHELL_JOB_LIMIT;
+      const doomed = new Set(
+        state.shellJobs.filter((j) => j.endedAt !== null).slice(0, over).map((j) => j.id),
+      );
+      state.shellJobs = state.shellJobs.filter((j) => !doomed.has(j.id));
+    }
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save shell job", err);
+    }
+    logInfo("shell.started", { id, cwd, pid: job.pid });
+    await safeSendText(chatId, `已启动 #${job.id}\n${command}\n工作目录：${cwd}\n结束时把结果发到这里；/shell log ${job.id} 看当前输出。`);
+    ensureShellPoller();
+    // 立刻看一次：大部分命令一秒内就结束了，没必要等一个轮询周期才回结果。
+    void pollShellJobs();
+  }
+
+  async function handleShellCommand(chatId: string, rest: string): Promise<void> {
     if (rest === "") {
-      listShellJobs(ctx, chatId);
+      await listShellJobs(chatId);
       return;
     }
     const [word, ...tail] = rest.split(/\s+/);
     if ((word === "log" || word === "kill") && tail.length === 1) {
-      const job = persisted.shellJobs.find((j) => j.id === tail[0]);
+      const job = state.shellJobs.find((j) => j.id === tail[0]);
       if (!job) {
-        notice(ctx, chatId, `没有 #${tail[0]} 这条记录。发 /shell 看最近的任务。`);
+        await safeSendText(chatId, `没有 #${tail[0]} 这条记录。发 /shell 看最近的任务。`);
         return;
       }
       if (word === "log") {
-        const logOpId = ctx.nextOpId();
-        opRecords.set(logOpId, { job });
-        ctx.effect({
-          opId: logOpId,
-          label: { kind: "shell", phase: "tail", jobId: job.id },
-          run: () => deps.shell.readTail(job, SHELL_LOG_TAIL),
-        });
+        await sendShellResult(job);
         return;
       }
       // 先确认一次死活：pid 可能早就被系统复用，不该对着一个陌生的进程组开枪。
-      const opId = ctx.nextOpId();
-      opRecords.set(opId, { job, killConfirm: true });
-      ctx.effect({ opId, label: { kind: "shell", phase: "poll", jobId: job.id }, run: () => deps.shell.poll(job) });
+      const settled = await deps.shell.poll(job).catch(() => job);
+      const index = state.shellJobs.findIndex((j) => j.id === job.id);
+      if (index >= 0) state.shellJobs[index] = settled;
+      if (settled.endedAt !== null) {
+        await enqueueSave().catch((err) => logErr("save shell kill", err));
+        await safeSendText(chatId, `#${job.id} 已经结束了。`);
+        return;
+      }
+      await deps.shell.kill(job).catch((err: unknown) => logErr("shell kill", err));
+      await safeSendText(chatId, `已向 #${job.id} 发送终止信号。`);
+      void pollShellJobs();
       return;
     }
     const cwd = resolveShellCwd();
     const risk = describeRisk(rest);
     if (risk) {
       const pending: PendingShellCommand = { id: `${now().toString(36)}-p${++shellSeq}`, command: rest, cwd, chatId, risk, at: now() };
-      persisted.shellPending = pending;
-      const ok = await ctx.save();
-      if (ok) markSaved(state); else markSaveRetry(state);
-      // 确认卡发不出去时（doneCard 的失败分支）清掉 pending 并回“确认卡发送失败，命令未执行。”。
-      cardEffect(ctx, "event", () => feishu.sendCard(chatId, cards.shellConfirm({ pending, connected: orca.isReady() })), { shellConfirm: pending.id });
+      state.shellPending = pending;
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save shell pending", err);
+      }
+      try {
+        await feishu.sendCard(chatId, cards.shellConfirm({ pending, connected: orca.isReady() }));
+      } catch (err) {
+        logErr("shell confirm card", err);
+        await safeSendText(chatId, "确认卡发送失败，命令未执行。");
+      }
       return;
     }
-    startShellJob(ctx, chatId, rest, cwd);
+    await startShellJob(chatId, rest, cwd);
   }
 
-  function startShellJob(ctx: StepContext<EffectLabel>, chatId: string, command: string, cwd: string): void {
-    const id = `${now().toString(36)}-${++shellSeq}`;
-    ctx.effect({
-      opId: ctx.nextOpId(),
-      label: { kind: "shell", phase: "start", jobId: id },
-      run: () => deps.shell.start({ id, command, cwd, chatId }),
-    });
-    // “已启动”的提示在效果成功后发（doneShell/start），失败只回“命令未能启动”。
-  }
-
-  function listShellJobs(ctx: StepContext<EffectLabel>, chatId: string): void {
-    const recent = persisted.shellJobs.slice(-5).reverse();
+  async function listShellJobs(chatId: string): Promise<void> {
+    const recent = state.shellJobs.slice(-5).reverse();
     const usage = "用法：/shell <命令>｜/shell log <id>｜/shell kill <id>";
     if (recent.length === 0) {
-      notice(ctx, chatId, `还没有 shell 任务。\n${usage}`);
+      await safeSendText(chatId, `还没有 shell 任务。\n${usage}`);
       return;
     }
     const lines = recent.map((j) => {
       const status = j.endedAt === null ? "运行中" : j.exitCode === null ? "已结束（无退出码）" : `退出码 ${j.exitCode}`;
       return `#${j.id} ${status}｜${j.command.replace(/\s+/g, " ").slice(0, 60)}`;
     });
-    notice(ctx, chatId, `最近 ${recent.length} 条：\n${lines.join("\n")}\n\n${usage}`);
+    await safeSendText(chatId, `最近 ${recent.length} 条：\n${lines.join("\n")}\n\n${usage}`);
   }
 
-  function reportShellJob(job: ShellJob, output: string): Promise<void> {
-    return writeCard(async () => {
-      try {
-        await feishu.sendCard(job.chatId, cards.shellResult({ job, output }));
-      } catch (err) {
-        logErr("shell result card", err);
-        // 卡片发不出去也不能让结果消失：退回一条文字，至少把退出码说清楚。
-        await safeSendText(job.chatId, `#${job.id} 结果卡片发送失败；退出码 ${job.exitCode ?? "未知"}，日志：${job.logPath}`).catch(() => undefined);
+  async function handleShellConfirm(evt: IncomingCardAction, id: string, approve: boolean): Promise<CardResponse> {
+    const pending = state.shellPending;
+    if (!pending || pending.id !== id) return toast("info", "这条确认已失效");
+    if (evt.chatId !== pending.chatId) return toast("error", "无操作权限");
+    state.shellPending = null;
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save shell pending clear", err);
+    }
+    if (!approve) {
+      await safeSendText(pending.chatId, "已取消，未执行。");
+      return toast("success", "已取消");
+    }
+    runBackground(startShellJob(pending.chatId, pending.command, pending.cwd), "shell_confirm");
+    return toast("loading", "正在执行…");
+  }
+
+  const BEHAVIOR_LABEL: Record<SendBehavior, string> = {
+    queue: "排队（本轮结束后再发）",
+    steer: "插入（直接发到正在跑的终端）",
+    interrupt: "打断（先发 Esc，轮次停下后再发；没停下就排队）",
+  };
+
+  /** /behavior 切换忙时处置方式；/queue 查看或清空队列。都是本地命令，不产生 agent turn。 */
+  async function handleQueueCommands(chatId: string, command: "/behavior" | "/queue", args: string[]): Promise<void> {
+    if (command === "/behavior") {
+      if (args.length === 0) {
+        const lines = (Object.keys(BEHAVIOR_LABEL) as SendBehavior[])
+          .map((k) => `${k === state.sendBehavior ? "**→**" : "　"} \`${k}\` ${BEHAVIOR_LABEL[k]}`)
+          .join("\n");
+        await safeSendText(chatId, `忙时新消息的处理方式：\n${lines}\n\n用 /behavior queue|steer|interrupt 切换。`);
+        return;
       }
-    }).then(() => undefined);
+      const value = args[0];
+      if (value !== "queue" && value !== "steer" && value !== "interrupt") {
+        await safeSendText(chatId, "用法：/behavior queue|steer|interrupt");
+        return;
+      }
+      state.sendBehavior = value;
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save send behavior", err);
+      }
+      await safeSendText(chatId, `已切换为：${BEHAVIOR_LABEL[value]}`);
+      return;
+    }
+
+    const key = state.binding?.target ? targetKey(state.binding.target) : null;
+    if (!key) {
+      await safeSendText(chatId, "当前未绑定终端，没有队列。");
+      return;
+    }
+    if (args[0] === "clear") {
+      const removed = state.queue[key]?.length ?? 0;
+      delete state.queue[key];
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save queue clear", err);
+      }
+      await safeSendText(chatId, `已清空 ${removed} 条排队消息。`);
+      return;
+    }
+    if (args.length > 0) {
+      await safeSendText(chatId, "用法：/queue 或 /queue clear");
+      return;
+    }
+    const queue = state.queue[key] ?? [];
+    if (queue.length === 0) {
+      await safeSendText(chatId, `队列为空。当前方式：${BEHAVIOR_LABEL[state.sendBehavior]}`);
+      return;
+    }
+    const lines = queue
+      .map((q, i) => `${i + 1}. ${q.text.replace(/\s+/g, " ").slice(0, 80)}`)
+      .join("\n");
+    await safeSendText(chatId, `排队中 ${queue.length} 条（本轮结束后逐条发送）：\n${lines}\n\n用 /queue clear 清空。`);
   }
 
-  // ---- 文字消息 ----
+  async function enqueueMessage(key: string, text: string): Promise<{ ok: true; depth: number } | { ok: false; reason: "full" }> {
+    const list = state.queue[key] ?? (state.queue[key] = []);
+    if (list.length >= QUEUE_LIMIT_PER_TERMINAL) return { ok: false, reason: "full" };
+    list.push({ id: `q-${now()}-${list.length}`, text, at: now() });
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save queue", err, [text]);
+    }
+    return { ok: true, depth: list.length };
+  }
 
-  async function stepText(event: Extract<SessionEvent, { type: "text" }>, ctx: StepContext<EffectLabel>): Promise<void> {
-    const msg = event;
-    ensureBinding(msg.chatId);
+  /** 目标（终端或 Chat）的排队消息不会再发了：清掉，并告诉用户丢了哪些。 */
+  async function dropQueue(key: string, reason: string): Promise<void> {
+    const dropped = state.queue[key];
+    if (!dropped || dropped.length === 0) return;
+    delete state.queue[key];
+    delete state.inFlight[key];
+    retryNotice.delete(key);
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save queue drop", err);
+    }
+    const chatId = state.binding?.chatId;
+    if (chatId) await safeSendText(chatId, `${reason}，${droppedText(dropped)}。`);
+  }
+
+  /**
+   * 绑定的目标保不住了：清掉绑定和它的队列，回选择卡并说明原因。
+   * expected 非空时只在当前绑定仍是这个目标时才动：关一个终端期间切到了别的，不能误伤那一个。
+   */
+  async function loseBinding(cause: string, expected?: Target): Promise<void> {
+    const binding = state.binding;
+    const target = binding?.target;
+    if (!binding || !target) return;
+    if (expected && targetKey(target) !== targetKey(expected)) return;
+    const key = targetKey(target);
+    const dropped = state.queue[key] ?? [];
+    liveReplies.bind(null);
+    generation = ++scopeGeneration;
+    history = null;
+    delete state.queue[key];
+    delete state.inFlight[key];
+    retryNotice.delete(key);
+    state.binding = { ...binding, target: null, bindingRevision: binding.bindingRevision + 1 };
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save lost binding", err);
+    }
+    const lost = droppedText(dropped);
+    await safeSendText(binding.chatId, `${cause}，已解除绑定${lost ? `，${lost}` : ""}。请重新选择终端。`);
+    await sendPicker(binding.chatId);
+  }
+
+  function flushQueue(key: string): void {
+    if (closed || flushing.has(key) || sending.has(key) || !orca.isReady()) return;
+    flushing.add(key);
+    runBackground(flushQueueOnce(key).finally(() => flushing.delete(key)), "queue_flush");
+  }
+
+  /**
+   * 每个成功的轮询周期调用一次：绑定目标空闲（不忙、队列非空）时就推进一次。
+   * 切走再切回、轮次收尾时核对失败、队首被拒之后，队列靠它自己继续走。
+   * unknown 的那条已经移出队列，这里不会把没把握的消息重发。
+   */
+  function pumpQueue(): void {
+    if (closed || !orca.isReady()) return;
+    const scope = currentScope();
+    if (!scope) return;
+    const key = scopeKey(scope);
+    const queue = state.queue[key];
+    if (!queue || queue.length === 0) return;
+    if (sending.has(key) || flushing.has(key)) return;
+    if (liveReplies.isBusy(scope)) return;
+    // 终端只有轮次确实结束了才推进：waiting/blocked 时排队的消息会被 Orca 拒掉。
+    // Chat 的 working（含等待提示）已经由 isBusy 覆盖。
+    if (scope.target.kind === "terminal" && rowOf(scope.target.paneKey)?.state !== "done") return;
+    flushQueue(key);
+  }
+
+  /** 发送前把队首移出队列、记为在途并落盘。返回 false 表示队首已经不是那一条（被清空或换了），不要发。 */
+  async function claimInFlight(key: string, expected: QueuedMessage): Promise<boolean> {
+    const queue = state.queue[key];
+    if (!queue || queue[0]?.id !== expected.id) return false;
+    queue.shift();
+    if (queue.length === 0) delete state.queue[key];
+    retryNotice.delete(key);
+    state.inFlight[key] = expected;
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save in-flight", err, [expected.text]);
+    }
+    return true;
+  }
+
+  /** 确定没送达：把在途记录放回队首，下次再试。 */
+  function restoreInFlight(key: string, message: QueuedMessage): void {
+    delete state.inFlight[key];
+    const queue = state.queue[key] ?? (state.queue[key] = []);
+    queue.unshift(message);
+  }
+
+  /** 留在队首等下次：提示只发一次，别让每个轮询周期都推一条。 */
+  async function notifyQueueRetry(chatId: string, key: string, message: QueuedMessage, reason: string): Promise<void> {
+    logInfo("session.queue.flush.retry", { key: short(key), reason });
+    if (retryNotice.get(key) === message.id) return;
+    retryNotice.set(key, message.id);
+    await safeSendText(chatId, `排队的消息还没发出：${reason}。仍保留在队列中，稍后自动再试；/queue 可查看或清空。`);
+  }
+
+  /**
+   * 把队列里的第一条发出去，一次只发一条：让每条排队的消息都被单独的轮次承接。
+   * 发送前先把队首移出队列、记为在途并落盘——发送途中进程退出，重启后才不会把它再发一遍。
+   * 发不出去的按结果处置：确定没送达的回到队首，其余移出队列并告诉用户。
+   */
+  async function flushQueueOnce(key: string): Promise<void> {
+    const queue = state.queue[key];
+    const target = state.binding?.target;
+    if (!queue || queue.length === 0 || !target || targetKey(target) !== key) return;
+    const chatId = state.binding?.chatId ?? "";
+    const next = queue[0]!;
+    const snapshot: BindingScope = { generation, target, chatId };
+    // 终端：核对句柄与 agent 行；Chat：只看可用性。
+    let fresh: TerminalSummary | null = null;
+    let verified = true;
+    if (target.kind === "terminal") {
+      try {
+        fresh = await verifyBound(snapshot);
+      } catch (err) {
+        logErr("verify before flush", err);
+        verified = false;
+      }
+    }
+    const scope = currentScope();
+    // 等核对的时候绑定可能换了、队列被清空或被换了队首。
+    if (!scope || scopeKey(scope) !== key) return;
+    if (state.queue[key]?.[0]?.id !== next.id) return;
+    if (sending.has(key) || liveReplies.isBusy(scope)) return;
+
+    if (!orca.isReady()) {
+      // 消息还没发出去，留在队首。
+      await notifyQueueRetry(chatId, key, next, "Orca 暂时不可用");
+      return;
+    }
+    if (target.kind === "chat") {
+      const availability = orca.chatAvailabilityCached();
+      if (availability !== "available") {
+        await notifyQueueRetry(chatId, key, next, CHAT_UNAVAILABLE_TEXT[availability]);
+        return;
+      }
+    } else {
+      if (!verified) {
+        await notifyQueueRetry(chatId, key, next, "Orca 暂时不可用");
+        return;
+      }
+      if (!fresh) {
+        // 绑定保不住：loseBinding 会连队列一起清掉，并告诉用户。
+        await loseBinding("绑定的终端已不存在", target);
+        return;
+      }
+      if (fresh.state === null) {
+        // 终端只剩普通 shell：agent 已经退出。排队消息是给 agent 的，不能当命令写进 shell。
+        await notifyQueueRetry(chatId, key, next, "这个终端已经没有 agent 了，请重新选择");
+        return;
+      }
+    }
+
+    // 占住发送位：出队和直发共用它，出队进行中来的新消息进队列，不和出队同时发出。
+    sending.add(key);
+    try {
+      if (!(await claimInFlight(key, next))) return;
+      const live = currentScope();
+      if (!live || scopeKey(live) !== key) {
+        restoreInFlight(key, next);
+        await enqueueSave().catch((err) => logErr("save queue restore", err));
+        return;
+      }
+      // 登记在发送之前：发送返回前会先轮询一次，回来再登记就晚了。
+      liveReplies.markSent(live);
+      let result: SendResult;
+      try {
+        if (live.target.kind === "terminal") {
+          const ref = await refreshHandle(live, fresh);
+          result = await orca.send(ref, next.text);
+        } else {
+          result = await orca.sendChat(live.target.sessionId, next.text);
+        }
+      } catch (err) {
+        logErr("queue flush send", err, [next.text]);
+        result = { ok: false, reason: "unknown" };
+      }
+      delete state.inFlight[key];
+      // ok、unknown 都留着 markSent：unknown 可能已经送达，等快照或兜底收尾；其余确定没开新轮次，撤销。
+      if (!result.ok && result.reason !== "unknown") liveReplies.unmarkSent(live);
+
+      if (result.ok) {
+        logInfo("session.queue.flushed", { key: short(key), remaining: state.queue[key]?.length ?? 0 });
+        await enqueueSave().catch((err) => logErr("save queue after flush", err));
+        return;
+      }
+      if (result.reason === "not_connected") {
+        restoreInFlight(key, next);
+        await enqueueSave().catch((err) => logErr("save queue restore", err));
+        await notifyQueueRetry(chatId, key, next, "Orca 暂时不可用");
+        return;
+      }
+      await enqueueSave().catch((err) => logErr("save queue after flush", err));
+      retryNotice.delete(key);
+      if (result.reason === "prompt_blocked") {
+        // 文本可能已经进了输入框：不能放回队首重发，也不能当成正常发出。
+        logInfo("session.queue.flush.dropped", { key: short(key), reason: result.reason });
+        await safeSendText(chatId, OUTCOME_TEXT.prompt_blocked);
+        return;
+      }
+      logInfo("session.queue.flush.dropped", { key: short(key), reason: result.reason });
+      // rejected、not_found、unknown 都移出队列。unknown 不能证明没送达，绝不能留在队首重发。
+      if (live.target.kind === "chat" && result.reason === "not_found") {
+        // 写操作 gone：这个 Chat 会话已经不在了。
+        await safeSendText(chatId, `排队消息「${head(next.text)}」没有发出：这个 Chat 会话已不在。`);
+        await loseBinding("这个 Chat 会话已不在", live.target);
+        return;
+      }
+      await safeSendText(chatId, result.reason === "unknown"
+        ? `排队消息「${head(next.text)}」不确定是否送达，请看${live.target.kind === "chat" ? " Orca" : "终端"}。`
+        : `排队消息「${head(next.text)}」没有发出（${result.reason === "not_found" ? "目标已不存在" : "Orca 拒绝了它"}）。`);
+    } finally {
+      sending.delete(key);
+    }
+  }
+
+  /** 状态页：只读，不改绑定。Orca、宿主机、终端三层一起看。 */
+  async function sendOverview(chatId: string): Promise<void> {
+    const expectedGeneration = generation;
+    let status: StatusSnapshot;
+    try {
+      status = await orca.readStatus();
+    } catch (err) {
+      logErr("overview", err);
+      await safeSendText(chatId, "状态读取失败，请稍后重试。");
+      return;
+    }
+    if (closed || expectedGeneration !== generation) return;
+    const bound = state.binding?.target ?? null;
+    await sendNavigationCard(
+      chatId,
+      cards.overview({
+        workspaces: orca.listWorkspaces(),
+        currentPaneKey: bound?.kind === "terminal" ? bound.paneKey : null,
+        currentChatSessionId: bound?.kind === "chat" ? bound.sessionId : null,
+        boundWorktreeId: bound?.worktreeId ?? null,
+        boundChatId: state.binding?.chatId ?? null,
+        chatAvailability: orca.chatAvailabilityCached(),
+        status,
+      }),
+      expectedGeneration,
+    );
+  }
+
+  async function navigate(chatId: string, destination: "sessions" | "status" | "overview" | "history" | "help" | "commands"): Promise<void> {
+    switch (destination) {
+      case "sessions": return sendPicker(chatId);
+      case "overview": return sendOverview(chatId);
+      case "status": return sendStatus(chatId);
+      case "history": return sendHistory(chatId, false);
+      case "help":
+      case "commands": return sendNavigationCard(chatId, cards.help({ commands: destination === "commands" }));
+    }
+  }
+
+  /** 内存里的去重表也要封顶：只在落盘时裁剪会让长时间运行越走越慢。 */
+  function trimInMemory(): void {
+    const deliveries = Object.keys(state.deliveries);
+    if (deliveries.length > RECORD_LIMIT) {
+      for (const key of deliveries.slice(0, deliveries.length - RECORD_LIMIT)) delete state.deliveries[key];
+    }
+    if (state.notified.length > RECORD_LIMIT) state.notified.splice(0, state.notified.length - RECORD_LIMIT);
+  }
+
+  /** 记下投递结果，返回给用户看的结论。 */
+  function recordDelivery(messageId: string, result: SendResult): Outcome {
+    const delivery: DeliveryState = result.ok ? "accepted" : result.reason === "unknown" ? "unknown" : "rejected";
+    state.deliveries[messageId] = { state: delivery, at: now() };
+    trimInMemory();
+    return result.ok ? "accepted" : result.reason;
+  }
+
+  /** 等到下一个轮询周期；close() 时立刻结束，不能永远挂起。 */
+  function nextPoll(): Promise<void> {
+    return new Promise((resolve) => {
+      const finish = (): void => {
+        pollWaiters.delete(finish);
+        off();
+        resolve();
+      };
+      const off = orca.onPoll(finish);
+      pollWaiters.add(finish);
+    });
+  }
+
+  /** Esc 之后核对的结果：打断了、还在跑、agent 已经不在了（终端消失，或只剩 shell）。 */
+  type InterruptOutcome = { kind: "interrupted" } | { kind: "working" } | { kind: "gone"; vanished: boolean };
+
+  /**
+   * Esc 能不能打断当前轮次取决于 CLI。发完 Esc 之后每个轮询周期核对一次，最多等 3 个周期：
+   * 状态离开 working 才算生效。核对不出结果也算没生效；终端消失、或者只剩普通 shell（agent 退出）
+   * 都不能算打断成功：前者要解绑，后者再发就会把 poll prompt 当成 shell 命令执行。
+   */
+  async function waitInterrupt(target: TerminalRef): Promise<InterruptOutcome> {
+    for (let i = 0; i < INTERRUPT_WAIT_POLLS; i++) {
+      let fresh: TerminalSummary | null = null;
+      let ok = true;
+      try {
+        fresh = await orca.getTerminalFresh(target);
+      } catch (err) {
+        logErr("verify interrupt", err);
+        ok = false;
+      }
+      if (ok) {
+        if (fresh === null) return { kind: "gone", vanished: true };
+        if (fresh.state === null) return { kind: "gone", vanished: false };
+        if (fresh.state !== "working") return { kind: "interrupted" };
+      }
+      if (i < INTERRUPT_WAIT_POLLS - 1) await nextPoll();
+    }
+    return { kind: "working" };
+  }
+
+  /**
+   * Chat 的忙时 interrupt：先等看到当前回合（刚发出的消息可能还没被观察到），
+   * 再取消它并等这个 turnId 进入终态（各最多 3 个成功周期）。
+   * 返回 true 表示确实打断了；false 表示没打断（还没看到回合、被拒、cancelled=false、读不到、或超时）。
+   */
+  async function waitChatInterrupt(scope: BindingScope, sessionId: string): Promise<boolean> {
+    let turnId: string | null = null;
+    for (let i = 0; i < INTERRUPT_WAIT_POLLS; i++) {
+      if (!isCurrentScope(scope)) return false;
+      turnId = liveReplies.chatTurnId(scope);
+      if (turnId !== null) break;
+      if (i < INTERRUPT_WAIT_POLLS - 1) await nextPoll();
+    }
+    if (turnId === null) return false;
+
+    let cancelled: Awaited<ReturnType<OrcaPort["cancelChat"]>>;
+    try {
+      cancelled = await orca.cancelChat(sessionId, turnId);
+    } catch (err) {
+      logErr("interrupt chat", err);
+      return false;
+    }
+    logInfo("session.interrupt.chat.cancelled", { turnId: short(turnId), cancelled: cancelled.ok ? cancelled.cancelled ?? null : null });
+    if (!cancelled.ok) return false;
+    if (cancelled.cancelled === false) return false;
+    for (let i = 0; i < INTERRUPT_WAIT_POLLS; i++) {
+      let view: ChatTurnView | null = null;
+      let ok = true;
+      try {
+        view = await orca.readChatTurn(sessionId);
+      } catch (err) {
+        logErr("verify chat interrupt", err);
+        ok = false;
+      }
+      if (ok) {
+        if (view === null) return false;
+        if (view.turn?.turnId !== turnId || view.turn.state !== "running") return true;
+      }
+      if (i < INTERRUPT_WAIT_POLLS - 1) await nextPoll();
+    }
+    return false;
+  }
+
+  async function handleText(msg: IncomingText): Promise<void> {
+    try {
+      await routeText(msg);
+    } catch (err) {
+      // 没有这一层，handler 抛错就等于消息凭空消失：用户看不到任何回应。
+      logErr(`handleText ${short(msg.messageId)}`, err, [msg.text]);
+      await safeSendText(msg.chatId, "处理这条消息时出错，未发送，请稍后重试。");
+    }
+  }
+
+  async function routeText(msg: IncomingText): Promise<void> {
+    if (closed) {
+      logInfo("session.message.ignored", { messageId: msg.messageId, reason: "closed" });
+      return;
+    }
     // 去重放在入口：未绑定/切换中/命令这些不转发的消息也要记一笔，
-    // 否则重投后已绑定，它们会被当成普通提示词转给终端。
-    if (persisted.deliveries[msg.messageId]) {
-      logInfo("session.message.ignored", { messageId: msg.messageId, reason: "duplicate", deliveryState: persisted.deliveries[msg.messageId]?.state });
+    // 否则重投后已绑定，它们会被当成普通提示词转给终端（A01/A10）。
+    if (state.deliveries[msg.messageId]) {
+      logInfo("session.message.ignored", { messageId: msg.messageId, reason: "duplicate", deliveryState: state.deliveries[msg.messageId]?.state });
       return;
     }
     const consume = async (): Promise<void> => {
-      persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
-      trimInMemory();
-      await ctx.save();
+      state.deliveries[msg.messageId] = { state: "rejected", at: now() };
+      try {
+        logInfo("session.consume.started", { messageId: msg.messageId });
+        await enqueueSave();
+        logInfo("session.consume.succeeded", { messageId: msg.messageId });
+      } catch (err) {
+        logErr("save consumed", err);
+      }
     };
-
     const cmd = msg.text.trim();
     const [first, ...args] = cmd.split(/\s+/);
     if (first === "/help" || first === "/history") {
       logInfo("session.routed", { messageId: msg.messageId, action: first === "/help" ? "help" : "history" });
       await consume();
       if (first === "/help") {
-        if (args.length) notice(ctx, msg.chatId, "用法：/help");
-        else sendHelpCard(ctx, msg.chatId, false);
+        if (args.length) await safeSendText(msg.chatId, "用法：/help");
+        else await navigate(msg.chatId, "help");
       } else if (!args.length || (args.length === 1 && args[0] === "more")) {
-        await sendHistory(ctx, msg.chatId, args.length === 1, null);
-      } else notice(ctx, msg.chatId, "用法：/history 或 /history more");
+        await sendHistory(msg.chatId, args.length === 1);
+      } else await safeSendText(msg.chatId, "用法：/history 或 /history more");
       return;
     }
     if (first === "/behavior" || first === "/queue") {
       await consume();
-      await handleQueueCommands(ctx, msg.chatId, first as "/behavior" | "/queue", args);
+      await handleQueueCommands(msg.chatId, first, args);
       return;
     }
     if (first === "/shell") {
       await consume();
-      // 命令原样取用：`/shell` 之后到行尾都是命令，不按空格切词，否则引号、管道、重定向都会被切碎。
-      await handleShellCommand(ctx, msg.chatId, cmd.slice(first.length).trim());
+      // 命令原样取用：`/shell` 之后到行尾都是命令，不按空格切词，
+      // 否则引号、管道、重定向都会被切碎。
+      await handleShellCommand(msg.chatId, cmd.slice(first.length).trim());
       return;
     }
     if (cmd === "/sessions" || cmd === "/status" || cmd === "/overview") {
       const action = cmd === "/sessions" ? "picker" : cmd === "/overview" ? "overview" : "status";
       logInfo("session.routed", { messageId: msg.messageId, action });
       await consume();
-      if (action === "picker") sendPickerCard(ctx, msg.chatId, 0);
-      else if (action === "overview") sendOverview(ctx, msg.chatId);
-      else sendStatus(ctx, msg.chatId);
+      await navigate(msg.chatId, action === "picker" ? "sessions" : action === "overview" ? "overview" : "status");
       return;
     }
     if (first === "/new") {
       await consume();
-      handleNewWorkspace(ctx, msg.chatId, cmd.slice(first.length).trim());
+      await handleNewWorkspace(msg.chatId, cmd.slice(first.length).trim());
       return;
     }
     if (first === "/close") {
-      // 要关的目标在受理时就定下来：consume() 期间用户可能已经切走。
-      const closingTarget = cmd === "/close" ? state.bound?.target ?? null : null;
       await consume();
-      if (cmd !== "/close") {
-        notice(ctx, msg.chatId, "用法：/close");
-        return;
-      }
-      await handleClose(ctx, msg.chatId, closingTarget);
+      if (cmd !== "/close") await safeSendText(msg.chatId, "用法：/close");
+      else await handleClose(msg.chatId);
       return;
     }
-    if (state.switching !== null) {
+    if (switching) {
       logInfo("session.routed", { messageId: msg.messageId, action: "switching" });
       await consume();
-      notice(ctx, msg.chatId, "切换中：此消息未发送，请切换后重发。");
+      await safeSendText(msg.chatId, "切换中：此消息未发送，请切换后重发。");
       return;
     }
-    if (!state.bound) {
+    const target = state.binding?.target;
+    if (!target) {
       logInfo("session.routed", { messageId: msg.messageId, action: "picker", reason: "unbound" });
       await consume();
-      notice(ctx, msg.chatId, "当前未绑定终端，请先选择终端。");
-      sendPickerCard(ctx, msg.chatId, 0);
+      await sendPicker(msg.chatId);
       return;
     }
-    await forwardText(ctx, msg);
-  }
-
-  /** 非命令文字：按忙闲与用户的处置方式转发（decideSend 的规则在 state.ts）。 */
-  async function forwardText(ctx: StepContext<EffectLabel>, msg: IncomingText): Promise<void> {
-    const bound = state.bound!;
-    const key = targetKey(bound.target);
-    const behavior = persisted.sendBehavior;
-    logInfo("session.routed", { messageId: msg.messageId, action: "forward", key: short(key) });
-    // Chat 的可用性与 CLI 的连通是硬前提：确定发不出去时如实拒绝，不入队。
-    if (bound.target.kind === "chat" && state.availability !== "available") {
-      persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
-      await ctx.save();
-      notice(ctx, msg.chatId, `${CHAT_UNAVAILABLE_TEXT[state.availability]}。`);
-      return;
-    }
-    if (bound.target.kind === "terminal" && !state.connected) {
-      persisted.deliveries[msg.messageId] = { state: "rejected", at: now() };
-      await ctx.save();
-      notice(ctx, msg.chatId, OUTCOME_TEXT.not_connected);
-      return;
-    }
-    const decision = decideSend(state, behavior);
-    const message: HandMessage = { id: `q-${now()}-${persisted.queue[key]?.length ?? 0}`, text: msg.text, at: now() };
-    const opId = ctx.nextOpId();
-    const applied = applySendDecision(state, { decision, message, opId, steer: behavior === "steer" });
-    // deliveries 的口径：直发先记 claimed（结果回来更新），入队/打断记 accepted，拒绝记 rejected。
-    const delivery: DeliveryState = decision.kind === "send" ? "claimed" : (decision.kind === "queue" || decision.kind === "interrupt") ? "accepted" : "rejected";
-    persisted.deliveries[msg.messageId] = { state: delivery, at: now() };
-    trimInMemory();
-    const ok = await ctx.save();
-    if (ok) markSaved(state); else markSaveRetry(state);
-    // 手发的 deliveries 写盘失败照常发送：重启后飞书不会重投同一条已处理的消息。
-    if (decision.kind === "send") opRecords.set(opId, { messageId: msg.messageId });
-    dispatchRuleEffects(ctx, applied.effects);
-  }
-
-  async function handleQueueCommands(ctx: StepContext<EffectLabel>, chatId: string, command: "/behavior" | "/queue", args: string[]): Promise<void> {
-    if (command === "/behavior") {
-      if (args.length === 0) {
-        const lines = (Object.keys(BEHAVIOR_LABEL) as PersistedState["sendBehavior"][])
-          .map((k) => `${k === persisted.sendBehavior ? "**→**" : "　"} \`${k}\` ${BEHAVIOR_LABEL[k]}`)
-          .join("\n");
-        notice(ctx, chatId, `忙时新消息的处理方式：\n${lines}\n\n用 /behavior queue|steer|interrupt 切换。`);
+    // 同一原子快照的目标：此后不再重新读取绑定。
+    const targetScope = currentScope();
+    if (!targetScope) return;
+    const targetChatId = msg.chatId;
+    const body = msg.text;
+    const key = scopeKey(targetScope);
+    // 同步占位（在第一个 await 之前）：两个几乎同时到达的 handler 不会都直发；
+    // 抢不到发送位就当成忙，第二条进队列。
+    const claimedSend = !sending.has(key);
+    if (claimedSend) sending.add(key);
+    try {
+      logInfo("session.routed", { messageId: msg.messageId, action: "forward", key: short(key), orcaReady: orca.isReady() });
+      state.deliveries[msg.messageId] = { state: "claimed", at: now() };
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save claim", err);
+      }
+      const reject = async (): Promise<void> => {
+        state.deliveries[msg.messageId] = { state: "rejected", at: now() };
+        await enqueueSave().catch((err) => logErr("save rejected", err));
+      };
+      if (!orca.isReady()) {
+        await reject();
+        await safeSendText(targetChatId, OUTCOME_TEXT.not_connected);
         return;
       }
-      const value = args[0];
-      if (value !== "queue" && value !== "steer" && value !== "interrupt") {
-        notice(ctx, chatId, "用法：/behavior queue|steer|interrupt");
+
+      const target = targetScope.target;
+      if (target.kind === "chat") {
+        // Chat：可用性是硬前提；忙时按用户选的行为：queue 进本进程队列，steer 直接发（Orca 会注入当前回合），
+        // interrupt 先取消当前回合并等它进入终态，再发。
+        const availability = orca.chatAvailabilityCached();
+        if (availability !== "available") {
+          await reject();
+          await safeSendText(targetChatId, `${CHAT_UNAVAILABLE_TEXT[availability]}。`);
+          return;
+        }
+        const busy = liveReplies.isBusy(targetScope) || !claimedSend;
+        const behavior = state.sendBehavior;
+        const interrupting = busy && behavior === "interrupt";
+        let result: SendResult | null = null;
+        let queueInstead = busy && behavior === "queue";
+        if (interrupting) {
+          const interrupted = await waitChatInterrupt(targetScope, target.sessionId);
+          if (!isCurrentScope(targetScope)) {
+            await reject();
+            if (!closed) await safeSendText(targetChatId, "切换中：此消息未发送，请切换后重发。");
+            return;
+          }
+          if (interrupted) {
+            liveReplies.markSent(targetScope);
+            try {
+              result = await orca.sendChat(target.sessionId, body);
+            } catch (err) {
+              logErr(`sendChat to ${short(key)}`, err, [body]);
+              result = { ok: false, reason: "unknown" };
+            }
+          } else {
+            queueInstead = true;
+          }
+        }
+        if (queueInstead) {
+          const queued = await enqueueMessage(key, body);
+          if (!queued.ok) {
+            await reject();
+            await safeSendText(targetChatId, `队列已满（上限 ${QUEUE_LIMIT_PER_TERMINAL} 条），本条未加入。先发 /queue 查看或清空。`);
+            return;
+          }
+          state.deliveries[msg.messageId] = { state: "accepted", at: now() };
+          await enqueueSave().catch((err) => logErr("save queued delivery", err));
+          logInfo("session.forward.queued", { messageId: msg.messageId, key: short(key), depth: queued.depth });
+          if (isCurrentScope(targetScope)) {
+            await safeSendText(targetChatId, interrupting
+              ? "打断没有生效，已排队，本轮结束后发送。"
+              : `已排队（第 ${queued.depth} 条），本轮结束后发送。发 /queue 可查看。`);
+          }
+          return;
+        }
+        if (result === null) {
+          liveReplies.markSent(targetScope);
+          try {
+            result = await orca.sendChat(target.sessionId, body);
+          } catch (err) {
+            logErr(`sendChat to ${short(key)}`, err, [body]);
+            result = { ok: false, reason: "unknown" };
+          }
+        }
+        // ok、unknown 都留着 markSent：unknown 可能已经送达，等快照或兜底收尾；其余确定没开新轮次，撤销。
+        if (!result.ok && result.reason !== "unknown") liveReplies.unmarkSent(targetScope);
+        const outcome = recordDelivery(msg.messageId, result);
+        logInfo("session.forward.result", { messageId: msg.messageId, key: short(key), outcome });
+        await enqueueSave().catch((err) => logErr("save delivery", err));
+        if (!isCurrentScope(targetScope)) return;
+        if (!result.ok && result.reason === "not_found") {
+          // 写操作 gone：这个会话已经不在，按绑定丢失处理。
+          await safeSendText(targetChatId, "这个 Chat 会话已不在，消息未发送。");
+          await loseBinding("这个 Chat 会话已不在", target);
+          return;
+        }
+        await safeSendText(targetChatId, OUTCOME_TEXT[outcome]);
         return;
       }
-      persisted.sendBehavior = value;
-      state.sendBehavior = value;
-      const ok = await ctx.save();
-      if (ok) markSaved(state); else markSaveRetry(state);
-      notice(ctx, chatId, `已切换为：${BEHAVIOR_LABEL[value]}`);
+
+      // 发送前核对终端还在不在：orcad 重启后句柄会失效，agent 退出后终端只剩 shell。
+      let fresh: TerminalSummary | null = null;
+      let verified = true;
+      try {
+        fresh = await verifyBound(targetScope);
+      } catch (err) {
+        logErr("verify terminal", err);
+        verified = false;
+      }
+      if (!isCurrentScope(targetScope)) {
+        await reject();
+        if (!closed) await safeSendText(targetChatId, "切换中：此消息未发送，请切换后重发。");
+        return;
+      }
+      if (!orca.isReady()) {
+        await reject();
+        await safeSendText(targetChatId, OUTCOME_TEXT.not_connected);
+        return;
+      }
+      if (!verified) {
+        await reject();
+        await safeSendText(targetChatId, "核对终端状态失败，消息未发送，请稍后重试。");
+        return;
+      }
+      if (!fresh) {
+        await reject();
+        await loseBinding("绑定的终端已不存在", target);
+        return;
+      }
+      // 同一个 paneKey 可能换了新句柄：用最新那个发，别拿旧句柄去撞 not_found。
+      const sendRef = await refreshHandle(targetScope, fresh);
+      // 终端忙的时候，按用户选的行为处理：排队；直接发（steer）；或先发 Esc 再发（interrupt）。
+      // 忙闲以本进程看到的快照和发送为准：那也是“轮次结束”能对上的依据。上一条还在发送中也算忙。
+      const busy = liveReplies.isBusy(targetScope) || !claimedSend;
+      const behavior = state.sendBehavior;
+      const interrupting = busy && behavior === "interrupt";
+      let result: SendResult | null = null;
+      let queueInstead = busy && behavior === "queue";
+      if (interrupting) {
+        // 不用 CLI 的 --interrupt：它先写文本、回车，最后才写 Ctrl-C，会把新消息一起打断，
+        // 还绕过 agent_prompt_blocked 检查。Esc 没送到也无妨：下面的核对通不过就不会发。
+        let esc: SendResult;
+        try {
+          esc = await orca.sendKey(sendRef, "esc");
+        } catch (err) {
+          logErr(`interrupt ${short(key)}`, err);
+          esc = { ok: false, reason: "unknown" };
+        }
+        if (!esc.ok) logInfo("session.interrupt.esc.failed", { key: short(key), reason: esc.reason });
+        const outcome = await waitInterrupt(sendRef);
+        if (!isCurrentScope(targetScope)) {
+          await reject();
+          if (!closed) await safeSendText(targetChatId, "切换中：此消息未发送，请切换后重发。");
+          return;
+        }
+        if (outcome.kind === "gone") {
+          // 终端不见了、或者 agent 已经退出：都不能当作打断成功，再发就会写进别的上下文。
+          await reject();
+          if (outcome.vanished) await loseBinding("绑定的终端已不存在", target);
+          else await safeSendText(targetChatId, "agent 已退出，消息未发送。");
+          return;
+        }
+        if (outcome.kind === "interrupted") {
+          liveReplies.markSent(targetScope);
+          try {
+            result = await orca.send(sendRef, body);
+          } catch (err) {
+            logErr(`send to ${short(key)}`, err, [body]);
+            result = { ok: false, reason: "unknown" };
+          }
+        } else {
+          // 打断没生效：这时候把消息发进去只会被当成对当前轮次的追加，改成本轮结束后再发。
+          queueInstead = true;
+        }
+      }
+      if (queueInstead) {
+        const queued = await enqueueMessage(key, body);
+        if (!queued.ok) {
+          await reject();
+          await safeSendText(targetChatId, `队列已满（上限 ${QUEUE_LIMIT_PER_TERMINAL} 条），本条未加入。先发 /queue 查看或清空。`);
+          return;
+        }
+        state.deliveries[msg.messageId] = { state: "accepted", at: now() };
+        await enqueueSave().catch((err) => logErr("save queued delivery", err));
+        logInfo("session.forward.queued", { messageId: msg.messageId, key: short(key), depth: queued.depth });
+        if (isCurrentScope(targetScope)) {
+          await safeSendText(targetChatId, interrupting
+            ? "打断没有生效，已排队，本轮结束后发送。"
+            : `已排队（第 ${queued.depth} 条），本轮结束后发送。发 /queue 可查看。`);
+        }
+        return;
+      }
+      if (result === null) {
+        liveReplies.markSent(targetScope);
+        try {
+          result = await orca.send(sendRef, body);
+        } catch (err) {
+          logErr(`send to ${short(key)}`, err, [body]);
+          result = { ok: false, reason: "unknown" };
+        }
+      }
+      // ok、unknown 都留着 markSent：unknown 可能已经送达，等快照或兜底收尾；其余确定没开新轮次，撤销。
+      if (!result.ok && result.reason !== "unknown") liveReplies.unmarkSent(targetScope);
+      const outcome = recordDelivery(msg.messageId, result);
+      logInfo("session.forward.result", { messageId: msg.messageId, key: short(key), outcome });
+      try {
+        await enqueueSave();
+      } catch (err) {
+        logErr("save delivery", err);
+      }
+      if (!isCurrentScope(targetScope)) return;
+      await safeSendText(targetChatId, OUTCOME_TEXT[outcome]);
+    } finally {
+      if (claimedSend) sending.delete(key);
+    }
+  }
+
+  /** 这张卡是不是当前有效的选择卡：旧卡上的按钮一律拒绝。chatId 必须是绑定的那个聊天。 */
+  function isCurrentPicker(chatId: string): boolean {
+    const binding = state.binding;
+    return !switching && binding !== null && binding.chatId === chatId;
+  }
+
+  /** 开始一次切换。核对期间 live-replies 继续跟着原来的终端：切换失败时不用重新绑定，也就不会重开回复卡。 */
+  function beginSwitch(): number {
+    switching = true;
+    generation = ++scopeGeneration;
+    history = null;
+    return generation;
+  }
+
+  /**
+   * 可观测翻转必须是原子的：绑定与 switching 在同一同步块内一起变，
+   * 落盘只影响崩溃恢复，不影响当前内存路由。
+   * pickerMessageId 非空表示是从选择卡切过去的：这张卡就地改成“当前目标”，卡上其余按钮随 revision 作废。
+   */
+  function adoptTarget(chatId: string, target: Target, pickerMessageId: string | null): void {
+    const binding = state.binding;
+    state.binding = {
+      chatId: binding?.chatId ?? chatId,
+      openId: ownerOpenId,
+      target,
+      bindingRevision: (binding?.bindingRevision ?? 0) + 1,
+      pickerMessageId: pickerMessageId ?? binding?.pickerMessageId ?? null,
+      pickerRevision: pickerMessageId ? (binding?.pickerRevision ?? 0) + 1 : binding?.pickerRevision ?? 0,
+      pickerWorkspaceId: binding?.pickerWorkspaceId ?? null,
+    };
+    switching = false;
+    liveReplies.bind(currentScope());
+  }
+
+  function adoptTerminal(chatId: string, target: TerminalRef, summary: TerminalSummary, pickerMessageId: string | null): void {
+    adoptTarget(chatId, { kind: "terminal", worktreeId: target.worktreeId, paneKey: summary.paneKey, handle: summary.handle ?? target.handle }, pickerMessageId);
+  }
+
+  /** 绑定已经翻转：落盘，然后把点的那张卡改成“当前目标”。卡片失败不回滚，只发文字确认。 */
+  async function settleSwitch(cardMessageId: string, expectedGeneration: number, buildCard: (scope: BindingScope) => FeishuCard): Promise<void> {
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save binding", err);
+    }
+    if (closed || generation !== expectedGeneration) return;
+    const bound = currentScope();
+    if (!bound) return;
+    try {
+      await paintSessionCard(nextCardEpoch(), cardMessageId, buildCard(bound), expectedGeneration);
+    } catch (err) {
+      logErr(`updateCard ${short(cardMessageId)}`, err);
+      await safeSendText(state.binding?.chatId ?? "", "已切换到新目标，但卡片更新失败，下次打开选择卡即可看到最新状态。");
+    }
+  }
+
+  /** 新开或启动的终端回来了：取一下摘要就切过去，并把选择卡改成“当前终端”。 */
+  async function adoptCreatedTerminal(ref: TerminalRef, agent: string | null, pickerMessageId: string, expectedGeneration: number): Promise<void> {
+    let summary: TerminalSummary | null = null;
+    try {
+      summary = await orca.getTerminalFresh(ref);
+    } catch (err) {
+      logErr("verify new terminal", err);
+    }
+    if (closed || generation !== expectedGeneration) return;
+    // agent 行要等它自己报到才进快照；在那之前 terminal list 里它看着像普通终端。
+    if (!summary) summary = startingSummary(ref, agent);
+    // terminal list 里它的标题可能还没定下来（适配层记成 "shell"）：先拿 agent 的名字当标题。
+    else if (agent && summary.agent === null) summary = { ...summary, agent, title: summary.title === "shell" ? agent : summary.title };
+    adoptTerminal(state.binding?.chatId ?? "", ref, summary, pickerMessageId);
+    await settleSwitch(pickerMessageId, expectedGeneration, (scope) => cards.current({ terminal: summary, workspace: workspaceOf(scope) }));
+  }
+
+  /**
+   * 新开出来的 Chat 回来了：直接按返回的 sessionId 绑定，选择卡改成“当前 Chat”。
+   * 空 Chat 在发出第一条消息之前不进快照（T0），所以这里不核对快照；之后的轮询也不会把它当成消失。
+   */
+  async function adoptLaunchedChat(target: Extract<Target, { kind: "chat" }>, agent: string, pickerMessageId: string, expectedGeneration: number): Promise<void> {
+    const summary = chatSummaryOf(orca, target.sessionId) ?? startingChat(target, agent);
+    adoptTarget(state.binding?.chatId ?? "", target, pickerMessageId);
+    await settleSwitch(pickerMessageId, expectedGeneration, (scope) => cards.chatCurrent({
+      chat: summary, workspace: workspaceOf(scope), availability: orca.chatAvailabilityCached(),
+    }));
+  }
+
+  async function handleSelect(evt: IncomingCardAction, action: Extract<CardAction, { action: "select_terminal" }>): Promise<CardResponse> {
+    const binding = state.binding;
+    if (!binding || binding.chatId !== evt.chatId) {
+      return toast("warning", "卡片已过期，请重新打开");
+    }
+    // 幂等：重复点击当前终端没有任何副作用。句柄换过了（终端重开）就继续走，去刷新句柄。
+    const knownHandle = rowOf(action.paneKey)?.handle ?? terminalRefs.get(action.paneKey)?.handle ?? null;
+    if (
+      binding.target?.kind === "terminal" &&
+      binding.target.paneKey === action.paneKey &&
+      binding.target.worktreeId === action.worktreeId &&
+      (knownHandle === null || knownHandle === binding.target.handle)
+    ) {
+      return toast("info", "已是当前终端，无需切换");
+    }
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (closed) return toast("error", "服务已关闭");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，无法核对终端");
+    // 核对期间 live-replies 继续跟着原来的终端：切换失败时不用重新绑定，也就不会重开一张回复卡。
+    switching = true;
+    generation = ++scopeGeneration;
+    history = null;
+    const expectedGeneration = generation;
+    const prevChatId = binding.chatId;
+    runBackground(
+      (async () => {
+        let summary: TerminalSummary | null = null;
+        try {
+          // 第二层卡上见过的终端不必再列一次；句柄可能已经变了，所以一律用 getTerminalFresh 核对。
+          const cached = terminalRefs.get(action.paneKey);
+          let ref = cached && cached.worktreeId === action.worktreeId ? cached : null;
+          if (!ref) {
+            const listed = (await orca.listTerminals(action.worktreeId)).find((t) => t.paneKey === action.paneKey);
+            if (listed?.handle) ref = { worktreeId: action.worktreeId, paneKey: listed.paneKey, handle: listed.handle };
+          }
+          if (ref) summary = await orca.getTerminalFresh(ref);
+        } catch (err) {
+          logErr(`verify ${short(action.paneKey)}`, err);
+        }
+        if (closed || generation !== expectedGeneration) return;
+        const connected = orca.isReady();
+        if (!summary?.handle) {
+          switching = false;
+          await safeSendText(prevChatId, !connected
+            ? "未切换：Orca 未连接，保留原绑定。"
+            : summary ? "未切换：目标终端还在启动，请稍后再试，保留原绑定。" : "未切换：目标终端不存在，保留原绑定。");
+          return;
+        }
+        adoptTerminal(prevChatId, { worktreeId: action.worktreeId, paneKey: summary.paneKey, handle: summary.handle }, summary, evt.messageId);
+        await settleSwitch(evt.messageId, expectedGeneration, (scope) => cards.current({ terminal: summary, workspace: workspaceOf(scope) }));
+      })(),
+      "select_terminal",
+    );
+    return toast("loading", "正在切换终端…");
+  }
+
+  /**
+   * 这个 Chat 还在不在：快照里有这一行就够了；不在快照里也不当成消失（刚建还没用过、隐藏都会这样），
+   * 可用时再读一次回合核对。读不到（recordMissing）才是不在。
+   */
+  async function chatStillThere(target: Extract<Target, { kind: "chat" }>): Promise<ChatSummary | null> {
+    const summary = chatSummaryOf(orca, target.sessionId);
+    if (summary || orca.chatAvailabilityCached() !== "available") return summary;
+    try {
+      const view = await orca.readChatTurn(target.sessionId);
+      return view === null ? null : startingChat(target, null, view.working ? "working" : "done");
+    } catch (err) {
+      logErr(`verify chat ${short(target.sessionId)}`, err);
+      return null;
+    }
+  }
+
+  /** 核对一个 Chat 还在就把绑定切过去，并把点的那张卡改成“当前 Chat”。核对要走 RPC，放在后台跑。 */
+  async function switchToChat(chatId: string, worktreeId: string, sessionId: string, cardMessageId: string, expectedGeneration: number): Promise<void> {
+    const target: Target = { kind: "chat", worktreeId, sessionId };
+    const summary = await chatStillThere(target);
+    if (closed || generation !== expectedGeneration) return;
+    if (!summary) {
+      switching = false;
+      await safeSendText(chatId, !orca.isReady()
+        ? "未切换：Orca 未连接，保留原绑定。"
+        : orca.chatAvailabilityCached() === "available"
+          ? "未切换：找不到这个 Chat 会话，保留原绑定。"
+          : "未切换：Chat 接口不可用，核对不了这个会话，保留原绑定。");
       return;
     }
-    const key = state.bound ? targetKey(state.bound.target) : binding.target ? targetKey(binding.target) : null;
-    if (!key) {
-      notice(ctx, chatId, "当前未绑定终端，没有队列。");
-      return;
+    adoptTarget(chatId, target, cardMessageId);
+    await settleSwitch(cardMessageId, expectedGeneration, (scope) => cards.chatCurrent({
+      chat: summary, workspace: workspaceOf(scope), availability: orca.chatAvailabilityCached(),
+    }));
+  }
+
+  /** 第二层选择卡上选中一个 Chat：核对它还在，就切过去。 */
+  async function handleSelectChat(evt: IncomingCardAction, action: Extract<CardAction, { action: "select_chat" }>): Promise<CardResponse> {
+    const binding = state.binding;
+    if (!binding || binding.chatId !== evt.chatId) {
+      return toast("warning", "卡片已过期，请重新打开");
     }
-    if (args[0] === "clear") {
-      const dropped = clearQueue(state, key);
-      delete persisted.queue[key];
-      const ok = await ctx.save();
-      if (ok) markSaved(state); else markSaveRetry(state);
-      notice(ctx, chatId, `已清空 ${dropped.length} 条排队消息。`);
-      return;
+    if (binding.target?.kind === "chat" && binding.target.sessionId === action.sessionId && binding.target.worktreeId === action.worktreeId) {
+      return toast("info", "已是当前会话，无需切换");
     }
-    if (args.length > 0) {
-      notice(ctx, chatId, "用法：/queue 或 /queue clear");
-      return;
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (closed) return toast("error", "服务已关闭");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，无法核对会话");
+    // 核对期间 live-replies 继续跟着原来的目标：切换失败时不用重新绑定，也就不会重开回复卡。
+    const expectedGeneration = beginSwitch();
+    runBackground(switchToChat(binding.chatId, action.worktreeId, action.sessionId, evt.messageId, expectedGeneration), "select_chat");
+    return toast("loading", "正在切换会话…");
+  }
+
+  /**
+   * 未绑定 Chat 短卡上的“切到这个会话”：会话还在就切过去，这张卡改成“当前 Chat”。
+   * 与“切到这个终端”一致：只能由绑定所在的那个聊天点，核对在后台，回调立刻回“正在切换”。
+   */
+  async function handleSwitchChat(evt: IncomingCardAction, action: Extract<CardAction, { action: "switch_chat" }>): Promise<CardResponse> {
+    if (closed) return toast("error", "服务已关闭");
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (state.binding === null || state.binding.chatId !== evt.chatId) return toast("error", "无操作权限");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，无法核对会话");
+    const bound = state.binding.target;
+    if (bound?.kind === "chat" && bound.sessionId === action.sessionId && bound.worktreeId === action.worktreeId) {
+      return toast("info", "已是当前会话，无需切换");
     }
-    const queue = persisted.queue[key] ?? [];
-    if (queue.length === 0) {
-      notice(ctx, chatId, `队列为空。当前方式：${BEHAVIOR_LABEL[persisted.sendBehavior]}`);
-      return;
+    const expectedGeneration = beginSwitch();
+    runBackground(switchToChat(state.binding.chatId, action.worktreeId, action.sessionId, evt.messageId, expectedGeneration), "switch_chat");
+    return toast("loading", "正在切换会话…");
+  }
+
+  /** 第二层选择卡上的“新开终端”：开一个普通终端并自动切过去。 */
+  async function handleNewTerminal(evt: IncomingCardAction, action: Extract<CardAction, { action: "new_terminal" }>): Promise<CardResponse> {
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (!isCurrentPicker(evt.chatId)) return toast("warning", "卡片已过期，请重新打开");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，开不了终端");
+    const chatId = state.binding!.chatId;
+    const expectedGeneration = beginSwitch();
+    runBackground(
+      (async () => {
+        let ref: TerminalRef | null = null;
+        try {
+          ref = await orca.createTerminal(action.worktreeId);
+        } catch (err) {
+          logErr("createTerminal", err);
+        }
+        if (closed || generation !== expectedGeneration) return;
+        if (!ref) {
+          switching = false;
+          await safeSendText(chatId, "没能新开终端，请稍后再试。");
+          return;
+        }
+        await adoptCreatedTerminal(ref, null, evt.messageId, expectedGeneration);
+      })(),
+      "new_terminal",
+    );
+    return toast("loading", "正在新开终端…");
+  }
+
+  /** 第二层选择卡上的“启动 agent”：先把这张卡换成 agent CLI 的列表。 */
+  async function handleLaunchAgent(evt: IncomingCardAction, action: Extract<CardAction, { action: "launch_agent" }>): Promise<CardResponse> {
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (!isCurrentPicker(evt.chatId)) return toast("warning", "卡片已过期，请重新打开");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，启动不了 agent");
+    const chatId = state.binding!.chatId;
+    const expectedGeneration = generation;
+    const cardEpoch = nextCardEpoch();
+    runBackground(
+      (async () => {
+        let agents: Array<{ id: string; name: string }>;
+        try {
+          agents = await orca.listInstalledAgents();
+        } catch (err) {
+          logErr("listInstalledAgents", err);
+          await safeSendText(chatId, "读不到已安装的 agent CLI，请稍后再试。");
+          return;
+        }
+        const workspace = orca.listWorkspaces().find((w) => w.id === action.worktreeId);
+        if (closed || generation !== expectedGeneration) return;
+        if (!workspace) {
+          await safeSendText(chatId, "这个 workspace 已不可用，请重新打开选择卡。");
+          return;
+        }
+        try {
+          await paintSessionCard(cardEpoch, evt.messageId, cards.agentPicker({ workspace, agents, pickerRevision: action.pickerRevision }), expectedGeneration);
+        } catch (err) {
+          logErr(`updateCard ${short(evt.messageId)}`, err);
+          await safeSendText(chatId, "没能打开 agent 列表：卡片更新失败");
+        }
+      })(),
+      "launch_agent",
+    );
+    return toast("loading", "正在读取已安装的 agent…");
+  }
+
+  /** 在 agent CLI 列表上点了一个：先问用哪种形态，这张卡换成“终端 / Chat”。这时还没有启动任何东西。 */
+  async function handlePickAgentKind(evt: IncomingCardAction, action: Extract<CardAction, { action: "pick_agent_kind" }>): Promise<CardResponse> {
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (!isCurrentPicker(evt.chatId)) return toast("warning", "卡片已过期，请重新打开");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，启动不了 agent");
+    const chatId = state.binding!.chatId;
+    const expectedGeneration = generation;
+    const cardEpoch = nextCardEpoch();
+    runBackground(
+      (async () => {
+        const workspace = orca.listWorkspaces().find((w) => w.id === action.worktreeId);
+        if (closed || generation !== expectedGeneration) return;
+        if (!workspace) {
+          await safeSendText(chatId, "这个 workspace 已不可用，请重新打开选择卡。");
+          return;
+        }
+        try {
+          await paintSessionCard(cardEpoch, evt.messageId, cards.surfacePicker({ workspace, agent: action.agent, pickerRevision: action.pickerRevision }), expectedGeneration);
+        } catch (err) {
+          logErr(`updateCard ${short(evt.messageId)}`, err);
+          await safeSendText(chatId, "没能打开形态选择：卡片更新失败");
+        }
+      })(),
+      "pick_agent_kind",
+    );
+    return toast("loading", "正在打开…");
+  }
+
+  /**
+   * 形态卡上点了“终端”或“Chat”：启动它并自动切过去。
+   * Chat 开不出来（agent 不支持）时只提示选终端，不自动改开终端；形态卡留着，可以接着点“终端”。
+   */
+  async function handlePickSurface(evt: IncomingCardAction, action: Extract<CardAction, { action: "pick_surface" }>): Promise<CardResponse> {
+    if (switching) return toast("loading", "正在切换，请稍候");
+    if (!isCurrentPicker(evt.chatId)) return toast("warning", "卡片已过期，请重新打开");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，启动不了 agent");
+    const chatId = state.binding!.chatId;
+    const expectedGeneration = beginSwitch();
+    runBackground(
+      (async () => {
+        if (action.surface === "chat") {
+          let launched: Awaited<ReturnType<OrcaPort["launchChat"]>>;
+          try {
+            launched = await orca.launchChat(action.worktreeId, action.agent);
+          } catch (err) {
+            logErr("launchChat", err);
+            launched = { ok: false, reason: "failed", detail: "agent launch 没有返回" };
+          }
+          if (closed || generation !== expectedGeneration) return;
+          if (!launched.ok) {
+            switching = false;
+            await safeSendText(chatId, launched.reason === "unsupported"
+              ? "这个 agent 不支持 Chat，请选终端。"
+              : `没能把 ${action.agent} 开成 Chat（${detailLine(launched.detail)}），请稍后再试。`);
+            return;
+          }
+          await adoptLaunchedChat(launched.target, action.agent, evt.messageId, expectedGeneration);
+          return;
+        }
+        let ref: TerminalRef | null = null;
+        try {
+          ref = await orca.launchAgent(action.worktreeId, action.agent);
+        } catch (err) {
+          logErr("launchAgent", err);
+        }
+        if (closed || generation !== expectedGeneration) return;
+        if (!ref) {
+          switching = false;
+          await safeSendText(chatId, `没能启动 ${action.agent}，请稍后再试。`);
+          return;
+        }
+        await adoptCreatedTerminal(ref, action.agent, evt.messageId, expectedGeneration);
+      })(),
+      "pick_surface",
+    );
+    return toast("loading", `正在启动 ${action.agent}…`);
+  }
+
+  /**
+   * 未绑定终端短卡上的“切到这个终端”：终端还在就切过去，这张卡改成“当前终端”。
+   * 核对要走一次 CLI，可能比 3 秒的卡片回调还慢，所以放后台；回调立刻回“正在切换”，
+   * 结果让这张卡自己更新，或者发一条文字说明。
+   */
+  async function handleSwitchTerminal(evt: IncomingCardAction, action: Extract<CardAction, { action: "switch_terminal" }>): Promise<CardResponse> {
+    if (closed) return toast("error", "服务已关闭");
+    if (switching) return toast("loading", "正在切换，请稍候");
+    // 只能由绑定所在的那个聊天点：转发出去的短卡在群聊里被点，不能把绑定写进群聊。
+    if (state.binding === null || state.binding.chatId !== evt.chatId) return toast("error", "无操作权限");
+    if (!orca.isReady()) return toast("error", "Orca 未连接，无法核对终端");
+    const bound = state.binding.target;
+    // 已是当前终端（句柄也没换）才直接回绝；句柄换了要继续走，用新句柄刷新绑定。
+    if (bound?.kind === "terminal" && bound.paneKey === action.paneKey && bound.worktreeId === action.worktreeId && (rowOf(action.paneKey)?.handle ?? bound.handle) === bound.handle) {
+      return toast("info", "已是当前终端，无需切换");
     }
-    const lines = queue.map((q, i) => `${i + 1}. ${q.text.replace(/\s+/g, " ").slice(0, 80)}`).join("\n");
-    notice(ctx, chatId, `排队中 ${queue.length} 条（本轮结束后逐条发送）：\n${lines}\n\n用 /queue clear 清空。`);
+    const chatId = state.binding.chatId;
+    const expectedGeneration = beginSwitch();
+    runBackground(
+      (async () => {
+        let summary: TerminalSummary | null = null;
+        try {
+          summary = await orca.getTerminalFresh({ worktreeId: action.worktreeId, paneKey: action.paneKey, handle: "" });
+        } catch (err) {
+          logErr(`verify ${short(action.paneKey)}`, err);
+        }
+        if (closed || generation !== expectedGeneration) return;
+        if (!summary?.handle) {
+          switching = false;
+          await safeSendText(chatId, orca.isReady() ? "未切换：这个终端已经不在了。" : "未切换：Orca 未连接，保留原绑定。");
+          return;
+        }
+        adoptTerminal(chatId, { worktreeId: action.worktreeId, paneKey: summary.paneKey, handle: summary.handle }, summary, null);
+        await settleSwitch(evt.messageId, expectedGeneration, (scope) => cards.current({ terminal: summary, workspace: workspaceOf(scope) }));
+      })(),
+      "switch_terminal",
+    );
+    return toast("loading", "正在切换终端…");
   }
 
   /** /close：关闭当前绑定的终端或 Chat。关的是用户自己选的，不做二次确认。 */
-  async function handleClose(ctx: StepContext<EffectLabel>, chatId: string, target: Target | null): Promise<void> {
+  async function handleClose(chatId: string): Promise<void> {
+    const target = state.binding?.target;
     if (!target) {
-      notice(ctx, chatId, "当前未绑定终端，没有可关闭的终端。");
+      await safeSendText(chatId, "当前未绑定终端，没有可关闭的终端。");
       return;
     }
-    const opId = ctx.nextOpId();
-    // startClose 受理时已生成关闭效果（R1 的 effects 里带 opId 与标签），翻译层直接登记。
-    const accepted = startClose(state, { target, opId });
-    dispatchRuleEffects(ctx, accepted.effects);
-    if (!accepted.ok) return;
-    const ok = await ctx.save();
-    if (ok) markSaved(state); else markSaveRetry(state);
+    if (target.kind === "chat") {
+      await handleCloseChat(chatId, target);
+      return;
+    }
+    const ref: TerminalRef = { worktreeId: target.worktreeId, paneKey: target.paneKey, handle: target.handle };
+    if (switching) {
+      await safeSendText(chatId, "切换中，请稍后再关闭。");
+      return;
+    }
+    if (!orca.isReady()) {
+      await safeSendText(chatId, "Orca 未连接，关不了终端。");
+      return;
+    }
+    let result: Awaited<ReturnType<OrcaPort["closeTerminal"]>>;
+    try {
+      result = await orca.closeTerminal(ref.handle);
+    } catch (err) {
+      logErr("closeTerminal", err);
+      result = { ok: false, reason: "failed", detail: "terminal close 没有返回" };
+    }
+    if (result.ok) {
+      await closeBoundOrReport(chatId, target, "已关闭当前终端");
+      return;
+    }
+    if (result.reason === "not_found") {
+      await closeBoundOrReport(chatId, target, "要关闭的终端已经不存在");
+      return;
+    }
+    await safeSendText(chatId, result.reason === "still_running"
+      ? `关闭请求已经发出，但 Orca 报告进程仍在运行（${detailLine(result.detail)}）。绑定保留，可以稍后再发 /close。`
+      : `没能关闭这个终端（${detailLine(result.detail)}）。绑定保留。`);
   }
 
-  function handleNewWorkspace(ctx: StepContext<EffectLabel>, chatId: string, name: string): void {
+  /**
+   * /close 对 Chat：走 RPC。
+   * T0：对已关闭的会话再 send 会把它重新拉起来，所以关闭成功后先解绑（连同队列），之后不会再往它发任何东西。
+   */
+  async function handleCloseChat(chatId: string, target: Extract<Target, { kind: "chat" }>): Promise<void> {
+    if (switching) {
+      await safeSendText(chatId, "切换中，请稍后再关闭。");
+      return;
+    }
+    const availability = orca.chatAvailabilityCached();
+    if (availability !== "available") {
+      await safeSendText(chatId, `没能关闭这个 Chat：${CHAT_UNAVAILABLE_TEXT[availability]}。绑定保留。`);
+      return;
+    }
+    const key = targetKey(target);
+    // 有消息正在发送时不关：它可能落在关闭之后，把会话重新拉起来。关闭期间也占住发送位，队列不会出队。
+    if (sending.has(key)) {
+      await safeSendText(chatId, "这个 Chat 还有一条消息没发完，请稍后再发 /close。");
+      return;
+    }
+    sending.add(key);
+    try {
+      let result: ChatResult;
+      try {
+        result = await orca.closeChat(target.sessionId);
+      } catch (err) {
+        logErr("closeChat", err);
+        result = { ok: false, reason: "unknown", detail: "closeChat 没有返回" };
+      }
+      if (result.ok) {
+        await closeBoundOrReport(chatId, target, "已关闭当前 Chat");
+        return;
+      }
+      // 会话本来就不在了：和终端的 not_found 一样，按已关闭处理。
+      if (result.reason === "gone") {
+        await closeBoundOrReport(chatId, target, "要关闭的 Chat 已经不存在");
+        return;
+      }
+      if (result.reason === "incompatible" || result.reason === "not_connected") {
+        await safeSendText(chatId, `没能关闭这个 Chat：${CHAT_UNAVAILABLE_TEXT[result.reason === "incompatible" ? "incompatible" : "unreachable"]}。绑定保留。`);
+        return;
+      }
+      await safeSendText(chatId, `没能关闭这个 Chat（${detailLine(result.detail ?? result.reason)}）。绑定保留。`);
+    } finally {
+      sending.delete(key);
+    }
+  }
+
+  /**
+   * 关掉的那个目标就是当前绑定时走正常的解绑；关闭期间已经切到别的目标时只处理那个目标的队列、
+   * 报一句结果，不动现在这个绑定。
+   */
+  async function closeBoundOrReport(chatId: string, target: Target, cause: string): Promise<void> {
+    const bound = state.binding?.target;
+    if (bound && targetKey(bound) === targetKey(target)) {
+      await loseBinding(cause, target);
+      return;
+    }
+    await dropQueue(targetKey(target), target.kind === "terminal" ? "终端已关闭" : "Chat 已关闭");
+    await safeSendText(chatId, `${cause}；当前已绑定别的目标，没有改动它。`);
+  }
+
+  /** /new <名字>：在当前绑定终端所在 workspace 的项目下新建 workspace。 */
+  async function handleNewWorkspace(chatId: string, name: string): Promise<void> {
     const usage = "用法：/new <名字>（在当前绑定终端所在的项目下新建 workspace）";
-    const target = state.bound?.target ?? binding.target ?? null;
+    const target = state.binding?.target;
     if (!target) {
-      notice(ctx, chatId, `当前未绑定终端，不知道在哪个项目下新建。${usage}`);
+      await safeSendText(chatId, `当前未绑定终端，不知道在哪个项目下新建。${usage}`);
       return;
     }
     if (!name) {
-      notice(ctx, chatId, usage);
+      await safeSendText(chatId, usage);
       return;
     }
-    if (!state.connected) {
-      notice(ctx, chatId, "Orca 未连接，建不了 workspace。");
+    if (!orca.isReady()) {
+      await safeSendText(chatId, "Orca 未连接，建不了 workspace。");
       return;
     }
-    const repoId = workspaceOf(target)?.repoId;
+    const repoId = orca.listWorkspaces().find((w) => w.id === target.worktreeId)?.repoId;
     if (!repoId) {
-      notice(ctx, chatId, "找不到当前绑定终端所在的 workspace，没能新建。");
+      await safeSendText(chatId, "找不到当前绑定终端所在的 workspace，没能新建。");
       return;
     }
-    const opId = ctx.nextOpId();
-    opRecords.set(opId, { generation: state.generation, text: name });
-    ctx.effect({ opId, label: { kind: "query", purpose: "workspaceCreate" }, run: () => orca.createWorkspace(repoId, name) });
+    let result: Awaited<ReturnType<OrcaPort["createWorkspace"]>>;
+    try {
+      result = await orca.createWorkspace(repoId, name);
+    } catch (err) {
+      logErr("createWorkspace", err);
+      result = { ok: false, detail: "worktree create 没有返回" };
+    }
+    if (result.ok) {
+      await safeSendText(chatId, `已创建 workspace「${name}」。发 /sessions 刷新后就能选它。`);
+      return;
+    }
+    await safeSendText(chatId, result.detail.includes("Setup decision required")
+      ? "这个项目要求先决定是否运行 setup，命令行建不了。请到 Orca 桌面端创建这个 workspace。"
+      : `没能创建 workspace（${detailLine(result.detail)}）。`);
   }
 
-  // ---- 只读命令 ----
-
-  function sendHelpCard(ctx: StepContext<EffectLabel>, chatId: string, commands: boolean): void {
-    cardEffect(ctx, "navigation", () => feishu.sendCard(chatId, cards.help({ commands })));
-  }
-
-  function sendOverview(ctx: StepContext<EffectLabel>, chatId: string): void {
-    ctx.effect({ opId: ctx.nextOpId(), label: { kind: "query", purpose: "overview" }, run: () => orca.readStatus() });
-  }
-
-  function sendStatus(ctx: StepContext<EffectLabel>, chatId: string): void {
-    const bound = state.bound;
-    if (!bound) {
-      notice(ctx, chatId, state.switching !== null ? "切换中，请稍后查询状态。" : "当前未绑定终端，请先选择终端。");
-      return;
+  async function handlePickerRefresh(evt: IncomingCardAction, rev: number, page: number): Promise<CardResponse> {
+    if (switching) return toast("loading", "正在切换，请稍候");
+    const binding = state.binding;
+    if (!binding || binding.chatId !== evt.chatId) {
+      return toast("warning", "卡片已过期，请重新打开");
     }
-    if (!state.connected) {
-      notice(ctx, chatId, "Orca 未连接，无法读取当前终端状态。");
-      return;
-    }
-    if (bound.target.kind === "chat") {
-      const chat = chatSummaryOf(bound.target.sessionId);
-      if (!chat) {
-        notice(ctx, chatId, "这个 Chat 会话不在快照里（可能刚建还没用过，或被隐藏）。");
-        return;
-      }
-      cardEffect(ctx, "current", () => feishu.sendCard(chatId, cards.chatCurrent({
-        chat, workspace: workspaceOf(bound.target), availability: state.availability,
-      })));
-      return;
-    }
-    // 终端：读一次最新状态再画卡（句柄可能刷新）。轮询失败要区分出来（不能报成“终端不存在”）。
-    if (bound.target.kind !== "terminal") return;
-    const ref: TerminalRef = { worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: bound.target.handle };
-    const opId = ctx.nextOpId();
-    opRecords.set(opId, { generation: bound.generation, workspaceId: bound.target.worktreeId });
-    ctx.effect({
-      opId,
-      label: { kind: "query", purpose: "status" },
-      run: () => orca.getTerminalFresh(ref),
-    });
-  }
-
-  /** /history 与历史卡的“更早”：先校验位置，再读一页（效果），回执后发卡、记位置。 */
-  function sendHistory(ctx: StepContext<EffectLabel>, chatId: string, more: boolean, expectedMessageId: string | null): void {
-    const bound = state.bound;
-    if (!bound) {
-      notice(ctx, chatId, state.switching !== null ? "切换中，请稍后重新查询历史。" : "当前未绑定终端，请先选择终端。");
-      return;
-    }
-    if (expectedMessageId !== null && (!history || history.messageId !== expectedMessageId || history.chatId !== chatId)) {
-      notice(ctx, chatId, "历史卡片已过期，请重新发送 /history。");
-      return;
-    }
-    if (more && !history) {
-      notice(ctx, chatId, "尚无历史位置，请先发送 /history。");
-      return;
-    }
-    const isChat = bound.target.kind === "chat";
-    if (isChat) {
-      const position = more ? history!.chatPosition : null;
-      // 位置是 RPC 的 olderCursor：接口变得不可用后没有东西可以交给 CLI，位置不动，让用户重新 /history。
-      if (position?.source === "rpc" && state.availability !== "available") {
-        notice(ctx, chatId, "Chat 接口现在不可用，往前翻不了。请重新发送 /history，改用 CLI 读最近的历史。");
-        return;
-      }
-      if (position && (position.source === "rpc" ? position.olderCursor === null : position.end === 0)) {
-        notice(ctx, chatId, "没有更早的内容了。");
-        return;
-      }
-    } else if (more && !history!.position) {
-      notice(ctx, chatId, "这次 /history 显示的是终端画面，没有更早的内容。");
-      return;
-    }
-    if (!state.connected) {
-      notice(ctx, chatId, "Orca 未连接，历史未读取。");
-      return;
-    }
-    const rec: OpRecord = {
-      generation: state.generation,
-      history: {
-        chat: isChat,
-        position: !isChat && more ? history!.position : null,
-        chatPosition: isChat && more ? history!.chatPosition : null,
-      },
-    };
-    const opId = ctx.nextOpId();
-    opRecords.set(opId, rec);
-    if (bound.target.kind === "chat") {
-      const sessionId = bound.target.sessionId;
-      const position = more ? history!.chatPosition : null;
-      ctx.effect({ opId, label: { kind: "query", purpose: "chatHistory" }, run: () => readChatHistoryPage(orca, sessionId, position) });
-    } else {
-      const ref: TerminalRef = { worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: bound.target.handle };
-      ctx.effect({ opId, label: { kind: "query", purpose: "history" }, run: async () => {
-        const fresh = await orca.getTerminalFresh(ref).catch(() => null);
-        const terminal = fresh ?? rowOf(ref.paneKey);
-        if (!terminal) return null;
-        return readHistory(orca, terminal, more ? history!.position : null);
-      } });
-    }
-  }
-
-  // ---- 卡片动作 ----
-
-  function isCurrentPicker(messageId: string, revision: number, chatId: string): boolean {
-    return binding.pickerMessageId === messageId && binding.pickerRevision === revision && binding.chatId === chatId;
-  }
-
-  /**
-   * 受理一次切换（选择卡或短卡上的点击）。toast 在核对完成后给出（设计“卡片回调”）；
-   * 新的切换取代旧的（先点 B 再点 C），旧的核对结果回来只结清。
-   */
-  function beginSwitch(
-    ctx: StepContext<EffectLabel>,
-    input: { target: Target; respond: (r: CardResponse) => void; cardMessageId: string | null; probe: () => Promise<SwitchProbe>; picker: boolean },
-  ): void {
-    const opId = ctx.nextOpId();
-    const accepted = startSwitch(state, { target: input.target, opId });
-    if (!accepted.ok) {
-      // 目标刚被本进程关闭。
-      input.respond(toast("warning", "这个目标刚刚被关闭，请到 Orca 里重新打开后再选。"));
-      return;
-    }
-    const rec: OpRecord = {
-      respond: input.respond, target: input.target, cardMessageId: input.cardMessageId,
-      epoch: ++sessionCardEpoch, created: false,
-      ...(input.picker ? { pickerRev: binding.pickerRevision } : {}),
-    };
-    opRecords.set(opId, rec);
-    if (!claimSlot(state, targetKey(input.target), "read", opId)) {
-      // 这个目标的读槽被占（已有的读取在途）：不派发核对，撤回这次切换。
-      opRecords.delete(opId);
-      if (state.switching !== null && state.switching.opId === opId) state.switching = null;
-      input.respond(toast("info", "正在核对这个目标，请稍候再试。"));
-      return;
-    }
-    ctx.effect({ opId, label: { kind: "switch", target: input.target }, run: input.probe });
-  }
-
-  /** 终端核对（选择卡第二层、短卡）：缓存里没有句柄就先 terminal list，再 getTerminalFresh。 */
-  function probeTerminal(worktreeId: string, paneKey: string, cachedHandle: string | null): () => Promise<SwitchProbe> {
-    return async () => {
-      const connected = orca.isReady();
-      let ref: TerminalRef | null = cachedHandle ? { worktreeId, paneKey, handle: cachedHandle } : null;
-      if (!ref) {
-        try {
-          const listed = (await orca.listTerminals(worktreeId)).find((t) => t.paneKey === paneKey);
-          if (listed?.handle) ref = { worktreeId, paneKey, handle: listed.handle };
-        } catch {
-          // 列表读不到：按核对失败处理，保留原绑定。
-        }
-      }
-      if (!ref?.handle) {
-        return connected ? { ok: false, why: "terminal-gone" } : { ok: false, why: "not-connected" };
-      }
-      // 轮询失败要区分出来：短暂失败不能报成“终端不存在”，否则会误导并解绑。
-      let summary: TerminalSummary | null;
-      try {
-        summary = await orca.getTerminalFresh(ref);
-      } catch {
-        return { ok: false, why: "not-connected" };
-      }
-      if (!summary) return { ok: false, why: "terminal-gone" };
-      if (!summary.handle) return { ok: false, why: "terminal-starting" };
-      return { ok: true, terminal: summary };
-    };
-  }
-
-  /** Chat 核对：快照里有行就选中（不读 RPC）；没有且可用时读一次回合，读不到就找不到。 */
-  function probeChat(target: Extract<Target, { kind: "chat" }>): () => Promise<SwitchProbe> {
-    return async () => {
-      if (!orca.isReady()) return { ok: false, why: "not-connected" };
-      const summary = chatSummaryOf(target.sessionId);
-      if (summary) return { ok: true, chat: summary, view: null };
-      if (state.availability !== "available") return { ok: false, why: "chat-unavailable" };
-      try {
-        const view = await orca.readChatTurn(target.sessionId);
-        if (view === null) return { ok: false, why: "chat-gone" };
-        return { ok: true, chat: { sessionId: target.sessionId, worktreeId: target.worktreeId, agent: null, title: "Chat", state: view.working ? "working" : "done", stateStartedAt: null, lastAssistantMessage: null }, view };
-      } catch {
-        return { ok: false, why: "chat-gone" };
-      }
-    };
-  }
-
-  async function stepCard(event: Extract<SessionEvent, { type: "card" }>, ctx: StepContext<EffectLabel>): Promise<void> {
-    const { messageId, chatId, action, respond } = event;
-    // 卡片动作只接受来自已绑定私聊的 chatId（权限与来源校验在改动任何状态之前）。
-    // 尚无绑定（从未私聊过）时一律拒绝，不能把绑定写进点卡片的那个聊天。
-    if (binding.chatId === "" || binding.chatId !== chatId) {
-      respond(toast("error", "无操作权限"));
-      return;
-    }
-    switch (action.action) {
-      case "navigate": {
-        const card = navigationCards.get(messageId);
-        if (!card || card.generation !== state.generation || card.chatId !== chatId || state.switching !== null) {
-          respond(toast("warning", "卡片已过期，请重新打开 /help"));
-          return;
-        }
-        respond(toast("loading", "正在打开…"));
-        switch (action.destination) {
-          case "sessions": sendPickerCard(ctx, chatId, 0); return;
-          case "overview": sendOverview(ctx, chatId); return;
-          case "status": sendStatus(ctx, chatId); return;
-          case "history": void sendHistory(ctx, chatId, false, null); return;
-          case "help":
-          case "commands": sendHelpCard(ctx, chatId, action.destination === "commands"); return;
-        }
-        return;
-      }
-      case "history_page":
-        respond(toast("loading", "正在读取历史…"));
-        void sendHistory(ctx, chatId, !action.latest, messageId);
-        return;
-      case "select_workspace": {
-        if (!isCurrentPicker(messageId, action.pickerRevision, chatId)) {
-          respond(toast("warning", "卡片已过期，请重新打开"));
-          return;
-        }
-        respond(toast("loading", "正在打开…"));
-        openSessionPicker(ctx, chatId, action.workspaceId, messageId, action.pickerRevision);
-        return;
-      }
-      case "back_workspaces": {
-        if (!isCurrentPicker(messageId, action.pickerRevision, chatId)) {
-          respond(toast("warning", "卡片已过期，请重新打开"));
-          return;
-        }
-        respond(toast("loading", "正在返回…"));
-        sendPickerCard(ctx, chatId, 0);
-        return;
-      }
-      case "select_terminal": {
-        if (!isCurrentPicker(messageId, action.pickerRevision, chatId)) {
-          respond(toast("warning", "卡片已过期，请重新打开"));
-          return;
-        }
-        // 幂等：重复点击当前终端没有任何副作用。句柄换过了（终端重开）就继续走，去刷新句柄。
-        const bound = state.bound;
-        const knownHandle = rowOf(action.paneKey)?.handle ?? terminalRefs.get(action.paneKey)?.handle ?? null;
-        if (
-          bound?.target.kind === "terminal" &&
-          bound.target.paneKey === action.paneKey &&
-          bound.target.worktreeId === action.worktreeId &&
-          (knownHandle === null || knownHandle === bound.target.handle)
-        ) {
-          respond(toast("info", "已是当前终端，无需切换"));
-          return;
-        }
-        if (!state.connected) {
-          respond(toast("error", "Orca 未连接，无法核对终端"));
-          return;
-        }
-        beginSwitch(ctx, {
-          target: { kind: "terminal", worktreeId: action.worktreeId, paneKey: action.paneKey, handle: knownHandle ?? "" },
-          respond, cardMessageId: messageId, picker: true,
-          probe: probeTerminal(action.worktreeId, action.paneKey, knownHandle),
-        });
-        return;
-      }
-      case "select_chat": {
-        if (!isCurrentPicker(messageId, action.pickerRevision, chatId)) {
-          respond(toast("warning", "卡片已过期，请重新打开"));
-          return;
-        }
-        const bound = state.bound;
-        if (bound?.target.kind === "chat" && bound.target.sessionId === action.sessionId && bound.target.worktreeId === action.worktreeId) {
-          respond(toast("info", "已是当前会话，无需切换"));
-          return;
-        }
-        if (!state.connected) {
-          respond(toast("error", "Orca 未连接，无法核对会话"));
-          return;
-        }
-        beginSwitch(ctx, {
-          target: { kind: "chat", worktreeId: action.worktreeId, sessionId: action.sessionId },
-          respond, cardMessageId: messageId, picker: true,
-          probe: probeChat({ kind: "chat", worktreeId: action.worktreeId, sessionId: action.sessionId }),
-        });
-        return;
-      }
-      case "switch_terminal": {
-        // 只能由绑定所在的那个聊天点：转发出去的短卡在群聊里被点，不能把绑定写进群聊。
-        if (binding.chatId !== chatId) {
-          respond(toast("error", "无操作权限"));
-          return;
-        }
-        const bound = state.bound;
-        const knownHandle = rowOf(action.paneKey)?.handle ?? null;
-        if (bound?.target.kind === "terminal" && bound.target.paneKey === action.paneKey && bound.target.worktreeId === action.worktreeId && (knownHandle === null || knownHandle === bound.target.handle)) {
-          respond(toast("info", "已是当前终端，无需切换"));
-          return;
-        }
-        if (!state.connected) {
-          respond(toast("error", "Orca 未连接，无法核对终端"));
-          return;
-        }
-        beginSwitch(ctx, {
-          target: { kind: "terminal", worktreeId: action.worktreeId, paneKey: action.paneKey, handle: knownHandle ?? "" },
-          respond, cardMessageId: messageId, picker: false,
-          probe: probeTerminal(action.worktreeId, action.paneKey, knownHandle),
-        });
-        return;
-      }
-      case "switch_chat": {
-        if (binding.chatId !== chatId) {
-          respond(toast("error", "无操作权限"));
-          return;
-        }
-        const bound = state.bound;
-        if (bound?.target.kind === "chat" && bound.target.sessionId === action.sessionId && bound.target.worktreeId === action.worktreeId) {
-          respond(toast("info", "已是当前会话，无需切换"));
-          return;
-        }
-        if (!state.connected) {
-          respond(toast("error", "Orca 未连接，无法核对会话"));
-          return;
-        }
-        beginSwitch(ctx, {
-          target: { kind: "chat", worktreeId: action.worktreeId, sessionId: action.sessionId },
-          respond, cardMessageId: messageId, picker: false,
-          probe: probeChat({ kind: "chat", worktreeId: action.worktreeId, sessionId: action.sessionId }),
-        });
-        return;
-      }
-      case "new_terminal": {
-        if (state.switching !== null) {
-          respond(toast("loading", "正在切换，请稍候"));
-          return;
-        }
-        if (!isCurrentPicker(messageId, action.pickerRevision, chatId)) {
-          respond(toast("warning", "卡片已过期，请重新打开"));
-          return;
-        }
-        if (!state.connected) {
-          respond(toast("error", "Orca 未连接，开不了终端"));
-          return;
-        }
-        respond(toast("loading", "正在新开终端…"));
-        const target: Target = { kind: "terminal", worktreeId: action.worktreeId, paneKey: "", handle: "" };
-        const opId = ctx.nextOpId();
-        if (!startSwitch(state, { target, opId }).ok) {
-          notice(ctx, chatId, "未能启动或新开这个目标，保留原绑定。");
-          return;
-        }
-        opRecords.set(opId, { respond, target, cardMessageId: messageId, pickerRev: binding.pickerRevision, epoch: ++sessionCardEpoch, created: true });
-        ctx.effect({ opId, label: { kind: "adopt", surface: "terminal", agent: null }, run: () => orca.createTerminal(action.worktreeId) });
-        return;
-      }
-      case "pick_surface": {
-        if (state.switching !== null) {
-          respond(toast("loading", "正在切换，请稍候"));
-          return;
-        }
-        if (!isCurrentPicker(messageId, action.pickerRevision, chatId)) {
-          respond(toast("warning", "卡片已过期，请重新打开"));
-          return;
-        }
-        if (!state.connected) {
-          respond(toast("error", "Orca 未连接，启动不了 agent"));
-          return;
-        }
-        respond(toast("loading", `正在启动 ${action.agent}…`));
-        const target: Target = action.surface === "chat"
-          ? { kind: "chat", worktreeId: action.worktreeId, sessionId: "" }
-          : { kind: "terminal", worktreeId: action.worktreeId, paneKey: "", handle: "" };
-        const opId = ctx.nextOpId();
-        if (!startSwitch(state, { target, opId }).ok) {
-          notice(ctx, chatId, "未能启动或新开这个目标，保留原绑定。");
-          return;
-        }
-        opRecords.set(opId, { respond, target, cardMessageId: messageId, pickerRev: binding.pickerRevision, epoch: ++sessionCardEpoch, created: true, agent: action.agent });
-        if (action.surface === "chat") {
-          ctx.effect({ opId, label: { kind: "adopt", surface: "chat", agent: action.agent }, run: () => orca.launchChat(action.worktreeId, action.agent) });
-        } else {
-          ctx.effect({ opId, label: { kind: "adopt", surface: "terminal", agent: action.agent }, run: () => orca.launchAgent(action.worktreeId, action.agent) });
-        }
-        return;
-      }
-      case "launch_agent": {
-        if (state.switching !== null) {
-          respond(toast("loading", "正在切换，请稍候"));
-          return;
-        }
-        if (!isCurrentPicker(messageId, action.pickerRevision, chatId)) {
-          respond(toast("warning", "卡片已过期，请重新打开"));
-          return;
-        }
-        if (!state.connected) {
-          respond(toast("error", "Orca 未连接，启动不了 agent"));
-          return;
-        }
-        respond(toast("loading", "正在读取已安装的 agent…"));
-        const opId = ctx.nextOpId();
-        opRecords.set(opId, { workspaceId: action.worktreeId, cardMessageId: messageId, pickerRev: action.pickerRevision, generation: state.generation, epoch: ++sessionCardEpoch });
-        ctx.effect({ opId, label: { kind: "query", purpose: "installedAgents" }, run: () => orca.listInstalledAgents() });
-        return;
-      }
-      case "pick_agent_kind": {
-        if (state.switching !== null) {
-          respond(toast("loading", "正在切换，请稍候"));
-          return;
-        }
-        if (!isCurrentPicker(messageId, action.pickerRevision, chatId)) {
-          respond(toast("warning", "卡片已过期，请重新打开"));
-          return;
-        }
-        if (!state.connected) {
-          respond(toast("error", "Orca 未连接，启动不了 agent"));
-          return;
-        }
-        respond(toast("loading", "正在打开…"));
-        const workspace = orca.listWorkspaces().find((w) => w.id === action.worktreeId);
-        if (!workspace) {
-          notice(ctx, chatId, "这个 workspace 已不可用，请重新打开选择卡。");
-          return;
-        }
-        const epoch = ++sessionCardEpoch;
-        cardEffect(ctx, "current", () => feishu.updateCard(messageId, cards.surfacePicker({ workspace, agent: action.agent, pickerRevision: action.pickerRevision })), { epoch });
-        return;
-      }
-      case "refresh_agents":
-      case "page_agents": {
-        if (state.switching !== null) {
-          respond(toast("loading", "正在切换，请稍候"));
-          return;
-        }
-        if (!isCurrentPicker(messageId, action.pickerRevision, chatId)) {
-          respond(toast("warning", "卡片已过期，请重新打开"));
-          return;
-        }
-        respond(toast("loading", "正在刷新…"));
-        // 刷新留在用户当前那一层：在终端列表里点刷新不该被弹回 workspace 列表。
-        const openWorkspaceId = binding.pickerWorkspaceId;
-        const workspace = orca.isReady() && action.action === "refresh_agents" ? orca.listWorkspaces().find((w) => w.id === openWorkspaceId) ?? null : null;
-        if (workspace && action.action === "refresh_agents") {
-          openSessionPicker(ctx, chatId, workspace.id, messageId, action.pickerRevision);
-          return;
-        }
-        const page = action.action === "page_agents" ? action.page : 0;
-        const nextRev = binding.pickerRevision;
+    // 列表查询和卡片更新都是网络调用。卡片回调必须在 3 秒内返回，
+    // 所以这里只做同步校验，耗时工作放后台。
+    const chatId = binding.chatId;
+    const pickerRevision = binding.pickerRevision;
+    const currentPaneKey = binding.target?.kind === "terminal" ? binding.target.paneKey : null;
+    const currentChatSessionId = binding.target?.kind === "chat" ? binding.target.sessionId : null;
+    const expectedGeneration = generation;
+    const cardEpoch = nextCardEpoch();
+    runBackground(
+      (async () => {
         const connected = orca.isReady();
-        const card = cards.workspacePicker({
-          workspaces: connected ? orca.listWorkspaces() : [],
-          page,
-          pickerRevision: nextRev,
-          currentWorktreeId: binding.target?.worktreeId ?? null,
-          connected,
-          truncated: orca.truncated(),
-        });
-        cardEffect(ctx, "current", () => feishu.updateCard(messageId, card), { epoch: ++sessionCardEpoch });
-        return;
-      }
-      case "send_key": {
-        const bound = state.bound;
-        if (state.switching !== null) {
-          respond(toast("warning", "正在切换终端，请稍后再按"));
-          return;
-        }
-        if (!bound || bound.target.kind !== "terminal" || bound.target.paneKey !== action.paneKey || chatId !== state.chatId) {
-          respond(toast("info", "这个终端已不是当前绑定，未发送"));
-          return;
-        }
-        if (!state.connected) {
-          respond(toast("error", OUTCOME_TEXT.not_connected));
-          return;
-        }
-        // 点击时的提示与代次：取自快照里的当前行，与卡上记的 stateStartedAt 对得上才受理。
-        const row = rowOf(action.paneKey);
-        if (!row || !isPromptState(row.state) || row.stateStartedAt !== action.stateStartedAt) {
-          respond(toast("warning", "提示已变化，请看最新的卡"));
-          return;
-        }
-        const pending: PendingKey = {
-          key: action.key,
-          state: row.state ?? "waiting",
-          stateStartedAt: row.stateStartedAt,
-          generation: bound.generation,
-          reply: respond,
-          ref: { worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: bound.target.handle },
-        };
-        const ops = opsOf(state, action.paneKey);
-        ops.pendingKeys.push(pending);
-        // 点击时就把这张卡的按钮换一组 value（SDK 按 value 去重，不换的话同一个键只能按一次）。
-        const attention = bound.attention;
-        if (attention && !attention.expired) {
-          attention.seq += 1;
-          if (attention.messageId) {
-            cardEffect(ctx, "attention", () => feishu.updateCard(attention.messageId!, cards.attention({
-              terminal: attention.terminal, screen: attention.screen, expired: false, seq: attention.seq,
-            })));
-          }
-        }
-        return;
-      }
-      case "chat_option": {
-        const bound = state.bound;
-        if (!bound || bound.target.kind !== "chat" || chatId !== state.chatId) {
-          respond(toast("info", "这个会话已不是当前绑定"));
-          return;
-        }
-        // 这张卡属于哪个会话以登记为准：不是当前绑定的会话，它就已经作废。
-        let found: { card: RequestCard; optionId: string; questionId: string | null; label: string } | null = null;
-        for (const card of bound.requests.values()) {
-          if (card.sessionId !== bound.target.sessionId) continue;
-          const option = card.options.find((o) => o.token === action.t);
-          if (option) { found = { card, optionId: option.optionId, questionId: option.questionId, label: option.label }; break; }
-        }
-        if (!found || found.card.state !== "open") {
-          respond(toast("warning", "卡片已过期，请看最新的卡"));
-          return;
-        }
-        if (state.availability !== "available") {
-          respond(toast("error", `${CHAT_UNAVAILABLE_TEXT[state.availability]}。`));
-          return;
-        }
-        const opId = ctx.nextOpId();
-        if (!claimSlot(state, targetKey(bound.target), "write", opId)) {
-          respond(toast("error", "发送失败，请稍后重试"));
-          return;
-        }
-        const card = found.card;
-        const chatTarget = bound.target;
-        const optionId = found.optionId;
-        const questionId = found.questionId;
-        opRecords.set(opId, { respond, request: card, option: { optionId: found.optionId, label: found.label } });
-        ctx.effect({
-          opId,
-          label: { kind: "respond", generation: bound.generation, target: chatTarget, itemId: card.itemId },
-          run: () => (card.kind === "approval"
-            ? orca.respondApproval(chatTarget.sessionId, card.itemId, card.revision, optionId)
-            : orca.respondQuestion(chatTarget.sessionId, card.itemId, card.revision, questionId ?? "", optionId)),
-        });
-        return;
-      }
-      case "chat_cancel": {
-        const bound = state.bound;
-        if (!bound || bound.target.kind !== "chat" || chatId !== state.chatId) {
-          respond(toast("info", "这个会话已不是当前绑定"));
-          return;
-        }
-        const t = bound.turn;
-        if (!t || t.sealed || t.cancelToken !== action.t) {
-          respond(toast("info", "这一轮已经结束了"));
-          return;
-        }
-        if (state.availability !== "available") {
-          respond(toast("error", `${CHAT_UNAVAILABLE_TEXT[state.availability]}。`));
-          return;
-        }
-        const opId = ctx.nextOpId();
-        if (!claimSlot(state, targetKey(bound.target), "write", opId)) {
-          respond(toast("error", "取消失败，请稍后重试"));
-          return;
-        }
-        const chatTarget = bound.target;
-        const turnId = t.turnId ?? "";
-        opRecords.set(opId, { respond, cancelButton: true });
-        ctx.effect({
-          opId,
-          label: { kind: "cancel", generation: bound.generation, target: chatTarget, turnId },
-          run: () => orca.cancelChat(chatTarget.sessionId, turnId),
-        });
-        return;
-      }
-      case "shell_confirm":
-      case "shell_cancel": {
-        const pending = persisted.shellPending;
-        if (!pending || pending.id !== action.id) {
-          respond(toast("info", "这条确认已失效"));
-          return;
-        }
-        if (chatId !== pending.chatId) {
-          respond(toast("error", "无操作权限"));
-          return;
-        }
-        persisted.shellPending = null;
-        await ctx.save();
-        if (action.action === "shell_cancel") {
-          notice(ctx, pending.chatId, "已取消，未执行。");
-          respond(toast("success", "已取消"));
-          return;
-        }
-        respond(toast("loading", "正在执行…"));
-        startShellJob(ctx, pending.chatId, pending.command, pending.cwd);
-        return;
-      }
-    }
-  }
-
-  // ---- tick（轮询周期）----
-
-  /** 未绑定目标的快照变化：轮次结束或开始等人时发一张短卡，同一个状态变化只提醒一次。 */
-  function notifyUnboundChange(ctx: StepContext<EffectLabel>, change: StatusChange): boolean {
-    const kind = unboundNotice(change);
-    if (kind === null) return false;
-    const key = noticeKey(change, kind);
-    if (persisted.notified.some((n) => n.key === key)) return false;
-    persisted.notified.push({ key, at: now() });
-    trimInMemory();
-    const chatId = state.chatId;
-    const known = orca.listWorkspaces().find((w) => w.id === change.worktreeId);
-    const workspace = { id: change.worktreeId, name: known?.name ?? change.worktreeId };
-    const next = change.next!;
-    cardEffect(ctx, "event", () => feishu.sendCard(chatId, isTerminalSummary(next)
-      ? cards.terminalEvent({ workspace, terminal: next, ended: kind === "ended" })
-      : cards.chatEvent({ workspace, chat: next, ended: kind === "ended" })));
-    return true;
-  }
-
-  async function stepTick(event: Extract<SessionEvent, { type: "tick" }>, ctx: StepContext<EffectLabel>): Promise<void> {
-    dispatchRuleEffects(ctx, ruleOnTick(state, event.seq, event.availability));
-    // 处理 startup 之前只更新快照与可用性：第一个 tick 可能早于 startup 进入执行器（适配层
-    // start() 里就投了一次），这时不能出队、不能派发读取——磁盘上的绑定还没核对过。
-    if (!startupDone) return;
-    let notifiedChanged = false;
-    const boundKey = state.bound ? targetKey(state.bound.target) : null;
-    for (const change of event.changes) {
-      // “已关闭”的清除条件：快照差分里先消失过、再重新出现才算重新打开。
-      reopenOnSnapshot(state, change.key, change.previous, change.next);
-      if (state.bound && change.key === boundKey && state.bound.target.kind === "terminal") {
-        await applyTerminalChange(ctx, change);
-      } else if (state.bound && change.key === boundKey) {
-        // 绑定的 Chat 不看快照行：行消失既可能是隐藏，也可能是刚建还没用（T0）。
-      } else {
-        notifiedChanged = notifyUnboundChange(ctx, change) || notifiedChanged;
-      }
-    }
-    if (notifiedChanged) {
-      const ok = await ctx.save();
-      if (ok) markSaved(state); else markSaveRetry(state);
-    }
-    const bound = state.bound;
-    if (!bound) return;
-    if (bound.target.kind === "chat") {
-      // 每个成功周期读一次绑定的 Chat：可用且读槽空闲才登记（与启动核对共用读槽，不并行）。
-      const chatTarget = bound.target;
-      if (state.availability === "available" && opsOf(state, targetKey(chatTarget)).readSlot === null) {
-        const opId = ctx.nextOpId();
-        if (claimSlot(state, targetKey(chatTarget), "read", opId)) {
-          const sessionId = chatTarget.sessionId;
-          ctx.effect({
-            opId,
-            label: { kind: "readTurn", generation: bound.generation, target: chatTarget },
-            run: () => orca.readChatTurn(sessionId),
-          });
-        }
-      }
-      return;
-    }
-    // ---- 终端周期维护 ----
-    const termTarget = bound.target;
-    const key = termTarget.paneKey;
-    const row = rowOf(key);
-    // 启动核对的延续：一直没读到过状态就每周期重试（占读槽，与设计的重试等价）。
-    if (bound.view === "unknown" && opsOf(state, key).readSlot === null) {
-      const opId = ctx.nextOpId();
-      if (claimSlot(state, key, "read", opId)) {
-        const ref: TerminalRef = { worktreeId: termTarget.worktreeId, paneKey: termTarget.paneKey, handle: termTarget.handle };
-        ctx.effect({ opId, label: { kind: "startup", generation: bound.generation, target: termTarget }, run: () => orca.getTerminalFresh(ref) });
-      }
-    }
-    // done 之后还在等 lastAssistantMessage 回填：每个周期递减，归零走画面兜底。
-    if (bound.finalWait) {
-      const fw = bound.finalWait;
-      fw.remaining -= 1;
-      if (fw.remaining <= 0) {
-        bound.finalWait = null;
-        const rowNow = fw.row;
-        if (rowNow) {
-          const handle = rowNow.handle ?? termTarget.handle;
-          const op = ctx.nextOpId();
-          // 兜底画面绑定发起收尾时的那张回复卡：新回合可能已经开始，不能写错卡。
-          opRecords.set(op, { screenTurn: fw.turn, screenRow: fw.row });
-          ctx.effect({
-            opId: op,
-            label: { kind: "readScreen", generation: bound.generation, target: termTarget, purpose: "final" },
-            run: () => orca.readScreen(handle, SCREEN_LINES),
-          });
-        }
-      }
-    }
-    // 已发出、快照一直没观察到（紧跟上一轮的短回合 done→done）：按本轮结束收尾。
-    if (bound.sent !== null && row && row.state === "done") {
-      const baseline = bound.sent.baseline;
-      if (baseline.kind === "terminal" && row.stateStartedAt === baseline.stateStartedAt) {
-        bound.sent.polls += 1;
-        if (bound.sent.polls >= UNOBSERVED_POLLS) {
-          logInfo("live.turn.unobserved", { paneKey: idHint(key) });
-          const seen = baseline.lastMessage;
-          const answered = row.lastAssistantMessage && row.lastAssistantMessage !== seen ? row.lastAssistantMessage : null;
-          bound.sent = null;
-          // 与旧实现一致：观察到新正文就用它，否则直接走画面兜底（不再等回填周期）。
-          if (answered) finalizeTerminalTurn(ctx, row, bound.turn, { text: answered, incomplete: false });
-          else {
-            const handle = row.handle ?? termTarget.handle;
-            if (handle) {
-              const op = ctx.nextOpId();
-              opRecords.set(op, { screenTurn: bound.turn, screenRow: row });
-              ctx.effect({
-                opId: op,
-                label: { kind: "readScreen", generation: bound.generation, target: termTarget, purpose: "final" },
-                run: () => orca.readScreen(handle, SCREEN_LINES),
-              });
+        // 刷新留在用户当前那一层：在终端列表里点刷新不该被弹回 workspace 列表。
+        const openWorkspaceId = state.binding?.pickerWorkspaceId ?? null;
+        let open: { workspace: WorkspaceSummary; terminals: TerminalSummary[] } | null = null;
+        if (connected && openWorkspaceId) {
+          const workspace = orca.listWorkspaces().find((w) => w.id === openWorkspaceId);
+          if (workspace) {
+            try {
+              open = { workspace, terminals: await orca.listTerminals(openWorkspaceId) };
+            } catch (err) {
+              logErr("listTerminals", err);
             }
           }
         }
-      }
-    }
-    // 轮次进行中：工具变化不产生事件，每周期自己对比；working 时读一次画面。
-    const turn = bound.turn;
-    if (turn && !turn.sealed && row?.state === "working") {
-      const tool = row.tool;
-      const sameTool = (a: TerminalSummary["tool"], b: TerminalSummary["tool"] | undefined): boolean => {
-        if (!a || !b) return a === b;
-        return a.name === b.name && a.input === b.input;
-      };
-      if (!sameTool(tool, turn.view.tool)) {
-        offerReplyCard(ctx, turn, terminalProgressView(turn, row, turn.view.screen, now()));
-      }
-      const handle = termTarget.handle;
-      const op = ctx.nextOpId();
-      opRecords.set(op, { screenTurn: turn });
-      ctx.effect({
-        opId: op,
-        label: { kind: "readScreen", generation: bound.generation, target: termTarget, purpose: "reply" },
-        run: () => orca.readScreen(handle, SCREEN_LINES),
-      });
-    }
-  }
-
-  // ---- startup ----
-
-  async function stepStartup(ctx: StepContext<EffectLabel>): Promise<void> {
-    // startup 已处理：此后的 tick 可以出队与派发读取。
-    startupDone = true;
-    // 上次退出时可能已经发出的消息——只认本进程启动前落盘的那些（构造时快照）；
-    // 本进程已派发、仍在途的发送不能当成遗留清掉。不重发，告诉用户去核对，然后丢弃记录。
-    let clearedLeftover = false;
-    for (const [key, msg] of startupLeftovers) {
-      if (state.inFlight[key] !== msg) continue; // 已被结清，不是遗留。
-      notice(ctx, state.chatId, `上次退出时「${headLine(msg.text)}」可能已经发出，没有重发，请到对应的终端或 Orca 里核对。`);
-      delete state.inFlight[key];
-      clearedLeftover = true;
-    }
-    if (clearedLeftover) {
-      const ok = await ctx.save();
-      if (ok) markSaved(state); else markSaveRetry(state);
-    }
-    const bound = state.bound;
-    if (!bound) return;
-    // Orca 还没有一份成功的快照时无从核对（与旧实现一致）：等第一个成功周期，
-    // tick 里 view 仍是 unknown 就会重新核对。
-    if (!orca.isReady()) return;
-    if (bound.target.kind === "chat") {
-      // Chat：先探一次接口。可用就按 RPC 核对，记录不在才解绑；不可用保留绑定，提示只读。
-      const chatTarget = bound.target;
-      const opId = ctx.nextOpId();
-      if (!claimSlot(state, targetKey(chatTarget), "read", opId)) return;
-      ctx.effect({ opId, label: { kind: "probe", generation: bound.generation, target: chatTarget }, run: () => orca.chatAvailability() });
-      return;
-    }
-    // 终端：核对句柄与 agent 行（占读槽）。
-    const termTarget = bound.target;
-    const opId = ctx.nextOpId();
-    if (!claimSlot(state, termTarget.paneKey, "read", opId)) return;
-    const ref: TerminalRef = { worktreeId: termTarget.worktreeId, paneKey: termTarget.paneKey, handle: termTarget.handle };
-    ctx.effect({ opId, label: { kind: "startup", generation: bound.generation, target: termTarget }, run: () => orca.getTerminalFresh(ref) });
-  }
-
-  // ---- shell 轮询 ----
-
-  function stepShellPoll(ctx: StepContext<EffectLabel>): void {
-    for (const job of [...persisted.shellJobs]) {
-      if (job.endedAt !== null) continue;
-      // 同一任务的轮询不重叠：上一轮还没回来就不再发下一轮（结果卡也只发一次）。
-      if (shellPolling.has(job.id)) continue;
-      shellPolling.add(job.id);
-      const opId = ctx.nextOpId();
-      opRecords.set(opId, { job });
-      ctx.effect({ opId, label: { kind: "shell", phase: "poll", jobId: job.id }, run: () => deps.shell.poll(job) });
-    }
-  }
-
-  // ---- 步骤收尾：关键落盘重试、推进队列、按键 FIFO ----
-
-  async function stepTail(ctx: StepContext<EffectLabel>): Promise<void> {
-    if (state.pendingSaveRetry) {
-      const ok = await ctx.save();
-      if (ok) markSaved(state);
-    }
-    // startup 之前不出队：磁盘上的绑定还没核对过。
-    if (startupDone) await tryAdvance(ctx);
-    pumpPendingKey(ctx);
-  }
-
-  /** 绑定目标空闲且队列非空就推进一次：切走再切回、核对失败、队首被拒后队列靠它继续走。 */
-  async function tryAdvance(ctx: StepContext<EffectLabel>): Promise<void> {
-    const check = canAdvance(state);
-    if (!check.ok) return;
-    const bound = state.bound!;
-    const key = check.key;
-    const opId = ctx.nextOpId();
-    const claim = claimDequeue(state, key, opId);
-    if (!claim) return;
-    if (claim.inFlight) {
-      // Chat：已在在途记录里。写盘成功才派发发送——磁盘上的旧状态里它还在队首，若照发，重启后会再发一次。
-      const ok = await ctx.save();
-      if (!ok) {
-        dispatchRuleEffects(ctx, undoClaim(state, key, opId));
-        return;
-      }
-      markSentAtDispatch(state, key, opId, bound.generation, sendBaseline(bound));
-      if (bound.target.kind !== "chat") {
-        releaseSlot(state, key, "write", opId);
-        return;
-      }
-      const chatTarget = bound.target;
-      const text = claim.message.text;
-      ctx.effect({
-        opId,
-        label: { kind: "send", generation: bound.generation, target: chatTarget },
-        run: () => orca.sendChat(chatTarget.sessionId, text),
-      });
-      return;
-    }
-    // 终端：核对（从登记起占写槽，核对期间终端忙）；核对通过、写盘成功才设 sent 并派发 send。
-    if (bound.target.kind !== "terminal") return;
-    const ref: TerminalRef = { worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: bound.target.handle };
-    ctx.effect({
-      opId,
-      label: { kind: "verify", generation: bound.generation, target: bound.target, hand: null },
-      run: () => orca.getTerminalFresh(ref),
-    });
-  }
-
-  /** 写槽空闲时取一个按键去发（步骤末尾）。 */
-  function pumpPendingKey(ctx: StepContext<EffectLabel>): void {
-    const bound = state.bound;
-    if (!bound || bound.target.kind !== "terminal") return;
-    const key = bound.target.paneKey;
-    const ops = opsOf(state, key);
-    if (ops.pendingKeys.length === 0 || ops.writeSlot !== null) return;
-    const opId = ctx.nextOpId();
-    const taken = takePendingKey(state, key, opId);
-    if (!taken) return;
-    opRecords.set(opId, { pending: taken.pending, keyPhase: "refresh" });
-    dispatchRuleEffects(ctx, taken.effects);
-  }
-
-  // ---- 效果结果的结清 ----
-
-  async function stepEffectDone(event: EffectDone<EffectLabel>, ctx: StepContext<EffectLabel>): Promise<void> {
-    const { opId, label, outcome } = event;
-    const rec = opRecords.get(opId);
-    if (rec) opRecords.delete(opId);
-    const value = outcome.ok ? outcome.value : undefined;
-    switch (label.kind) {
-      case "notice":
-        break;
-      case "send":
-        await doneSend(ctx, opId, label, outcome, rec);
-        break;
-      case "verify":
-        await doneVerify(ctx, opId, label, outcome, rec);
-        break;
-      case "cancel":
-        await doneCancel(ctx, opId, label, outcome, rec);
-        break;
-      case "close":
-        await doneClose(ctx, opId, label, outcome, rec);
-        break;
-      case "readTurn":
-        await doneReadTurn(ctx, opId, label, outcome, rec);
-        break;
-      case "readRequests":
-        doneReadRequests(ctx, opId, label, outcome, rec);
-        break;
-      case "respond":
-        await doneRespond(ctx, opId, label, outcome, rec);
-        break;
-      case "keyCheck":
-        doneKeyCheck(ctx, opId, label, outcome, rec);
-        break;
-      case "readScreen":
-        doneReadScreen(ctx, opId, label, outcome, rec);
-        break;
-      case "switch":
-        await doneSwitch(ctx, opId, label, outcome.ok ? value : undefined, rec);
-        break;
-      case "startup":
-        await doneStartup(ctx, opId, label, outcome, rec);
-        break;
-      case "probe":
-        doneProbe(ctx, opId, label, outcome.ok ? value : undefined);
-        break;
-      case "adopt":
-        await doneAdopt(ctx, opId, label, outcome.ok ? value : undefined, rec);
-        break;
-      case "shell":
-        await doneShell(ctx, opId, label, outcome.ok ? value : undefined, rec);
-        break;
-      case "card":
-        await doneCard(ctx, opId, label, outcome, rec);
-        break;
-      case "query":
-        await doneQuery(ctx, opId, label, outcome, rec);
-        break;
-    }
-  }
-
-  /** 发送结果（Chat sendChat / 终端 send）：结清本操作不看标签；动视图只看当前绑定。 */
-  async function doneSend(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "send" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): Promise<void> {
-    const key = targetKey(label.target);
-    const result = outcome.ok && isSendResult(outcome.value) ? outcome.value : ({ ok: false, reason: "unknown" } as const);
-    const hadInFlight = state.inFlight[key] !== undefined;
-    const wasBound = state.bound;
-    const effects = settleSend(state, { key, opId, label, result });
-    if (rec?.messageId) {
-      recordDelivery(rec.messageId, result);
-      logInfo("session.forward.result", { messageId: rec.messageId, key: short(key), outcome: result.ok ? "accepted" : result.reason });
-    }
-    // settleSend 的 not_found（Chat gone）分支解绑了内存状态：同步到持久记录。
-    const bindingLost = wasBound && !state.bound;
-    if (bindingLost) syncBinding(null);
-    // 出队的发送改变了在途记录与队列（两者与持久状态共享引用），必须落盘；手发的 deliveries 也要落盘。
-    if (hadInFlight || bindingLost || rec?.messageId) {
-      const ok = await ctx.save();
-      if (ok) markSaved(state); else markSaveRetry(state);
-    }
-    dispatchRuleEffects(ctx, effects);
-  }
-
-  /** 终端核对（发送前的两步）：核对通过才派发 send；出队的要先写盘。 */
-  async function doneVerify(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "verify" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): Promise<void> {
-    const key = targetKey(label.target);
-    // 迟到的核对（核对期间切走/切换过 A→B→A）：绑定代次已变，不发送、不动当前绑定与队列，
-    // 只结清本操作。出队的消息仍在队首，等回到它时再走一遍。
-    const boundNow = state.bound;
-    const currentGen = boundNow !== null && boundNow.generation === label.generation && targetKey(boundNow.target) === key;
-    if (!currentGen) {
-      releaseSlot(state, key, "write", opId);
-      if (label.hand) notice(ctx, state.chatId, "切换中：此消息未发送，请切换后重发。");
-      return;
-    }
-    const error = !outcome.ok;
-    const row = error ? null : outcome.value === null || outcome.value === undefined ? null : asTerminalSummary(outcome.value);
-    const plan = planTerminalSend(state, { key, opId, label, row, error });
-    if (plan.kind !== "ready") {
-      dispatchRuleEffects(ctx, plan.effects);
-      if (!error && row === null && label.target.kind === "terminal") {
-        // 核对发现终端不在了：除报告外按“绑定丢失”处理——丢掉队列、解绑、回选择卡。
-        // expected 传标签里的目标：期间切到别的目标时不误伤那一个，本操作照常结清。
-        await loseBinding(ctx, "绑定的终端已不存在（Orca 可能重启过）", label.target);
-        return;
-      }
-      // 核对不过（这一轮又忙了、agent 退出、CLI 报错）：退避到下一个成功 tick 再试，
-      // 否则每个步骤末尾都会立即重试，核对效果无限循环（忙的情形 canAdvance 会挡住，这里统一退避最稳）。
-      const ops = opsOf(state, key);
-      if (ops.backoffSeq === null) ops.backoffSeq = state.tickSeq;
-      const ok = await ctx.save();
-      if (ok) markSaved(state); else markSaveRetry(state);
-      return;
-    }
-    // 句柄可能换了新的：只有标签代次仍是当前绑定（延时回来的核对不碰新绑定）才写回，
-    // 与在途写盘合并成一次。
-    const bound = state.bound;
-    const current = bound !== null && bound.generation === plan.generation && targetKey(bound.target) === key;
-    const handleChanged = current && bound!.target.kind === "terminal" && !!row?.handle && row.handle !== bound!.target.handle;
-    if (handleChanged && bound && bound.target.kind === "terminal") {
-      bound.target = { kind: "terminal", worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: row!.handle! };
-      syncBinding(bound.target);
-    }
-    if (plan.inFlight) {
-      // 出队：核对通过、消息已移进在途。写盘成功才设 sent 并派发。
-      const ok = await ctx.save();
-      if (!ok) {
-        dispatchRuleEffects(ctx, undoClaim(state, key, opId));
-        return;
-      }
-    } else if (handleChanged) {
-      const ok = await ctx.save();
-      if (ok) markSaved(state); else markSaveRetry(state);
-    }
-    // 普通 shell 终端（没有 agent 行）不设 sent：它没有回合可观察，设了会让第二条命令永远排队。
-    if (row !== null && row.agent !== null) markSentAtDispatch(state, key, opId, plan.generation, plan.baseline);
-    if (rec?.messageId) opRecords.set(opId, { messageId: rec.messageId });
-    ctx.effect({ opId, label: plan.effect.label, run: () => orca.send(plan.effect.ref, plan.effect.text) });
-  }
-
-  /** 打断（Chat cancelChat / 终端 Esc）与回复卡取消按钮共用的结清。 */
-  async function doneCancel(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "cancel" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): Promise<void> {
-    const key = targetKey(label.target);
-    // 回复卡“取消”按钮：结果只回 toast、不动打断等待。
-    if (rec?.cancelButton) {
-      releaseSlot(state, key, "write", opId);
-      const result = outcome.ok && isChatResult(outcome.value) ? outcome.value : ({ ok: false, reason: "unknown" } as const);
-      if (result.ok) {
-        if ("cancelled" in result && result.cancelled === false) rec.respond?.(toast("info", "这一轮已经结束了"));
-        else rec.respond?.(toast("success", "已取消这一轮"));
-      } else if (result.reason === "incompatible" || result.reason === "not_connected") {
-        rec.respond?.(toast("error", `${CHAT_UNAVAILABLE_TEXT[result.reason === "incompatible" ? "incompatible" : "unreachable"]}。`));
-      } else {
-        rec.respond?.(toast("error", "取消失败，请稍后重试"));
-      }
-      return;
-    }
-    const wasBound = state.bound;
-    const chat = label.target.kind === "chat";
-    const effects = chat
-      ? settleCancel(state, { key, opId, label, result: outcome.ok && isChatResult(outcome.value) ? outcome.value : { ok: false, reason: "unknown" } })
-      : settleEsc(state, { key, opId, label, result: outcome.ok && isSendResult(outcome.value) ? outcome.value : { ok: false, reason: "unknown" } });
-    if (wasBound && !state.bound) {
-      syncBinding(null);
-      const ok = await ctx.save();
-      if (ok) markSaved(state); else markSaveRetry(state);
-    }
-    dispatchRuleEffects(ctx, effects);
-  }
-
-  /** /close 的结果：丢弃或保留队列、解绑或报告，都必须落盘才算生效。 */
-  async function doneClose(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "close" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): Promise<void> {
-    const key = targetKey(label.target);
-    const raw = outcome.ok && typeof outcome.value === "object" && outcome.value !== null ? outcome.value as Record<string, unknown> : null;
-    let result: CloseOutcome;
-    if (raw === null) result = { ok: false, reason: "unknown" };
-    else if (raw.ok === true) result = { ok: true };
-    else {
-      const reason = typeof raw.reason === "string" ? raw.reason : "unknown";
-      const detail = typeof raw.detail === "string" ? raw.detail : undefined;
-      if (reason === "gone" || reason === "not_found" || reason === "not_connected" || reason === "incompatible" || reason === "still_running" || reason === "unknown") {
-        result = { ok: false, reason, detail };
-      } else result = { ok: false, reason: "failed", detail: detail ?? reason };
-    }
-    const wasBound = state.bound;
-    const settled = settleClose(state, { opId, label, result });
-    // settleClose 可能解绑：同步持久记录。
-    if (wasBound && !state.bound) syncBinding(null);
-    if (settled.mustPersist) {
-      const ok = await ctx.save();
-      if (ok) markSaved(state);
-      else markSaveRetry(state);
-    }
-    dispatchRuleEffects(ctx, settled.effects);
-  }
-
-  /** tick 的 Chat 回合读取：null 是会话不在（recordMissing），失败只计数。 */
-  async function doneReadTurn(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "readTurn" }>, outcome: { ok: boolean; value?: unknown; error?: unknown }, rec?: OpRecord): Promise<void> {
-    const key = targetKey(label.target);
-    releaseSlot(state, key, "read", opId);
-    const bound = state.bound;
-    if (!bound || bound.generation !== label.generation || targetKey(bound.target) !== key || bound.target.kind !== "chat") return;
-    const sessionId = bound.target.sessionId;
-    if (!outcome.ok) {
-      const error = outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error));
-      const code = error.message.split(":")[0]?.trim() || "unknown";
-      logError("live.chat.read.failed", error, { sessionId: idHint(sessionId) });
-      dispatchRuleEffects(ctx, noteReadFailure(state, code));
-      return;
-    }
-    if (outcome.value === null || outcome.value === undefined) {
-      logInfo("live.chat.gone", { sessionId: idHint(sessionId) });
-      await loseBinding(ctx, "这个 Chat 会话已不在");
-      return;
-    }
-    applyChatView(ctx, bound, outcome.value as ChatTurnView);
-  }
-
-  /** 待处理请求读取：对齐卡列表（新 item 发卡、revision 变化换卡、消失置为已在别处处理）。 */
-  function doneReadRequests(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "readRequests" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): void {
-    const key = targetKey(label.target);
-    releaseSlot(state, key, "read", opId);
-    const bound = state.bound;
-    if (!bound || bound.generation !== label.generation || targetKey(bound.target) !== key || bound.target.kind !== "chat") return;
-    if (!outcome.ok || !Array.isArray(outcome.value)) return;
-    reconcileChatRequests(ctx, bound, outcome.value as ChatRequest[]);
-  }
-
-  /** 审批/提问应答的结果：写卡 + toast；gone 走绑定丢失。 */
-  async function doneRespond(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "respond" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): Promise<void> {
-    const key = targetKey(label.target);
-    releaseSlot(state, key, "write", opId);
-    const respond = rec?.respond;
-    const card = rec?.request;
-    const result = outcome.ok && isChatResult(outcome.value) ? outcome.value : ({ ok: false, reason: "unknown" } as const);
-    if (!respond || !card) return;
-    const stillOpen = state.bound?.requests.get(card.itemId) === card;
-    if (result.ok) {
-      const note = respondNote(card, rec!.option!.optionId, rec!.option!.label);
-      card.state = "settled";
-      card.note = note;
-      if (card.messageId) cardEffect(ctx, "request", () => feishu.updateCard(card.messageId!, renderRequestCard(card, cards)));
-      respond(toast("success", note));
-      return;
-    }
-    if (result.reason === "resolved") {
-      card.state = "settled";
-      card.note = "这个请求已经处理过了。";
-      if (card.messageId) cardEffect(ctx, "request", () => feishu.updateCard(card.messageId!, renderRequestCard(card, cards)));
-      respond(toast("info", "这个请求已经处理过了"));
-      return;
-    }
-    if (result.reason === "stale") {
-      respond(toast("warning", "请求已更新，请看最新的卡"));
-      return;
-    }
-    if (result.reason === "gone") {
-      if (stillOpen) await loseBinding(ctx, "这个 Chat 会话已不在");
-      respond(toast("error", "这个 Chat 会话已不在"));
-      return;
-    }
-    if (result.reason === "incompatible" || result.reason === "not_connected") {
-      respond(toast("error", `${CHAT_UNAVAILABLE_TEXT[result.reason === "incompatible" ? "incompatible" : "unreachable"]}。`));
-      return;
-    }
-    respond(toast("error", "处理失败，请稍后重试"));
-  }
-
-  /** 终端按键的两步结清：刷新核对 → 比对一致才发键 → 发完读画面、释放写槽。 */
-  function doneKeyCheck(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "keyCheck" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): void {
-    const key = targetKey(label.target);
-    const pending = rec?.pending;
-    if (!pending) {
-      releaseSlot(state, key, "write", opId);
-      return;
-    }
-    if (rec?.keyPhase === "refresh") {
-      // 核对本身失败（getTerminalFresh 在轮询失败时抛错）：不能拿缓存行当“还在该提示”，
-      // 视同不可确认——不发键、作废剩余同提示的按键，按连通性给文案。
-      const row = outcome.ok && outcome.value !== null && outcome.value !== undefined ? asTerminalSummary(outcome.value) : null;
-      const check = checkPendingKey(state, { key, opId, pending, row });
-      if (check.action === "drop") {
-        const note = state.connected
-          ? toast("warning", "提示已变化，请看最新的卡")
-          : toast("error", OUTCOME_TEXT.not_connected);
-        pending.reply(note);
-        for (const p of check.dropped) p.reply(note);
-        dispatchRuleEffects(ctx, check.effects);
-        return;
-      }
-      // 发键沿用同一个操作 id：写槽从刷新起一直占着，到发键与读画面结束才释放。
-      opRecords.set(opId, { pending, keyPhase: "send" });
-      dispatchRuleEffects(ctx, check.effects);
-      return;
-    }
-    // 发键完成：回 toast，读一次画面把需要处理卡更新成新内容，读完释放写槽。
-    const result = outcome.ok && isSendResult(outcome.value) ? outcome.value : ({ ok: false, reason: "unknown" } as const);
-    if (result.ok) pending.reply(toast("success", "已发送"));
-    else if (result.reason === "unknown") pending.reply(toast("warning", "按键结果不确定，请看终端"));
-    else if (result.reason === "not_found") pending.reply(toast("error", "终端已不存在，按键未发送"));
-    else if (result.reason === "not_connected") pending.reply(toast("error", "Orca 未连接，按键未发送"));
-    else pending.reply(toast("warning", "Orca 拒绝了这次按键"));
-    const readOpId = ctx.nextOpId();
-    opRecords.set(readOpId, { releaseWrite: opId });
-    ctx.effect({
-      opId: readOpId,
-      label: { kind: "readScreen", generation: pending.generation, target: { kind: "terminal", worktreeId: pending.ref.worktreeId, paneKey: pending.ref.paneKey, handle: pending.ref.handle }, purpose: "attention" },
-      run: () => orca.readScreen(pending.ref.handle, SCREEN_LINES),
-    });
-  }
-
-  /** 读画面（reply 进展 / final 收尾兜底 / attention 需要处理卡）。 */
-  function doneReadScreen(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "readScreen" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): void {
-    const bound = state.bound;
-    if (!bound || bound.generation !== label.generation || targetKey(bound.target) !== keyOfLabel(label)) {
-      // 发键之后的读画面结束要释放写槽（即使绑定已切走：槽按操作 id 释放）。
-      if (rec?.releaseWrite) releaseSlot(state, keyOfLabel(label), "write", rec.releaseWrite);
-      return;
-    }
-    const screen = outcome.ok && Array.isArray(outcome.value) ? outcome.value as string[] : [];
-    const screenTurn = rec?.screenTurn;
-    if (label.purpose === "final") {
-      // 兜底画面绑定的是发起收尾时的那张回复卡（screenTurn）；结果回来时新回合可能已经开始，
-      // 也只写旧卡，不动新回合。screenTurn === null 表示收尾时没有卡，按无卡收尾处理。
-      if (screenTurn === undefined) return;
-      const row = rec?.screenRow ?? (bound.view !== "unknown" && bound.view.kind === "terminal" ? bound.view.row : null);
-      if (row) finalizeTerminalTurn(ctx, row, screenTurn, { text: screen.join("\n"), incomplete: true });
-      return;
-    }
-    if (label.purpose === "reply") {
-      const turn = bound.turn;
-      if (!turn || turn.sealed || screenTurn === undefined || screenTurn !== turn) return;
-      const same = turn.view.screen !== null && turn.view.screen.length === screen.length && turn.view.screen.every((line, i) => line === screen[i]);
-      if (same) return;
-      offerReplyCard(ctx, turn, { ...turn.view, screen, updatedAt: now() });
-      return;
-    }
-    // attention：更新需要处理卡的内容与序号；发键流程的读画面在这里收尾（释放写槽取下一个键）。
-    const attention = bound.attention;
-    if (attention && !attention.expired) {
-      attention.screen = screen;
-      attention.seq += 1;
-      const card = cards.attention({ terminal: attention.terminal, screen, expired: false, seq: attention.seq });
-      if (attention.messageId) cardEffect(ctx, "attention", () => feishu.updateCard(attention.messageId!, card), { attention });
-      else cardEffect(ctx, "attention", () => feishu.sendCard(state.chatId, card), { attention });
-    }
-    if (rec?.releaseWrite) releaseSlot(state, keyOfLabel(label), "write", rec.releaseWrite);
-  }
-
-  function keyOfLabel(label: EffectLabel): string {
-    return "target" in label ? targetKey(label.target) : "";
-  }
-
-  /** 切换核对的结果：采纳（递增代次、旧卡过期）或失败；点的那张卡就地改成当前目标。 */
-  async function doneSwitch(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "switch" }>, value: unknown, rec?: OpRecord): Promise<void> {
-    releaseSlot(state, targetKey(label.target), "read", opId);
-    const probe = (typeof value === "object" && value !== null ? value : {}) as SwitchProbe;
-    const target = rec?.target ?? label.target;
-    const result: SwitchCheckResult = {
-      ok: probe.ok === true,
-      view: probe.terminal ? { kind: "terminal", row: probe.terminal } : probe.view ? { kind: "chat", chat: probe.view } : null,
-      why: probe.why,
-    };
-    // 核对到的句柄就是新绑定的句柄。
-    const adoptTarget: Target = probe.ok && probe.terminal && target.kind === "terminal"
-      ? { kind: "terminal", worktreeId: target.worktreeId, paneKey: target.paneKey, handle: probe.terminal.handle ?? target.handle }
-      : target;
-    const adoption = settleSwitchCheck(state, { opId, target: adoptTarget, result });
-    if (adoption.kind === "stale") {
-      rec?.respond?.(toast("info", "正在切换，请稍候"));
-      return;
-    }
-    if (adoption.kind === "failed") {
-      // 失败说明走 toast（现有实现是发文字；此处一并交代，不再另发消息）。
-      const text = "effects" in adoption ? adoption.effects.map((e) => e.kind === "sendText" ? e.text : "").join("") : "";
-      rec?.respond?.(toast("error", text || "未切换，保留原绑定。"));
-      return;
-    }
-    // 采纳：落盘、把点的那张卡改成“当前目标”、回 toast。
-    // 只有从选择卡点过来的才动 picker 字段（短卡的就地更新不动 pickerMessageId/revision）。
-    if (rec?.pickerRev !== undefined) syncBinding(adoptTarget, { messageId: rec.cardMessageId ?? null, revision: rec.pickerRev + 1 });
-    else syncBinding(adoptTarget);
-    reopenTarget(state, targetKey(adoptTarget));
-    const ok = await ctx.save();
-    if (ok) markSaved(state); else markSaveRetry(state);
-    dispatchRuleEffects(ctx, adoption.effects);
-    const bound = state.bound!;
-    // 切换核对带回了终端行：装上视图并开始跟进（working 开卡、提示开需要处理卡）。
-    if (probe.terminal && bound.target.kind === "terminal") await adoptTerminalView(ctx, bound, probe.terminal);
-    if (rec?.cardMessageId && rec.epoch !== undefined && rec.epoch === sessionCardEpoch) {
-      const card = probe.terminal && bound.target.kind === "terminal"
-        ? cards.current({ terminal: probe.terminal, workspace: workspaceOf(bound.target) })
-        : cards.chatCurrent({
-          chat: probe.chat ?? {
-            sessionId: bound.target.kind === "chat" ? bound.target.sessionId : "",
-            worktreeId: bound.target.worktreeId, agent: null, title: "Chat",
-            state: "done", stateStartedAt: null, lastAssistantMessage: null,
-          },
-          workspace: workspaceOf(bound.target), availability: state.availability,
-        });
-      cardEffect(ctx, "current", () => feishu.updateCard(rec.cardMessageId!, card));
-    }
-    rec?.respond?.(toast("success", "已切换"));
-    // 采纳后的第一个周期自己读回合；不等下一个 tick 也可以先把队列推进（stepTail 会做）。
-    if (bound.target.kind === "chat" && state.availability === "available" && opsOf(state, targetKey(bound.target)).readSlot === null) {
-      const readOpId = ctx.nextOpId();
-      if (claimSlot(state, targetKey(bound.target), "read", readOpId)) {
-        const sessionId = bound.target.sessionId;
-        ctx.effect({
-          opId: readOpId,
-          label: { kind: "readTurn", generation: bound.generation, target: bound.target },
-          run: () => orca.readChatTurn(sessionId),
-        });
-      }
-    }
-  }
-
-  /** 启动核对（Chat 读回合 / 终端核句柄）：核对完成装基线；记录不在就解绑。 */
-  async function doneStartup(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "startup" }>, outcome: { ok: boolean; value?: unknown; error?: unknown }, rec?: OpRecord): Promise<void> {
-    releaseSlot(state, targetKey(label.target), "read", opId);
-    const bound = state.bound;
-    // 目标或绑定代次对不上（结果迟到、已切到别的目标）：只结清本操作。
-    if (!bound || bound.generation !== label.generation || targetKey(bound.target) !== targetKey(label.target)) return;
-    if (!outcome.ok) {
-      // 核对失败：不能当成不在（也不能当成在）；下个 tick 会重试（view 仍是 unknown，按忙处理）。
-      return;
-    }
-    if (bound.target.kind === "chat") {
-      if (outcome.value === null || outcome.value === undefined) {
-        await loseBinding(ctx, "上次绑定的 Chat 会话已不在");
-        return;
-      }
-      applyChatView(ctx, bound, outcome.value as ChatTurnView);
-      return;
-    }
-    const row = outcome.value === null || outcome.value === undefined ? null : asTerminalSummary(outcome.value);
-    if (!row) {
-      await loseBinding(ctx, "上次绑定的终端已不在（Orca 可能重启过）");
-      return;
-    }
-    await adoptTerminalView(ctx, bound, row);
-    if (bound.target.kind === "terminal" && row.handle && row.handle !== bound.target.handle) {
-      bound.target = { kind: "terminal", worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: row.handle };
-      syncBinding(bound.target);
-      const ok = await ctx.save();
-      if (ok) markSaved(state); else markSaveRetry(state);
-    }
-  }
-
-  /**
-   * 采纳一个终端为当前绑定前：它若已经没有 agent 行（agent 退出、只剩 shell），它上面
-   * “给 agent 的”排队消息不能当命令写进 shell。丢弃这些、落盘并逐条列出；普通 shell 上
-   * 合法排进来的命令（forAgent 明确为 false）留着照常出队。在途记录属于正在进行的发送，
-   * 只由那次发送的结果结清，这里不动它（否则发送随后成功、用户按“没有发出”重发会执行两次）。
-   *
-   * 走到这里的原因：本进程停机/切走期间 agent 退出，首份快照就是基线，没有“agent 消失”
-   * 事件可清队列；上一轮又放开了“普通 shell 照常出队”。之后在这个 shell 上新排的消息
-   * 按普通 shell 的出队规则正常发送（不再经过这里）。
-   */
-  async function dropMessagesForExitedAgent(ctx: StepContext<EffectLabel>, bound: NonNullable<SessionState["bound"]>): Promise<void> {
-    const key = targetKey(bound.target);
-    const queued = state.queue[key] ?? [];
-    const dropped = queued.filter(isForAgent);
-    if (dropped.length === 0) return;
-    const kept = queued.filter((m) => !isForAgent(m));
-    if (kept.length > 0) state.queue[key] = kept; else delete state.queue[key];
-    const ops = state.ops.get(key);
-    if (ops) ops.retryNoticedFor = null;
-    const ok = await ctx.save();
-    if (ok) markSaved(state); else markSaveRetry(state);
-    notice(ctx, state.chatId, `终端里的 agent 已退出，这些排队消息没有发出：${dropped.map((m) => headLine(m.text)).join("｜")}`);
-  }
-
-  /**
-   * 终端视图装上（启动核对、切换采纳）：绑定到一个还在轮次里的终端时开始跟进——
-   * working 开回复卡、waiting/blocked 开需要处理卡；done 只装视图（等变化事件）。
-   */
-  async function adoptTerminalView(ctx: StepContext<EffectLabel>, bound: NonNullable<SessionState["bound"]>, row: TerminalSummary): Promise<void> {
-    if (row.agent === null) await dropMessagesForExitedAgent(ctx, bound);
-    bound.view = { kind: "terminal", row };
-    if (row.lastAssistantMessage) bound.lastMessage = row.lastAssistantMessage;
-    if (row.state === "working") {
-      startTerminalTurn(ctx, row);
-      return;
-    }
-    if (isPromptState(row.state)) {
-      bound.attention = newAttention(row);
-      const handle = row.handle ?? (bound.target.kind === "terminal" ? bound.target.handle : "");
-      ctx.effect({
-        opId: ctx.nextOpId(),
-        label: { kind: "readScreen", generation: bound.generation, target: bound.target, purpose: "attention" },
-        run: () => orca.readScreen(handle, SCREEN_LINES),
-      });
-    }
-  }
-
-  /** 启动时的可用性探测：可用就接着核对回合；不可用保留绑定、提示只读。 */
-  function doneProbe(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "probe" }>, value: unknown): void {
-    releaseSlot(state, targetKey(label.target), "read", opId);
-    const bound = state.bound;
-    if (!bound || bound.generation !== label.generation || targetKey(bound.target) !== targetKey(label.target) || bound.target.kind !== "chat") return;
-    const availability = value === "available" || value === "unreachable" || value === "incompatible" ? value : "unreachable";
-    // 探测结果就是当前的 Chat 可用性：后续判忙、拒发都用它（不必等下一个 tick）。
-    // 连通性（state.connected）只由 tick 结果决定，探测不动它。
-    state.availability = availability;
-    if (availability !== "available") {
-      notice(ctx, state.chatId, `上次绑定的 Chat 现在只读：${CHAT_UNAVAILABLE_TEXT[availability]}。仍可以选中它、看 /history；发消息、审批、取消、关闭现在都用不了。`);
-      return;
-    }
-    const opId2 = ctx.nextOpId();
-    if (!claimSlot(state, targetKey(bound.target), "read", opId2)) return;
-    const sessionId = bound.target.sessionId;
-    ctx.effect({ opId: opId2, label: { kind: "startup", generation: bound.generation, target: bound.target }, run: () => orca.readChatTurn(sessionId) });
-  }
-
-  /** 启动/新开/launch 的结果：拿到 ref（或 Chat 的 target）后再核对一次、采纳。 */
-  async function doneAdopt(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "adopt" }>, value: unknown, rec?: OpRecord): Promise<void> {
-    const created = rec?.created === true;
-    const failSwitch = (): void => {
-      // 受理时的 loading toast 已经回了（或被 channel 竞速丢弃）：失败走文字说明。
-      if (state.switching !== null && state.switching.opId === opId) state.switching = null;
-    };
-    if (label.surface === "chat") {
-      const launched = (typeof value === "object" && value !== null ? value : null) as { ok?: boolean; reason?: string; detail?: string; target?: { sessionId: string } } | null;
-      if (!launched?.ok || !launched.target?.sessionId) {
-        if (launched?.reason === "unsupported") {
-          notice(ctx, state.chatId, "这个 agent 不支持 Chat，请选终端。");
-        } else {
-          notice(ctx, state.chatId, `没能把 ${label.agent ?? "agent"} 开成 Chat（${detailLine(launched?.detail ?? "agent launch 没有返回")}），请稍后再试。`);
-        }
-        failSwitch();
-        return;
-      }
-      // Chat 开出来了：空 Chat 在发出第一条消息之前不进快照（T0），直接按返回的 sessionId 采纳。
-      const sessionId = launched.target.sessionId;
-      const target: Target = { kind: "chat", worktreeId: (rec?.target as { worktreeId: string } | undefined)?.worktreeId ?? "", sessionId };
-      if (rec) rec.target = target;
-      await settleAndAdopt(ctx, opId, target, null, rec, null);
-      return;
-    }
-    // 终端：拿到 ref 后再核对一次快照（agent 行可能还没报到）。
-    const ref = (typeof value === "object" && value !== null && "paneKey" in value ? value : null) as TerminalRef | null;
-    if (!ref) {
-      notice(ctx, state.chatId, label.agent === null ? "没能新开终端，请稍后再试。" : `没能启动 ${label.agent}，请稍后再试。`);
-      failSwitch();
-      return;
-    }
-    const target: Target = { kind: "terminal", worktreeId: ref.worktreeId, paneKey: ref.paneKey, handle: ref.handle };
-    if (rec) {
-      rec.target = target;
-      opRecords.set(opId, rec);
-    }
-    if (!claimSlot(state, targetKey(target), "read", opId)) {
-      notice(ctx, state.chatId, "未能启动或新开这个目标，保留原绑定。");
-      failSwitch();
-      return;
-    }
-    ctx.effect({
-      opId,
-      label: { kind: "switch", target },
-      run: async () => {
-        const summary = await orca.getTerminalFresh(ref).catch(() => null);
-        if (summary?.handle) return { ok: true, terminal: summary };
-        if (created) {
-          // 新开的终端：agent 行要等它自己报到；核对不到不算失败，按“启动中”采纳。
-          return {
-            ok: true,
-            terminal: { paneKey: ref.paneKey, handle: ref.handle, title: label.agent ?? "shell", agent: label.agent, state: null, stateStartedAt: null, sessionId: null, lastAssistantMessage: null, tool: null },
-          };
-        }
-        return { ok: false, why: summary ? "terminal-starting" : "terminal-gone" };
-      },
-    });
-  }
-
-  /** Chat 采纳（launchChat 路径）：settleSwitchCheck + 落盘 + 就地改卡。 */
-  async function settleAndAdopt(ctx: StepContext<EffectLabel>, opId: OpId, target: Target, view: ChatTurnView | null, rec: OpRecord | undefined, probeChat: ChatSummary | null): Promise<void> {
-    const adoption = settleSwitchCheck(state, { opId, target, result: { ok: true, view: view ? { kind: "chat", chat: view } : null } });
-    if (adoption.kind === "stale") {
-      rec?.respond?.(toast("info", "正在切换，请稍候"));
-      return;
-    }
-    if (adoption.kind === "failed") return;
-    if (rec?.pickerRev !== undefined) syncBinding(target, { messageId: rec.cardMessageId ?? null, revision: rec.pickerRev + 1 });
-    else syncBinding(target);
-    reopenTarget(state, targetKey(target));
-    const ok = await ctx.save();
-    if (ok) markSaved(state); else markSaveRetry(state);
-    dispatchRuleEffects(ctx, adoption.effects);
-    const bound = state.bound!;
-    if (rec?.cardMessageId && rec.epoch !== undefined && rec.epoch === sessionCardEpoch) {
-      const chat: ChatSummary = probeChat ?? chatSummaryOf(target.kind === "chat" ? target.sessionId : "") ?? {
-        sessionId: target.kind === "chat" ? target.sessionId : "",
-        worktreeId: target.worktreeId, agent: rec.agent ?? null, title: rec.agent ?? "Chat",
-        state: "done", stateStartedAt: null, lastAssistantMessage: null,
-      };
-      cardEffect(ctx, "current", () => feishu.updateCard(rec.cardMessageId!, cards.chatCurrent({ chat, workspace: workspaceOf(bound.target), availability: state.availability })));
-    }
-    rec?.respond?.(toast("success", "已切换"));
-    // 空 Chat 不在快照里，读回合也无从读起（发出第一条消息后才会进快照）：采纳后不读。
-  }
-
-  /** shell 效果的结清：启动入表、轮询到结束就补发结果、kill 前的死活确认。 */
-  async function doneShell(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "shell" }>, value: unknown, rec?: OpRecord): Promise<void> {
-    if (label.phase === "start") {
-      if (typeof value !== "object" || value === null) {
-        notice(ctx, state.chatId, "命令未能启动。");
-        return;
-      }
-      const job = value as ShellJob;
-      logInfo("shell.started", { id: job.id, cwd: job.cwd, pid: job.pid });
-      persisted.shellJobs.push(job);
-      if (persisted.shellJobs.length > SHELL_JOB_LIMIT) {
-        // 只丢已经结束的记录。丢掉还在跑的，就等于永远收不到它的结果，也丢掉了它的 pid。
-        const over = persisted.shellJobs.length - SHELL_JOB_LIMIT;
-        const doomed = new Set(persisted.shellJobs.filter((j) => j.endedAt !== null).slice(0, over).map((j) => j.id));
-        persisted.shellJobs = persisted.shellJobs.filter((j) => !doomed.has(j.id));
-      }
-      await ctx.save().then((ok) => { if (ok) markSaved(state); else markSaveRetry(state); });
-      notice(ctx, state.chatId, `已启动 #${job.id}\n${job.command}\n工作目录：${job.cwd}\n结束时把结果发到这里；/shell log ${job.id} 看当前输出。`);
-      ensureShellPoller();
-      // 立刻看一次：大部分命令一秒内就结束了，没必要等一个轮询周期才回结果。
-      executor.post({ type: "shellPoll" });
-      return;
-    }
-    if (label.phase === "poll") {
-      shellPolling.delete(label.jobId);
-      if (rec?.killConfirm) {
-        // kill 前的死活确认：已经结束就不再开枪，没结束才发信号。
-        const settled = typeof value === "object" && value !== null ? value as ShellJob : rec.job!;
-        if (settled.endedAt !== null) {
-          const index = persisted.shellJobs.findIndex((j) => j.id === settled.id);
-          if (index >= 0) persisted.shellJobs[index] = settled;
-          notice(ctx, state.chatId, `#${settled.id} 已经结束了。`);
-          return;
-        }
-        const job = rec.job!;
-        ctx.effect({ opId: ctx.nextOpId(), label: { kind: "shell", phase: "kill", jobId: job.id }, run: () => deps.shell.kill(job) });
-        notice(ctx, state.chatId, `已向 #${job.id} 发送终止信号。`);
-        return;
-      }
-      if (typeof value !== "object" || value === null || rec?.job === undefined) return;
-      const next = value as ShellJob;
-      const index = persisted.shellJobs.findIndex((j) => j.id === next.id);
-      if (index < 0) return;
-      // “已通知”以落盘记录为准（按 id 判重）：kill 的死活确认与定时轮询会重叠，
-      // 两个结果都带回同一个已结束的任务时，只允许发一次结果卡。
-      const prev = persisted.shellJobs[index];
-      const alreadyNotified = prev?.notified === true || next.notified === true;
-      const changed = next.endedAt !== rec.job.endedAt || next.exitCode !== rec.job.exitCode;
-      persisted.shellJobs[index] = { ...next, notified: alreadyNotified };
-      if (!changed) return;
-      {
-        const ok = await ctx.save();
-        if (ok) markSaved(state); else markSaveRetry(state);
-      }
-      if (next.endedAt !== null && !alreadyNotified) {
-        persisted.shellJobs[index] = { ...next, notified: true };
-        {
-          const ok = await ctx.save();
-          if (ok) markSaved(state); else markSaveRetry(state);
-        }
-        const notifiedJob = persisted.shellJobs[index] ?? { ...next, notified: true };
-        const opId2 = ctx.nextOpId();
-        opRecords.set(opId2, { job: notifiedJob });
-        ctx.effect({ opId: opId2, label: { kind: "shell", phase: "tail", jobId: next.id }, run: () => deps.shell.readTail(notifiedJob, SHELL_LOG_TAIL) });
-      }
-      if (!persisted.shellJobs.some((j) => j.endedAt === null)) stopShellPoller();
-      return;
-    }
-    if (label.phase === "tail") {
-      const job = rec?.job;
-      if (!job) return;
-      // 结果卡是效果，不在步骤里直接发（步骤只登记效果）。
-      ctx.effect({ opId: ctx.nextOpId(), label: { kind: "card", purpose: "event" }, run: () => reportShellJob(job, typeof value === "string" ? value : "") });
-      return;
-    }
-    // kill 之后投一次轮询，尽快把终态带回来。
-    if (label.phase === "kill") {
-      executor.post({ type: "shellPoll" });
-      return;
-    }
-  }
-
-  /** 发卡/写卡的回执：按 purpose 把 messageId 记到对应位置；失败按 purpose 处置。 */
-  async function doneCard(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "card" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): Promise<void> {
-    const messageId = typeof outcome.value === "string" ? outcome.value : null;
-    if (label.purpose === "reply") {
-      // 回复卡写协调器：清在途、记时间；积压的新帧等 cardDue。
-      if (writer.writing) {
-        writer.writing = false;
-        writer.lastWriteAt = now();
-        if (writer.pending.size > 0) scheduleCardDue();
-      }
-    }
-    if (!outcome.ok) {
-      // 危险命令的确认卡没发出去：清掉暂存的命令（不能留着一个用户看不到的确认）。
-      if (rec?.shellConfirm !== undefined) {
-        if (persisted.shellPending?.id === rec.shellConfirm) {
-          persisted.shellPending = null;
-          const ok = await ctx.save();
-          if (ok) markSaved(state); else markSaveRetry(state);
-        }
-        notice(ctx, state.chatId, "确认卡发送失败，命令未执行。");
-        return;
-      }
-      // 真正的拒绝：建卡失败后这张回复卡不再写；收尾卡的正文并进提醒。
-      if (rec?.turn && !rec.turn.messageId) rec.turn.creationFailed = true;
-      if (rec?.finalize) {
-        const { reminder, view, chatId } = rec.finalize;
-        notice(ctx, chatId, view.text ? `${reminder}\n${view.text}` : reminder);
-      } else {
-        logErr(`card ${label.purpose}`, new Error("card write failed"));
-      }
-      return;
-    }
-    switch (label.purpose) {
-      case "picker": {
-        if (messageId === null) return;
-        binding.pickerMessageId = messageId;
-        persisted.binding = { ...binding };
-        const ok = await ctx.save();
-        if (ok) markSaved(state); else markSaveRetry(state);
-        rememberNavigation(messageId, state.chatId);
-        return;
-      }
-      case "pickerLevel": {
-        binding.pickerWorkspaceId = rec?.workspaceId ?? null;
-        persisted.binding = { ...binding };
-        const ok = await ctx.save();
-        if (ok) markSaved(state); else markSaveRetry(state);
-        return;
-      }
-      case "navigation": {
-        if (messageId === null) return;
-        rememberNavigation(messageId, state.chatId);
-        return;
-      }
-      case "history": {
-        if (messageId === null || !rec?.history) return;
-        if (history) navigationCards.delete(history.messageId);
-        history = {
-          position: rec.history.chat ? null : rec.history.position,
-          chatPosition: rec.history.chat ? rec.history.chatPosition ?? null : null,
-          messageId,
-          chatId: state.chatId,
-        };
-        rememberNavigation(messageId, state.chatId);
-        return;
-      }
-      case "reply": {
-        const turn = rec?.turn;
-        if (turn) {
-          if (messageId !== null && !turn.messageId) turn.messageId = messageId;
-          else if (messageId === null && !turn.messageId && !turn.creationFailed) {
-            // 建卡超时（写卡链兜底放行）：不知道建没建成，下个节流间隔用最新内容重试。
-            queuePending(turn, turn.view);
+        if (closed || generation !== expectedGeneration) return;
+        try {
+          if (open) {
+            const openWorktreeId = open.workspace.id;
+            terminalRefs = new Map(open.terminals.flatMap((t) => (t.handle ? [[t.paneKey, { worktreeId: openWorktreeId, paneKey: t.paneKey, handle: t.handle }] as const] : [])));
+            await paintSessionCard(cardEpoch, evt.messageId, cards.sessionPicker({
+              workspace: open.workspace, terminals: open.terminals, chats: open.workspace.chats,
+              pickerRevision, currentPaneKey, currentChatSessionId, connected, truncated: orca.truncated(),
+            }), expectedGeneration);
+          } else {
+            await paintSessionCard(cardEpoch, evt.messageId, cards.workspacePicker({
+              workspaces: connected ? orca.listWorkspaces() : [],
+              page,
+              pickerRevision,
+              currentWorktreeId: state.binding?.target?.worktreeId ?? null,
+              connected,
+              truncated: orca.truncated(),
+            }), expectedGeneration);
           }
-        } else if (rec?.finalize) {
-          const { reminder, chatId } = rec.finalize;
-          notice(ctx, chatId, reminder);
+        } catch (err) {
+          logErr(`updateCard ${short(evt.messageId)}`, err);
+          await safeSendText(chatId, "刷新失败：卡片更新失败");
         }
-        return;
+      })(),
+      "refresh_picker",
+    );
+    return toast("loading", "正在刷新…");
+  }
+
+  /** 需要处理卡上的按键。发键之前重新核对终端，旧卡上的按键不能落到新的提示或 shell 里。 */
+  async function sendKey(evt: IncomingCardAction, action: Extract<CardAction, { action: "send_key" }>): Promise<CardResponse> {
+    const binding = state.binding;
+    if (binding?.target?.kind !== "terminal" || binding.target.paneKey !== action.paneKey || evt.chatId !== binding.chatId) {
+      return toast("info", "这个终端已不是当前绑定，未发送");
+    }
+    if (closed || switching) return toast("warning", "正在切换终端，请稍后再按");
+    if (!orca.isReady()) return toast("error", OUTCOME_TEXT.not_connected);
+    const paneKey = action.paneKey;
+    // 串行：连着按两次，第二个键要等第一个键发出去再核对，顺序也不能乱。
+    const response = keyWrite.then(async (): Promise<CardResponse> => {
+      // 排队等待期间绑定可能已经切走、进程可能已经关闭：真正写键之前再确认一次。
+      const current = state.binding;
+      if (closed || switching) return toast("warning", "正在切换终端，请稍后再按");
+      if (current?.target?.kind !== "terminal" || current.target.paneKey !== paneKey || current.chatId !== evt.chatId) {
+        return toast("info", "这个终端已不是当前绑定，未发送");
       }
-      case "request": {
-        const card = rec?.request;
-        if (card && messageId !== null) {
-          card.messageId = messageId;
-          // 发卡期间这张卡被作废/处理了：刚发出去的卡立刻写成对应状态。
-          if (card.state !== "open") {
-            cardEffect(ctx, "request", () => feishu.updateCard(card.messageId!, renderRequestCard(card, cards)));
-          }
+      const scope: BindingScope = { generation, target: current.target, chatId: current.chatId };
+      let fresh: TerminalSummary | null;
+      try {
+        fresh = await verifyBound(scope);
+      } catch (err) {
+        logErr("verify before key", err);
+        return toast("error", "终端状态核对失败，按键未发送，请再按一次");
+      }
+      if (!orca.isReady()) return toast("error", "Orca 未连接，按键未发送");
+      // 核对之后绑定可能已经切走、进程可能已经关闭：写键之前再确认一次（连续按键的第二下最可能撞上）。
+      const latest = state.binding;
+      if (closed || switching) return toast("warning", "正在切换终端，请稍后再按");
+      if (latest?.target?.kind !== "terminal" || latest.target.paneKey !== paneKey || latest.chatId !== evt.chatId) {
+        return toast("info", "这个终端已不是当前绑定，未发送");
+      }
+      if (!fresh || !isPromptState(fresh.state) || fresh.stateStartedAt !== action.stateStartedAt) {
+        return toast("warning", "提示已变化，请看最新的卡");
+      }
+      // 同一个 paneKey 换了新句柄时用最新的那个。
+      let result: SendResult;
+      try {
+        const { worktreeId, paneKey: latestPane, handle } = latest.target;
+        result = await orca.sendKey({ worktreeId, paneKey: latestPane, handle }, action.key);
+      } catch (err) {
+        logErr("sendKey", err);
+        result = { ok: false, reason: "unknown" };
+      }
+      if (result.ok) return toast("success", "已发送");
+      if (result.reason === "unknown") return toast("warning", "按键结果不确定，请看终端");
+      if (result.reason === "not_found") return toast("error", "终端已不存在，按键未发送");
+      if (result.reason === "not_connected") return toast("error", "Orca 未连接，按键未发送");
+      return toast("warning", "Orca 拒绝了这次按键");
+    });
+    keyWrite = response.then(() => undefined, () => undefined);
+    return response;
+  }
+
+  async function handleCardAction(evt: IncomingCardAction): Promise<CardResponse> {
+    if (closed) return toast("error", "服务已关闭");
+    const action = evt.action;
+    switch (action.action) {
+      case "navigate": {
+        runBackground(navigate(evt.chatId, action.destination), "navigate");
+        return toast("loading", "正在打开…");
+      }
+      case "history_page":
+        runBackground(sendHistory(evt.chatId, !action.latest), "history_page");
+        return toast("loading", "正在读取历史…");
+      case "select_workspace": {
+        const binding = state.binding;
+        if (!binding || binding.chatId !== evt.chatId) {
+          return toast("warning", "卡片已过期，请重新打开");
         }
-        return;
+        runBackground(sendSessionPicker(evt.chatId, action.workspaceId, evt.messageId, action.pickerRevision), "select_workspace");
+        return toast("loading", "正在打开…");
       }
-      case "attention": {
-        // 用发起时那张卡（可能已被过期、bound.attention 已清）：拿到 messageId 后补写。
-        const attention = rec?.attention;
-        if (attention && messageId !== null && attention.messageId === null) {
-          attention.messageId = messageId;
-          if (attention.expired) {
-            cardEffect(ctx, "attention", () => feishu.updateCard(attention.messageId!, cards.attention({
-              terminal: attention.terminal, screen: attention.screen, expired: true, seq: attention.seq,
-            })));
-          }
+      case "back_workspaces": {
+        const binding = state.binding;
+        if (!binding || binding.chatId !== evt.chatId) {
+          return toast("warning", "卡片已过期，请重新打开");
         }
-        return;
+        runBackground(sendPicker(evt.chatId), "back_workspaces");
+        return toast("loading", "正在返回…");
       }
-      default:
-        return;
+      case "select_terminal":
+        return handleSelect(evt, action);
+      case "select_chat":
+        return handleSelectChat(evt, action);
+      case "switch_chat":
+        return handleSwitchChat(evt, action);
+      case "new_terminal":
+        return handleNewTerminal(evt, action);
+      case "launch_agent":
+        return handleLaunchAgent(evt, action);
+      case "pick_agent_kind":
+        return handlePickAgentKind(evt, action);
+      case "pick_surface":
+        return handlePickSurface(evt, action);
+      case "switch_terminal":
+        return handleSwitchTerminal(evt, action);
+      case "chat_option": {
+        const scope = currentScope();
+        if (!scope || scope.target.kind !== "chat" || scope.chatId !== evt.chatId) return toast("info", "这个会话已不是当前绑定");
+        return liveReplies.respondChatRequest(scope, action.t);
+      }
+      case "chat_cancel": {
+        const scope = currentScope();
+        if (!scope || scope.target.kind !== "chat" || scope.chatId !== evt.chatId) return toast("info", "这个会话已不是当前绑定");
+        return liveReplies.respondChatCancel(scope, action.t);
+      }
+      case "send_key": {
+        // 一收到点击就给这张卡的按钮换 value：SDK 按 value 去重，不换的话同一个键只能按一次。
+        const scope = currentScope();
+        if (scope?.target.kind === "terminal" && scope.target.paneKey === action.paneKey) liveReplies.rotateKeys(scope);
+        const response = await sendKey(evt, action);
+        if (response.toast.type === "success") {
+          // 发完键重读画面，把卡片更新成新的 seq 和新画面；这要读一次终端、写一次飞书，
+          // 可能超过 3 秒，channel 的 2.5 秒竞速到点就先回 loading，写卡在后台完成。
+          const after = currentScope();
+          if (after?.target.kind === "terminal" && after.target.paneKey === action.paneKey) await liveReplies.refreshAttention(after);
+        }
+        return response;
+      }
+      case "shell_confirm":
+        return handleShellConfirm(evt, action.id, true);
+      case "shell_cancel":
+        return handleShellConfirm(evt, action.id, false);
+      case "refresh_agents":
+        return handlePickerRefresh(evt, action.pickerRevision, 0);
+      case "page_agents":
+        return handlePickerRefresh(evt, action.pickerRevision, action.page);
     }
   }
 
-  /** 只读查询的结清：按 purpose 组装卡片或文字。 */
-  async function doneQuery(ctx: StepContext<EffectLabel>, opId: OpId, label: Extract<EffectLabel, { kind: "query" }>, outcome: { ok: boolean; value?: unknown }, rec?: OpRecord): Promise<void> {
-    if (!outcome.ok) {
-      handleQueryFailure(ctx, label.purpose, rec);
-      return;
-    }
-    const value = outcome.value;
-    switch (label.purpose) {
-      case "listTerminals": {
-        if (!Array.isArray(value) || rec?.cardMessageId === undefined) return;
-        // 这张卡已被更新的点击取代（epoch 变了）：旧结果不得覆盖新卡。
-        if (rec.epoch === undefined || rec.epoch !== sessionCardEpoch) return;
-        const workspaceId = rec.workspaceId!;
-        const workspace = orca.listWorkspaces().find((w) => w.id === workspaceId) ?? null;
-        if (!workspace || rec.generation !== state.generation) return;
-        const terminals = value as TerminalSummary[];
-        terminalRefs = new Map(terminals.flatMap((t) => (t.handle ? [[t.paneKey, { worktreeId: workspaceId, paneKey: t.paneKey, handle: t.handle }] as const] : [])));
-        const card = cards.sessionPicker({
-          workspace,
-          terminals,
-          chats: workspace.chats,
-          pickerRevision: rec.pickerRev ?? binding.pickerRevision,
-          currentPaneKey: state.bound?.target.kind === "terminal" ? state.bound.target.paneKey : binding.target?.kind === "terminal" ? binding.target.paneKey : null,
-          currentChatSessionId: state.bound?.target.kind === "chat" ? state.bound.target.sessionId : binding.target?.kind === "chat" ? binding.target.sessionId : null,
-          connected: true,
-          truncated: orca.truncated(),
-        });
-        cardEffect(ctx, "pickerLevel", () => feishu.updateCard(rec.cardMessageId!, card), { workspaceId, epoch: rec.epoch });
-        return;
-      }
-      case "installedAgents": {
-        if (!Array.isArray(value) || rec?.cardMessageId === undefined) return;
-        if (rec.epoch === undefined || rec.epoch !== sessionCardEpoch) return;
-        const workspace = orca.listWorkspaces().find((w) => w.id === rec.workspaceId) ?? null;
-        if (!workspace || rec.generation !== state.generation) return;
-        const card = cards.agentPicker({ workspace, agents: value as Array<{ id: string; name: string }>, pickerRevision: rec.pickerRev ?? binding.pickerRevision });
-        cardEffect(ctx, "current", () => feishu.updateCard(rec.cardMessageId!, card), { epoch: rec.epoch });
-        return;
-      }
-      case "overview": {
-        if (typeof value !== "object" || value === null) return;
-        const bound = binding.target ?? null;
-        cardEffect(ctx, "navigation", () => feishu.sendCard(state.chatId, cards.overview({
-          workspaces: orca.listWorkspaces(),
-          currentPaneKey: bound?.kind === "terminal" ? bound.paneKey : null,
-          currentChatSessionId: bound?.kind === "chat" ? bound.sessionId : null,
-          boundWorktreeId: bound?.worktreeId ?? null,
-          boundChatId: state.chatId,
-          chatAvailability: state.availability,
-          status: value as import("./contracts.js").StatusSnapshot,
-        })));
-        return;
-      }
-      case "status": {
-        const terminal = asTerminalSummary(value);
-        if (!terminal) {
-          notice(ctx, state.chatId, "当前终端不可用（不存在或已关闭），请重新选择终端。");
-          return;
-        }
-        const bound = state.bound;
-        if (!bound || bound.target.kind !== "terminal") return;
-        // 只在代次与目标都未变时才写回句柄：迟到的 /status（期间切过）不得改当前绑定。
-        const sameGen = rec?.generation === state.generation;
-        if (sameGen && terminal.handle && terminal.handle !== bound.target.handle) {
-          bound.target = { kind: "terminal", worktreeId: bound.target.worktreeId, paneKey: bound.target.paneKey, handle: terminal.handle };
-          syncBinding(bound.target);
-          const ok = await ctx.save();
-          if (ok) markSaved(state); else markSaveRetry(state);
-        }
-        const workspace = orca.listWorkspaces().find((w) => w.id === (rec?.workspaceId ?? bound.target.worktreeId)) ?? null;
-        cardEffect(ctx, "current", () => feishu.sendCard(state.chatId, cards.current({ terminal, workspace })));
-        return;
-      }
-      case "history": {
-        if (value === null || typeof value !== "object" || rec?.history === undefined) {
-          notice(ctx, state.chatId, "历史读取或发送失败，位置未推进，请稍后重试。");
-          return;
-        }
-        const page = value as import("./history.js").HistoryPage;
-        const bound = state.bound;
-        if (!bound || bound.target.kind !== "terminal" || rec.generation !== state.generation) return;
-        const terminal = bound.view !== "unknown" && bound.view.kind === "terminal" ? bound.view.row : rowOf(bound.target.paneKey);
-        if (!terminal) return;
-        cardEffect(ctx, "history", () => feishu.sendCard(state.chatId, cards.history({
-          terminal, workspace: workspaceOf(bound.target), messages: page.messages, hasOlder: page.hasOlder, screen: page.screen,
-        })), { history: { chat: false, position: page.position, chatPosition: null } });
-        return;
-      }
-      case "chatHistory": {
-        if (value === null || typeof value !== "object" || rec?.history === undefined) {
-          notice(ctx, state.chatId, "历史读取或发送失败，位置未推进，请稍后重试。");
-          return;
-        }
-        const page = value as import("./history.js").ChatHistoryPage;
-        const bound = state.bound;
-        if (!bound || bound.target.kind !== "chat" || rec.generation !== state.generation) return;
-        const chat = chatSummaryOf(bound.target.sessionId) ?? { sessionId: bound.target.sessionId, worktreeId: bound.target.worktreeId, agent: null, title: "Chat", state: "done", stateStartedAt: null, lastAssistantMessage: null };
-        cardEffect(ctx, "history", () => feishu.sendCard(state.chatId, cards.chatHistory({
-          chat, workspace: workspaceOf(bound.target), messages: page.messages, hasOlder: page.hasOlder, via: page.position.source,
-        })), { history: { chat: true, position: null, chatPosition: page.position } });
-        return;
-      }
-      case "workspaceCreate": {
-        const result = (typeof value === "object" && value !== null ? value : null) as { ok?: boolean; worktreeId?: string; detail?: string } | null;
-        if (result?.ok) {
-          notice(ctx, state.chatId, `已创建 workspace「${rec?.text ?? ""}」。发 /sessions 刷新后就能选它。`);
-          return;
-        }
-        const detail = result?.detail ?? "worktree create 没有返回";
-        notice(ctx, state.chatId, detail.includes("Setup decision required")
-          ? "这个项目要求先决定是否运行 setup，命令行建不了。请到 Orca 桌面端创建这个 workspace。"
-          : `没能创建 workspace（${detailLine(detail)}）。`);
-        return;
-      }
-      default:
-        return;
-    }
-  }
-
-  function handleQueryFailure(ctx: StepContext<EffectLabel>, purpose: string, rec?: OpRecord): void {
-    logInfo("session.query.failed", { purpose, errorType: "effect" });
-    if (purpose === "history" || purpose === "chatHistory") {
-      notice(ctx, state.chatId, "历史读取或发送失败，位置未推进，请稍后重试。");
-      return;
-    }
-    if (purpose === "overview") {
-      notice(ctx, state.chatId, "状态读取失败，请稍后重试。");
-      return;
-    }
-    if (purpose === "listTerminals") {
-      notice(ctx, state.chatId, "终端列表读取失败，请稍后刷新。");
-      return;
-    }
-    if (purpose === "installedAgents") {
-      notice(ctx, state.chatId, "读不到已安装的 agent CLI，请稍后再试。");
-      return;
-    }
-    if (purpose === "status") {
-      notice(ctx, state.chatId, "Orca 未连接，无法读取当前终端状态。");
-      return;
-    }
-    if (purpose === "workspaceCreate") {
-      notice(ctx, state.chatId, "没能创建 workspace（worktree create 没有返回）。");
-    }
-  }
-
-  // ---- 执行器与对外入口 ----
-
-  async function runStep(event: SessionEvent | EffectDone<EffectLabel>, ctx: StepContext<EffectLabel>): Promise<void> {
+  async function markNotified(key: string): Promise<boolean> {
+    if (closed) return false;
+    if (state.notified.some((n) => n.key === key)) return false;
+    state.notified.push({ key, at: now() });
+    trimInMemory();
     try {
-      if (event.type === "effectDone") {
-        await stepEffectDone(event, ctx);
-      } else {
-        switch (event.type) {
-          case "text": await stepText(event, ctx); break;
-          case "card": await stepCard(event, ctx); break;
-          case "tick": await stepTick(event, ctx); break;
-          case "tickFailed": onTickFailed(state); break;
-          case "startup": await stepStartup(ctx); break;
-          case "cardDue": stepCardDue(ctx); break;
-          case "shellPoll": stepShellPoll(ctx); break;
-        }
-      }
+      await enqueueSave();
     } catch (err) {
-      // 执行器会隔离异常继续跑；这里再给用户一句反馈，不让消息凭空消失。
-      logErr(`step ${event.type}`, err);
-      if (event.type === "text") notice(ctx, event.chatId, "处理这条消息时出错，未发送，请稍后重试。");
-      if (event.type === "card") event.respond?.(toast("error", "处理失败，请稍后重试"));
+      logErr("save notified", err);
     }
-    await stepTail(ctx);
+    return true;
   }
 
-  const executor: Executor<SessionEvent, EffectLabel> = createExecutor<SessionEvent, EffectLabel>({
-    step: runStep,
-    save,
-    log: (scope, err, detail) => { logError(scope, err, (detail ?? {}) as Record<string, string | number | boolean | null | undefined>); },
-  });
+  /** 上次退出时可能已经发出的消息：不重发，告诉用户去终端核对，然后丢弃记录。 */
+  async function reportLeftoverInFlight(): Promise<void> {
+    const leftover = Object.entries(state.inFlight);
+    if (leftover.length === 0) return;
+    state.inFlight = {};
+    try {
+      await enqueueSave();
+    } catch (err) {
+      logErr("save in-flight clear", err);
+    }
+    const chatId = state.binding?.chatId;
+    if (!chatId) return;
+    for (const [, msg] of leftover) {
+      await safeSendText(chatId, `上次退出时「${head(msg.text)}」可能已经发出，没有重发，请到对应的终端或 Orca 里核对。`);
+    }
+  }
+
+  async function startup(): Promise<void> {
+    if (startupState !== "pending" || closed || !orca.isReady()) return;
+    startupState = "running";
+    const binding = state.binding;
+    try {
+      if (binding?.target) {
+        const target = binding.target;
+        const scope: BindingScope = { generation, target, chatId: binding.chatId };
+        if (target.kind === "chat") {
+          // Chat：先探一次接口。可用就按 RPC 核对，记录不在才解绑（行消失不算，隐藏和刚建都会这样）；
+          // 不可用就保留绑定，告诉用户现在只读。
+          let availability: ChatAvailability;
+          try {
+            availability = await orca.chatAvailability();
+          } catch (err) {
+            logErr("probe chat binding", err);
+            startupState = "pending";
+            return;
+          }
+          if (closed) return;
+          if (availability !== "available") {
+            await safeSendText(binding.chatId, `上次绑定的 Chat 现在只读：${CHAT_UNAVAILABLE_TEXT[availability]}。仍可以选中它、看 /history；发消息、审批、取消、关闭现在都用不了。`);
+          } else {
+            let view: ChatTurnView | null = null;
+            let verified = true;
+            try {
+              view = await orca.readChatTurn(target.sessionId);
+            } catch (err) {
+              logErr("verify chat binding", err);
+              verified = false;
+            }
+            if (closed) return;
+            if (!verified) {
+              startupState = "pending";
+              return;
+            }
+            if (view === null) await loseBinding("上次绑定的 Chat 会话已不在", target);
+          }
+        } else {
+          let fresh: TerminalSummary | null = null;
+          let verified = true;
+          try {
+            fresh = await verifyBound(scope);
+          } catch (err) {
+            logErr("verify binding", err);
+            verified = false;
+          }
+          if (closed) return;
+          if (!orca.isReady()) {
+            // 这一次轮询没成，核对结果不算数：下一次轮询再试。
+            startupState = "pending";
+            return;
+          }
+          if (!verified) {
+            // 核对不出结果：不能当成终端还在（也不能当成不在），下一次轮询再试。
+            startupState = "pending";
+            return;
+          }
+          if (!fresh) await loseBinding("上次绑定的终端已不在（Orca 可能重启过）", target);
+        }
+      }
+      await reportLeftoverInFlight();
+    } catch (err) {
+      logErr("startup", err);
+      startupState = "pending";
+      return;
+    }
+    startupState = "done";
+    liveReplies.bind(currentScope());
+    // 上次进程留下的队列：绑定目标现在不忙的推进一次；其余靠每个成功轮询的 pumpQueue。
+    const scope = currentScope();
+    if (scope) flushQueue(scopeKey(scope));
+  }
+
+  async function close(): Promise<void> {
+    closed = true;
+    stopShellPoller();
+    liveReplies.close();
+    generation = ++scopeGeneration;
+    history = null;
+    // 还在等下一个轮询周期的核对（例如 interrupt 之后）：立刻结束，不能永远挂起。
+    for (const finish of [...pollWaiters]) finish();
+    await saveChain;
+    await Promise.allSettled([...pending]);
+    await saveChain;
+  }
 
   const controller: SessionController = {
-    async handleText(msg: IncomingText): Promise<void> {
-      try {
-        executor.post({ type: "text", messageId: msg.messageId, chatId: msg.chatId, text: msg.text });
-      } catch (err) {
-        logErr(`handleText ${short(msg.messageId)}`, err, [msg.text]);
-      }
-    },
-
-    handleCardAction(evt: IncomingCardAction): Promise<CardResponse> {
-      if (closed) return Promise.resolve(toast("error", "服务已关闭"));
-      return new Promise<CardResponse>((resolve) => {
-        executor.post({ type: "card", messageId: evt.messageId, chatId: evt.chatId, action: evt.action, respond: resolve });
-      });
-    },
-
-    postStartup(): void {
-      executor.post({ type: "startup" });
-    },
-
-    postTick(tick: TickEvent): void {
-      if (tick.ok) {
-        executor.post({ type: "tick", seq: tick.seq, availability: tick.availability ?? "unreachable", changes: tick.changes ?? [] });
-      } else {
-        executor.post({ type: "tickFailed", seq: tick.seq });
-      }
-    },
-
-    idle(): Promise<void> {
-      return executor.idle();
-    },
-
-    async close(): Promise<void> {
-      if (closed) return;
-      closed = true;
-      stopShellPoller();
-      if (writer.timer !== null) clearTimeout(writer.timer);
-      // 卡片回调还挂着的：立刻回一句，不让它们悬空（channel 的竞速超时也会兜底）。
-      for (const ops of state.ops.values()) {
-        for (const p of ops.pendingKeys) p.reply(toast("error", "服务已关闭"));
-        ops.pendingKeys = [];
-      }
-      for (const rec of opRecords.values()) {
-        rec.pending?.reply(toast("error", "服务已关闭"));
-        rec.respond?.(toast("error", "服务已关闭"));
-      }
-      opRecords.clear();
-      await executor.close();
-    },
+    liveReplies,
+    startup,
+    handleText,
+    handleCardAction,
+    pumpQueue,
+    currentScope,
+    boundTargetKey: () => state.binding?.target ? targetKey(state.binding.target) : null,
+    boundChatId: () => state.binding?.chatId ?? null,
+    markNotified,
+    close,
   };
-
   // 上次进程留下的任务：可能已经跑完（补发结果），也可能还在跑（继续跟进）。
   ensureShellPoller();
   return controller;

@@ -1,6 +1,6 @@
 {
   "name": "orca-feishu",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Drive Orca IDE agents from a private Feishu/Lark chat.",
   "type": "module",
   "license": "MIT",

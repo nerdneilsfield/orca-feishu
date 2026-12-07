@@ -23,14 +23,9 @@ const MESSAGE_LIMIT = 300;
 /** `unreachable`：请求没送出去（元数据不可读、连接失败）或送出去后没等到响应（超时、对端关闭）。 */
 export type RpcFailureKind = "unreachable" | "incompatible" | "error";
 
-/**
- * runtimeId 是发出这次请求时元数据里的那个运行时（orcad 每次启动换一个）。
- * 失败结果回来看它是不是还是当前的运行时时用得到：旧运行时的失败不能算到新的运行时头上。
- * 元数据都读不出来时为 null（那也不会是 incompatible）。
- */
 export type RpcResult =
-  | { ok: true; result: unknown; runtimeId: string | null }
-  | { ok: false; kind: RpcFailureKind; code: string; message: string; runtimeId: string | null };
+  | { ok: true; result: unknown }
+  | { ok: false; kind: RpcFailureKind; code: string; message: string };
 
 export interface OrcaRpc {
   /** 只读调用。 */
@@ -132,9 +127,8 @@ export function createOrcaRpc(options: OrcaRpcOptions = {}): OrcaRpc {
       meta = readMetadata(userDataPath);
     } catch {
       // 读元数据失败：请求根本没写出去。
-      return Promise.resolve({ ok: false, kind: "unreachable", code: "metadata", message: METADATA_ERROR, runtimeId: null });
+      return Promise.resolve({ ok: false, kind: "unreachable", code: "metadata", message: METADATA_ERROR });
     }
-    const runtimeId = meta.runtimeId;
     const id = randomUUID();
     return new Promise<RpcResult>((resolve) => {
       const socket = net.createConnection(meta.endpoint);
@@ -150,9 +144,9 @@ export function createOrcaRpc(options: OrcaRpcOptions = {}): OrcaRpc {
       };
       // 没连上、没写出：确定没送达；已经写出：请求可能已经生效。
       const dropped = (): RpcResult => wrote
-        ? { ok: false, kind: "unreachable", code: "closed", message: NO_RESPONSE_ERROR, runtimeId }
-        : { ok: false, kind: "unreachable", code: "connect", message: CONNECT_ERROR, runtimeId };
-      const timer = setTimeout(() => finish({ ok: false, kind: "unreachable", code: "timeout", message: NO_RESPONSE_ERROR, runtimeId }), timeoutMs);
+        ? { ok: false, kind: "unreachable", code: "closed", message: NO_RESPONSE_ERROR }
+        : { ok: false, kind: "unreachable", code: "connect", message: CONNECT_ERROR };
+      const timer = setTimeout(() => finish({ ok: false, kind: "unreachable", code: "timeout", message: NO_RESPONSE_ERROR }), timeoutMs);
       socket.setEncoding("utf8");
       socket.on("connect", () => {
         wrote = true;
@@ -174,7 +168,7 @@ export function createOrcaRpc(options: OrcaRpcOptions = {}): OrcaRpc {
           const reply = relayReplySchema.safeParse(message);
           // 心跳行没有 id；id 不相同的行不是这次请求的响应，一律跳过。
           if (!reply.success || reply.data.id !== id) continue;
-          finish(parseReply(reply.data, runtimeId));
+          finish(parseReply(reply.data));
         }
       });
       socket.on("error", () => finish(dropped()));
@@ -206,9 +200,9 @@ export function createOrcaRpc(options: OrcaRpcOptions = {}): OrcaRpc {
   };
 }
 
-function parseReply(reply: z.output<typeof relayReplySchema>, runtimeId: string | null): RpcResult {
-  if (reply.ok) return { ok: true, result: reply.result, runtimeId };
+function parseReply(reply: z.output<typeof relayReplySchema>): RpcResult {
+  if (reply.ok) return { ok: true, result: reply.result };
   const code = reply.error?.code ?? "unknown";
   const message = truncate(reply.error?.message ?? code);
-  return { ok: false, kind: INCOMPATIBLE_CODES.has(code) ? "incompatible" : "error", code, message, runtimeId };
+  return { ok: false, kind: INCOMPATIBLE_CODES.has(code) ? "incompatible" : "error", code, message };
 }

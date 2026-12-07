@@ -207,18 +207,6 @@ function agentLine(workspace: WorkspaceSummary, agent: TerminalSummary, currentP
   return `**${displayTitle(agent.title, agent.agent ?? "agent", OVERVIEW_TITLE_LIMIT)}** · ${marks}`;
 }
 
-/** 总览里的一行 Chat：与 agentLine 同样的次序，状态后面标明是 Chat。 */
-function overviewChatLine(workspace: WorkspaceSummary, chat: ChatSummary, currentChatId: string | null, withWorkspace: boolean): string {
-  const marks = [
-    oneLine(chat.agent ?? "agent"),
-    STATE_TEXT[chat.state],
-    "Chat",
-    chat.sessionId === currentChatId ? "**当前**" : null,
-    withWorkspace ? oneLine(workspace.name) : null,
-  ].filter(Boolean).join(" · ");
-  return `**${displayTitle(chat.title, chat.agent ?? "Chat", OVERVIEW_TITLE_LIMIT)}** · ${marks}`;
-}
-
 export function createCardBuilders(now: () => number = Date.now): CardBuilders {
   return {
     reply(input) {
@@ -351,13 +339,12 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         `本进程内存：${formatBytes(processRssBytes)}`,
       ].join("\n")));
 
-      // ── 终端与 Chat ──
+      // ── 终端 ──
       // 快照里只有 agent 行；普通 shell 终端要打开选择卡才看得到。
       const agents = workspaces.flatMap((w) => w.agents);
       const chats = workspaces.flatMap((w) => w.chats);
-      // 计数、置顶和标题颜色都把 Chat 算进去，与第一层选择卡一致。
-      const waiting = [...agents, ...chats].filter((a) => needsUser(a.state));
-      const running = [...agents, ...chats].filter((a) => a.state === "working");
+      const waiting = agents.filter((a) => needsUser(a.state));
+      const running = agents.filter((a) => a.state === "working");
       elements.push(md("**终端**"));
       elements.push(md([
         `${agents.length} 个 agent`,
@@ -365,10 +352,9 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         waiting.length > 0 ? `**${waiting.length} 个待你处理**` : null,
         running.length > 0 ? `${running.length} 个运行中` : null,
       ].filter(Boolean).join(" · ")));
-      // 需要你动手的排在最前面（终端和 Chat 都一样），其余按 workspace 分组。
+      // 需要你动手的排在最前面，其余按 workspace 分组。
       for (const w of workspaces) {
         for (const a of w.agents) if (needsUser(a.state)) elements.push(md(agentLine(w, a, currentPaneKey, true)));
-        for (const c of w.chats) if (needsUser(c.state)) elements.push(md(overviewChatLine(w, c, currentChatId, true)));
       }
       for (const w of workspaces) {
         const rest = w.agents.filter((a) => !needsUser(a.state));
@@ -376,7 +362,11 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
         elements.push(md(`**${oneLine(w.name)}** · ${meta}`));
         for (const a of rest) elements.push(md(agentLine(w, a, currentPaneKey, false)));
         for (const c of w.chats) {
-          if (!needsUser(c.state)) elements.push(md(overviewChatLine(w, c, currentChatId, false)));
+          const marks = [
+            oneLine(c.agent ?? "agent"), STATE_TEXT[c.state], "Chat",
+            c.sessionId === currentChatId ? "**当前**" : null,
+          ].filter(Boolean).join(" · ");
+          elements.push(md(`**${displayTitle(c.title, c.agent ?? "Chat", OVERVIEW_TITLE_LIMIT)}** · ${marks}`));
         }
       }
       if (workspaces.length === 0) elements.push(md("目前没有 workspace。"));
@@ -690,8 +680,8 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       if (note !== null) elements.push(md(note));
       if (buttons.length > 0) {
         elements.push(md("选择一项，Orca 会按它继续："));
-        // token 放在最前面：SDK 按 value 前 128 个字符区分同一张卡上的不同按钮。
-        elements.push(...actionRows(buttons.map((b, index) => button(b.label, { t: b.token, action: "chat_option" }, index === 0 ? "primary" : "default"))));
+        // 选项序号放在最前面：SDK 按 value 前 128 个字符区分同一张卡上的不同按钮。
+        elements.push(...actionRows(buttons.map((b, index) => button(b.label, { o: index, t: b.token, action: "chat_option" }, index === 0 ? "primary" : "default"))));
       }
       return {
         schema: SCHEMA,
@@ -712,31 +702,15 @@ export function createCardBuilders(now: () => number = Date.now): CardBuilders {
       if (note !== null) elements.push(md(note));
       if (buttons.length > 0) {
         elements.push(md("选一个答案："));
-        elements.push(...actionRows(buttons.map((b) => button(b.label, { t: b.token, action: "chat_option" }))));
+        elements.push(...actionRows(buttons.map((b, index) => button(b.label, { o: index, t: b.token, action: "chat_option" }))));
       }
-      // 回答之后与审批卡一样是“已处理”，不留“提问”的标题。
-      const open = buttons.length > 0;
       return {
         schema: SCHEMA,
         header: {
-          title: { tag: "plain_text", content: open ? "Orca · 等待回答" : note !== null ? "Orca · 已处理" : "Orca · 提问" },
-          template: open ? "orange" : "grey",
+          title: { tag: "plain_text", content: buttons.length > 0 ? "Orca · 等待回答" : "Orca · 提问" },
+          template: buttons.length > 0 ? "orange" : "grey",
         },
         body: { elements },
-      };
-    },
-
-    chatUnreadable({ title, note }) {
-      return {
-        schema: SCHEMA,
-        header: {
-          title: { tag: "plain_text", content: note === null ? "Orca · 需要处理" : "Orca · 需要处理（已过期）" },
-          template: note === null ? "orange" : "grey",
-        },
-        body: { elements: [
-          md(`**${displayTitle(title, "Chat")}**`),
-          md(note === null ? "有一个待处理请求无法显示，请到 Orca 处理。" : note),
-        ] },
       };
     },
   };

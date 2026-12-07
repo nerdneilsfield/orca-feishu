@@ -12,7 +12,6 @@ import type {
   TerminalKey,
   TerminalRef,
   TerminalSummary,
-  TickEvent,
   TranscriptEntry,
   Target,
   WorkspaceSummary,
@@ -93,8 +92,6 @@ export class FakeOrca implements OrcaPort {
   sendResults: SendResult[] = [];
   keyResults: SendResult[] = [];
   screen: string[] = [];
-  /** 设置后 readScreen 先等它：用来把一次读画面按在“在途”。 */
-  screenGate: Promise<void> | null = null;
   transcript: TranscriptEntry[] | Error = [];
   screenCalls = 0;
   transcriptCalls = 0;
@@ -104,8 +101,6 @@ export class FakeOrca implements OrcaPort {
   freshScript: Array<TerminalSummary | null | "throw"> = [];
   /** 设置后 getTerminalFresh 先等它：用来把一次切换按在“核对中”。 */
   freshGate: Promise<void> | null = null;
-  /** 多个核对按住的闸门，按先后取用（先点 B 再点 C 的场景）。 */
-  freshGates: Array<Promise<void>> = [];
   /** 设置后 send / listTerminals 先等它。 */
   sendGate: Promise<void> | null = null;
   listGate: Promise<void> | null = null;
@@ -126,8 +121,8 @@ export class FakeOrca implements OrcaPort {
   /** launchAgent 之后 agent 行有没有马上进快照。真实的 orcad 要等 agent 自己报到，所以默认没有。 */
   launchRowReported = false;
 
-  private tickHandlers = new Set<(tick: TickEvent) => void>();
-  private tickSeq = 0;
+  private changeHandlers = new Set<(change: StatusChange) => void>();
+  private pollHandlers = new Set<() => void>();
 
   row(paneKey: string): TerminalSummary | null {
     for (const w of this.workspaces) {
@@ -137,7 +132,7 @@ export class FakeOrca implements OrcaPort {
     return null;
   }
 
-  /** 换掉快照里的一行，并像适配层那样在有变化时投递一次周期。 */
+  /** 换掉快照里的一行，并像适配层那样在有变化时投递一次事件。 */
   setRow(next: TerminalSummary | null): void {
     const previous = next ? this.row(next.paneKey) : this.row(PANE);
     const paneKey = next?.paneKey ?? PANE;
@@ -150,23 +145,13 @@ export class FakeOrca implements OrcaPort {
     this.emit({ key: paneKey, previous, next, worktreeId: w.id });
   }
 
-  /** 一个轮询周期，带这一周期的变化（可以没有）；失败的周期用 emitFailed。 */
+  /** 一个轮询周期，带这一周期的变化（可以没有）。 */
   emit(...changes: StatusChange[]): void {
-    const tick: TickEvent = { seq: ++this.tickSeq, ok: true, availability: this.chatAvailabilityState, changes };
-    for (const handler of this.tickHandlers) handler(tick);
+    for (const handler of this.pollHandlers) handler();
+    for (const change of changes) for (const handler of this.changeHandlers) handler(change);
   }
 
-  /** 一个失败的轮询周期：只有 seq。 */
-  emitFailed(): void {
-    const tick: TickEvent = { seq: ++this.tickSeq, ok: false };
-    for (const handler of this.tickHandlers) handler(tick);
-  }
-
-  async start(): Promise<void> {
-    // 真实适配层在 start() 里跑第一次轮询，结果通过 onTick 投递（即使没有变化）。
-    // 替身照样投一次：覆盖“第一个 tick 早于 startup 进入执行器”的装配顺序。
-    this.emit();
-  }
+  async start(): Promise<void> {}
   isReady(): boolean {
     return this.ready;
   }
@@ -183,8 +168,7 @@ export class FakeOrca implements OrcaPort {
   }
   async getTerminalFresh(ref: TerminalRef): Promise<TerminalSummary | null> {
     this.freshCalls.push({ ...ref });
-    const gate = this.freshGates.length > 0 ? this.freshGates.shift()! : this.freshGate;
-    if (gate) await gate;
+    if (this.freshGate) await this.freshGate;
     this.emit();
     const scripted = this.freshScript.shift();
     if (scripted === "throw") throw new Error("cli failed");
@@ -207,7 +191,6 @@ export class FakeOrca implements OrcaPort {
   }
   async readScreen(_handle: string, maxLines: number): Promise<string[]> {
     this.screenCalls++;
-    if (this.screenGate) await this.screenGate;
     return this.screen.slice(-maxLines);
   }
   async readTranscript(_sessionId: string, limit: number): Promise<TranscriptEntry[]> {
@@ -220,8 +203,8 @@ export class FakeOrca implements OrcaPort {
   chatAvailabilityState: ChatAvailability = "available";
   /** chatAvailability() 被调过几次（每次都真探一次）。 */
   availabilityProbes = 0;
-  /** readChatTurn 的脚本：按先后取用，最后一条会一直返回；"throw" 或 Error 表示抛错。 */
-  chatTurns: Array<ChatTurnView | null | "throw" | Error> = [];
+  /** readChatTurn 的脚本：按先后取用，最后一条会一直返回；"throw" 表示抛错。 */
+  chatTurns: Array<ChatTurnView | null | "throw"> = [];
   chatTurnCalls = 0;
   /** 设置后 readChatTurn 先等它。 */
   chatReadGate: Promise<void> | null = null;
@@ -242,7 +225,6 @@ export class FakeOrca implements OrcaPort {
     if (this.chatReadGate) await this.chatReadGate;
     const scripted = this.chatTurns.length > 1 ? this.chatTurns.shift() : this.chatTurns[0];
     if (scripted === "throw") throw new Error("chat read failed");
-    if (scripted instanceof Error) throw scripted;
     return scripted ?? null;
   }
   /** readChatHistory 的脚本：按先后取用，最后一页会一直返回。 */
@@ -255,11 +237,8 @@ export class FakeOrca implements OrcaPort {
   /** pendingChatRequests 的脚本：按先后取用，最后一批会一直返回。 */
   chatRequestScripts: ChatRequest[][] = [];
   chatRequestCalls = 0;
-  /** 设置后 pendingChatRequests 先等它：用来把一轮 pollChat 按在“读请求中”。 */
-  chatRequestGate: Promise<void> | null = null;
   async pendingChatRequests(_sessionId: string): Promise<ChatRequest[]> {
     this.chatRequestCalls++;
-    if (this.chatRequestGate) await this.chatRequestGate;
     if (this.chatRequestScripts.length > 1) return this.chatRequestScripts.shift()!;
     return this.chatRequestScripts[0] ?? [];
   }
@@ -269,8 +248,6 @@ export class FakeOrca implements OrcaPort {
   questionResults: ChatResult[] = [];
   cancels: Array<{ sessionId: string; turnId: string }> = [];
   cancelResults: Array<ChatResult & { cancelled?: boolean }> = [];
-  /** 设置后 cancelChat 先等它：用来把 interrupt 等待按在“取消中”。 */
-  chatCancelGate: Promise<void> | null = null;
   async sendChat(sessionId: string, text: string): Promise<SendResult> {
     this.sentChats.push({ sessionId, text });
     if (this.chatSendGate) await this.chatSendGate;
@@ -280,7 +257,6 @@ export class FakeOrca implements OrcaPort {
   }
   async cancelChat(sessionId: string, turnId: string): Promise<ChatResult & { cancelled?: boolean }> {
     this.cancels.push({ sessionId, turnId });
-    if (this.chatCancelGate) await this.chatCancelGate;
     return this.cancelResults.shift() ?? { ok: true, cancelled: true };
   }
   async respondApproval(sessionId: string, itemId: string, revision: number, optionId: string): Promise<ChatResult> {
@@ -324,9 +300,13 @@ export class FakeOrca implements OrcaPort {
     return result;
   }
 
-  onTick(handler: (tick: TickEvent) => void): () => void {
-    this.tickHandlers.add(handler);
-    return () => { this.tickHandlers.delete(handler); };
+  onChange(handler: (change: StatusChange) => void): () => void {
+    this.changeHandlers.add(handler);
+    return () => { this.changeHandlers.delete(handler); };
+  }
+  onPoll(handler: () => void): () => void {
+    this.pollHandlers.add(handler);
+    return () => { this.pollHandlers.delete(handler); };
   }
   /** 新终端默认出现在 terminal list 里（适配层的修改类调用返回前会立即轮询）。 */
   private listNew(ref: TerminalRef, title: string): void {

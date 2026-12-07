@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import * as os from "node:os";
 import { z } from "zod";
 import type {
@@ -19,12 +19,11 @@ import type {
   TerminalKey,
   TerminalRef,
   TerminalSummary,
-  TickEvent,
   TranscriptEntry,
   WorkspaceSummary,
 } from "./contracts.js";
 import { isTerminalSummary, targetKey } from "./contracts.js";
-import { idHint, logError, logInfo } from "./log.js";
+import { logError, logInfo } from "./log.js";
 import { createOrcaRpc, type RpcResult } from "./orca-rpc.js";
 
 /** 一次 CLI 调用的原始结果。failure 只描述进程层面：没起来、被超时杀掉、或其他。退出码不参与判定。 */
@@ -228,15 +227,14 @@ const chatRequestsPageSchema = z.looseObject({
   json: z.string().optional(),
   nextCursor: z.number().nullable().optional(),
 });
-/** Orca 契约里这三个字段是 string | null（T0 录到的都有值）：null 当作没有。 */
 const chatRequestItemSchema = z.looseObject({
   itemId: z.string(),
   revision: z.number(),
   body: z.looseObject({
     kind: z.string(),
-    toolName: nullableString,
-    description: nullableString,
-    detail: nullableString,
+    toolName: z.string().optional(),
+    description: z.string().optional(),
+    detail: z.string().optional(),
     options: z.array(z.looseObject({ id: z.string(), label: z.string() })).optional(),
     questions: z.array(z.looseObject({
       id: z.string(), question: z.string(), multiSelect: z.boolean().optional(),
@@ -357,42 +355,18 @@ function sendFromFailure(f: Extract<ChatResult, { ok: false }>): SendResult {
   if (f.reason === "not_connected") return { ok: false, reason: "not_connected", ...detail };
   if (f.reason === "gone") return { ok: false, reason: "not_found", ...detail };
   if (f.reason === "unknown") return { ok: false, reason: "unknown", ...detail };
-  // incompatible 要与“Orca 拒绝了这条内容”分开：它不是这一条消息的问题，留着等运行时换了再发。
-  if (f.reason === "incompatible") return { ok: false, reason: "incompatible", ...detail };
-  // stale / resolved / rejected 都能证明这次没有生效。
+  // incompatible / stale / resolved / rejected 都能证明这次没有生效。
   return { ok: false, reason: "rejected", ...detail };
 }
 
-/**
- * 看不懂的待处理请求：不能当作没有（那样 Chat 会一直等着，这里却什么都不显示）。
- * itemId 读不出来时用条目内容的摘要当键：同一个条目每次都是同一个键，上层才只提醒一次。
- */
-function unreadableRequest(entry: unknown): Extract<ChatRequest, { kind: "unreadable" }> {
-  const itemId = typeof entry === "object" && entry !== null && "itemId" in entry && typeof entry.itemId === "string" && entry.itemId
-    ? entry.itemId
-    : `unreadable:${createHash("sha256").update(JSON.stringify(entry) ?? "undefined").digest("hex").slice(0, 12)}`;
-  return { itemId, kind: "unreadable" };
-}
-
-function parseChatRequests(json: string, loggedUnreadable: Set<string>): ChatRequest[] {
+function parseChatRequests(json: string): ChatRequest[] {
   let raw: unknown;
   try { raw = JSON.parse(json); } catch { throw new Error("currentRequests returned invalid JSON"); }
   if (!Array.isArray(raw)) throw new Error("currentRequests returned a non-array");
   const out: ChatRequest[] = [];
   for (const entry of raw) {
     const parsed = chatRequestItemSchema.safeParse(entry);
-    // 只记哪几个字段对不上，不记请求内容；同一条目同一种对不上只记一次（每个轮询周期都会重读这份列表）。
-    const logUnreadable = (why: string): void => {
-      const itemId = unreadableRequest(entry).itemId;
-      if (loggedUnreadable.has(`${itemId} ${why}`)) return;
-      loggedUnreadable.add(`${itemId} ${why}`);
-      logError("orca.chat.request.unreadable", new Error(why), { itemId: idHint(itemId) });
-    };
-    if (!parsed.success) {
-      logUnreadable(parsed.error.issues.map((issue) => issue.path.join(".")).join(","));
-      out.push(unreadableRequest(entry));
-      continue;
-    }
+    if (!parsed.success) continue;
     const { itemId, revision, body } = parsed.data;
     if (body.kind === "approval") {
       out.push({
@@ -407,10 +381,6 @@ function parseChatRequests(json: string, loggedUnreadable: Set<string>): ChatReq
           options: (q.options ?? []).map((o) => ({ id: o.id, label: o.label })),
         })),
       });
-    } else {
-      // 这个运行时有一种本程序不认识的请求。
-      logUnreadable(`body.kind=${body.kind}`);
-      out.push({ itemId, kind: "unreadable" });
     }
   }
   return out;
@@ -478,9 +448,8 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
   let closed = false;
   let timer: NodeJS.Timeout | undefined;
   let chain: Promise<void> = Promise.resolve();
-  /** 周期序号：每个 doPoll 开始时分配，随 tick 投递；执行器按它判断退避何时解除。 */
-  let pollSeq = 0;
-  const tickHandlers = new Set<(tick: TickEvent) => void>();
+  const handlers = new Set<(change: StatusChange) => void>();
+  const pollHandlers = new Set<() => void>();
   /** address 缺失的行，用 terminal list 补上的句柄。 */
   const handleByPane = new Map<string, string>();
   /**
@@ -489,11 +458,8 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
    */
   let chatAvailabilityCache: ChatAvailability = "unreachable";
   let probedRuntimeId: string | null = null;
-  /** 已经记过日志的看不懂的请求（itemId 加对不上的字段）：轮询每周期重读一次，同一个只记一次。 */
-  const loggedUnreadable = new Set<string>();
-  /** 在途的探测数（后台的和主动的都算）：还有探测没回来时，轮询不再起一个新的。 */
-  let probing = 0;
-  /** 探测的序号：结果回来时序号已经变了（其间降过级，或者起了新的探测）就丢弃。 */
+  let availabilityProbing = false;
+  /** 在途探测的序号：结果回来时序号已经变了（其间降过级）就丢弃。 */
   let probeSeq = 0;
 
   async function probeChatAvailability(): Promise<ChatAvailability> {
@@ -502,62 +468,31 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     return r.kind === "incompatible" ? "incompatible" : "unreachable";
   }
 
-  /**
-   * 探测一次并写回缓存：结果属于探测时的那个运行时，所以同时记下 runtimeId。
-   * 期间要是被写操作降过级（序号变了），这个结果不再覆盖缓存。
-   */
-  async function probeChat(): Promise<ChatAvailability> {
-    const seq = ++probeSeq;
-    probedRuntimeId = rpc.runtimeId();
-    probing += 1;
-    try {
-      const state = await probeChatAvailability();
-      if (seq === probeSeq) chatAvailabilityCache = state;
-      return state;
-    } finally {
-      probing -= 1;
-    }
-  }
-
   /** 每个成功的轮询周期调用；探测在后台跑，不阻塞轮询。 */
   function refreshChatAvailability(): void {
-    if (probing > 0) return;
+    if (availabilityProbing) return;
     const runtimeId = rpc.runtimeId();
     if (chatAvailabilityCache !== "unreachable" && (runtimeId === null || runtimeId === probedRuntimeId)) return;
-    void probeChat().catch((err: unknown) => logError("orca.chat.availability.failed", err));
+    const seq = ++probeSeq;
+    probedRuntimeId = runtimeId;
+    availabilityProbing = true;
+    void probeChatAvailability()
+      .then((state) => { if (seq === probeSeq) chatAvailabilityCache = state; })
+      .catch((err: unknown) => logError("orca.chat.availability.failed", err))
+      .finally(() => { availabilityProbing = false; });
   }
 
-  /**
-   * 写操作得到 incompatible：这个运行时与本程序对不上。保持到 runtimeId 变化，期间不再重探。
-   * runtimeId 是请求发出时的那个运行时：旧运行时（orcad 重启前）发出的请求在新运行时才回来报错时，
-   * 不能拿它把健康的运行时锁成只读。
-   */
-  function markChatIncompatible(runtimeId: string | null): void {
-    if (runtimeId !== null && rpc.runtimeId() !== runtimeId) return;
+  /** 写操作得到 incompatible：这个运行时与本程序对不上。保持到 runtimeId 变化，期间不再重探。 */
+  function markChatIncompatible(): void {
     probeSeq += 1;
-    probedRuntimeId = runtimeId ?? rpc.runtimeId();
+    probedRuntimeId = rpc.runtimeId();
     chatAvailabilityCache = "incompatible";
   }
 
-  /** 写操作的失败结果：是 incompatible 就同时降级缓存，原样返回。runtimeId 取请求发出时的那个。 */
-  function noted<F extends Extract<ChatResult, { ok: false }>>(failure: F, runtimeId: string | null): F {
-    if (failure.reason === "incompatible") markChatIncompatible(runtimeId);
+  /** 写操作的失败结果：是 incompatible 就同时降级缓存，原样返回。 */
+  function noted<F extends Extract<ChatResult, { ok: false }>>(failure: F): F {
+    if (failure.reason === "incompatible") markChatIncompatible();
     return failure;
-  }
-
-  /**
-   * 读操作的失败：可能是这个运行时只有一部分方法对不上（例如 history 改了名），
-   * 读不到同样说明它与本程序不兼容，写操作的降级规则在这里也适用。
-   */
-  function readFailure(r: Extract<RpcResult, { ok: false }>): Error {
-    if (r.kind === "incompatible") markChatIncompatible(r.runtimeId);
-    return new Error(rpcErrorMessage(r));
-  }
-
-  /** 外层成功、结构却对不上：同样说明运行时与本程序不兼容（读方法要么重命名了、要么换了形状）。 */
-  function shapeFailure(message: string, runtimeId: string | null): Error {
-    markChatIncompatible(runtimeId);
-    return new Error(message);
   }
 
   function toSummary(row: z.output<typeof agentRowSchema>): TerminalSummary {
@@ -594,38 +529,38 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     };
   }
 
-  /** 投递一个周期：失败只有 seq；成功带变化列表与当时的可用性。投递本身同步，处理在接收方。 */
-  function notifyTick(tick: TickEvent): void {
-    for (const handler of tickHandlers) {
-      try { handler(tick); } catch (err) { logError("orca.tick.handler.failed", err); }
+  function emit(change: StatusChange): void {
+    for (const handler of handlers) {
+      try { handler(change); } catch (err) { logError("orca.handler.failed", err); }
     }
   }
 
-  /** 快照差分：新出现、有变化、消失的行 → 变化列表（随 tick 一起投递）。 */
-  function diff(prev: Map<string, Entry>, next: Map<string, Entry>): StatusChange[] {
-    const changes: StatusChange[] = [];
+  /** 每个轮询周期一次，失败的轮询也算；成功的周期里先于这一周期的变化事件。 */
+  function notifyPoll(): void {
+    for (const handler of pollHandlers) {
+      try { handler(); } catch (err) { logError("orca.poll.handler.failed", err); }
+    }
+  }
+
+  function diff(prev: Map<string, Entry>, next: Map<string, Entry>): void {
     for (const [key, e] of next) {
       const before = prev.get(key);
-      if (!before) changes.push({ key, previous: null, next: e.summary, worktreeId: e.worktreeId });
-      else if (!sameTurn(before.summary, e.summary)) changes.push({ key, previous: before.summary, next: e.summary, worktreeId: e.worktreeId });
+      if (!before) emit({ key, previous: null, next: e.summary, worktreeId: e.worktreeId });
+      else if (!sameTurn(before.summary, e.summary)) emit({ key, previous: before.summary, next: e.summary, worktreeId: e.worktreeId });
     }
     for (const [key, e] of prev) {
-      if (!next.has(key)) changes.push({ key, previous: e.summary, next: null, worktreeId: e.worktreeId });
+      if (!next.has(key)) emit({ key, previous: e.summary, next: null, worktreeId: e.worktreeId });
     }
-    return changes;
   }
 
   async function doPoll(): Promise<void> {
     if (closed) return;
-    // seq 在周期开始时分配：执行器按它判断“退避至少等到在此之后开始的成功周期”。
-    const seq = ++pollSeq;
     let parsed: z.output<typeof psSchema>;
     try {
       parsed = await read(["worktree", "ps", `--limit=${PS_LIMIT}`, "--json"], psSchema);
     } catch (err) {
       if (pollOk) logError("orca.poll.failed", err);
       pollOk = false;
-      notifyTick({ seq, ok: false });
       return;
     }
     const next = new Map<string, Entry>();
@@ -662,7 +597,6 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     } catch (err) {
       if (pollOk) logError("orca.poll.failed", err);
       pollOk = false;
-      notifyTick({ seq, ok: false });
       return;
     }
     for (const key of handleByPane.keys()) if (!next.has(key)) handleByPane.delete(key);
@@ -675,20 +609,15 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     refreshChatAvailability();
     const previous = entries;
     entries = next;
+    notifyPoll();
     // 只有进程里的第一份成功快照是基线；失败期间保留的旧快照，恢复后照常比较。
-    const changes = previous ? diff(previous, next) : [];
-    notifyTick({ seq, ok: true, availability: chatAvailabilityCache, changes });
+    if (previous) diff(previous, next);
   }
 
   /** 串行轮询：修改类调用在自己完成之后再排一次，不会被一次更早开始的轮询顶替。 */
   function pollOnce(): Promise<void> {
     chain = chain.then(doPoll, doPoll);
     return chain;
-  }
-
-  /** 修改类调用完成后的立即轮询：后台排队即可，调用者不等它，周期完成时走 tick 投递。 */
-  function kickPoll(): void {
-    void pollOnce().catch(() => undefined);
   }
 
   function schedule(): void {
@@ -742,14 +671,14 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     if (text === "") return { ok: false, reason: "rejected", detail: "empty text" };
     const args = ["terminal", "send", `--terminal=${ref.handle}`, `--text=${text}`, ...(enter ? ["--enter"] : []), "--json"];
     const result = classifySend(await call(args, WRITE_TIMEOUT_MS));
-    kickPoll();
+    await pollOnce();
     return result;
   }
 
-  /** 创建类调用的公共部分：失败抛错，成功后触发一次立即轮询（后台，不阻塞调用者）。 */
+  /** 创建类调用的公共部分：失败抛错，成功后立即轮询。 */
   async function mutate<S extends z.ZodType>(args: string[], schema: S): Promise<z.output<S>> {
     const out = await read(args, schema, WRITE_TIMEOUT_MS);
-    kickPoll();
+    await pollOnce();
     return out;
   }
 
@@ -785,15 +714,12 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     },
 
     async getTerminalFresh(ref) {
-      // 核对要的就是“此刻”的状态：返回前等一次串行轮询完成（结果只投递，不触发同步处理）。
       await pollOnce();
-      // 轮询失败时不能拿旧快照当“此刻”：返回不可确认（抛错），由调用方按“核对不了”处置。
-      if (!pollOk) throw new Error("terminal state unconfirmable: Orca poll failed");
       const row = entries?.get(ref.paneKey);
       if (row && isTerminalSummary(row.summary)) return row.summary;
       // 快照里没有这个 paneKey：worktree 也不在快照里，说明它已经被删掉，终端一定不存在。
       // 这时不能去 terminal list（它对已删除的 worktree 会抛错），直接判定不存在。
-      if (!workspaces.some((w) => w.id === ref.worktreeId)) return null;
+      if (pollOk && !workspaces.some((w) => w.id === ref.worktreeId)) return null;
       const shell = (await fillHandles(ref.worktreeId)).find((t) => `${t.tabId}:${t.leafId}` === ref.paneKey);
       return shell ? shellSummary(ref.paneKey, shell.handle, shell.title) : null;
     },
@@ -825,8 +751,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     // ---- Chat 形态：走 RPC ----
 
     async chatAvailability() {
-      // 主动探测（启动核对用）：结果写回缓存，紧接着的出队、轮询读到的才是同一个结论。
-      return probeChat();
+      return probeChatAvailability();
     },
 
     chatAvailabilityCached: () => chatAvailabilityCache,
@@ -837,10 +762,10 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
       if (!r.ok) {
         // 会话不存在（recordMissing）：返回 null，让上层按“绑定丢失”处理。
         if (r.code === "agent_session_identity_required") return null;
-        throw readFailure(r);
+        throw new Error(rpcErrorMessage(r));
       }
       const parsed = chatHistorySchema.safeParse(r.result);
-      if (!parsed.success) throw shapeFailure("agentSession.history returned an unexpected shape", r.runtimeId);
+      if (!parsed.success) throw new Error("agentSession.history returned an unexpected shape");
       const page = parsed.data.page;
       return {
         working: page.working,
@@ -861,10 +786,10 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
       const r = await rpc.call("agentSession.history", params);
       if (!r.ok) {
         if (r.code === "agent_session_identity_required") return { items: [], olderCursor: null };
-        throw readFailure(r);
+        throw new Error(rpcErrorMessage(r));
       }
       const parsed = chatHistorySchema.safeParse(r.result);
-      if (!parsed.success) throw shapeFailure("agentSession.history returned an unexpected shape", r.runtimeId);
+      if (!parsed.success) throw new Error("agentSession.history returned an unexpected shape");
       const page = parsed.data.page;
       const next = page.window?.nextCursor ?? null;
       return {
@@ -883,10 +808,10 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
         const r = await rpc.call("agentSession.currentRequests", { sessionId, version, ...(cursor === undefined ? {} : { cursor }) });
         if (!r.ok) {
           if (r.code === "agent_session_identity_required") return [];
-          throw readFailure(r);
+          throw new Error(rpcErrorMessage(r));
         }
         const parsed = chatRequestsPageSchema.safeParse(r.result);
-        if (!parsed.success) throw shapeFailure("agentSession.currentRequests returned an unexpected shape", r.runtimeId);
+        if (!parsed.success) throw new Error("agentSession.currentRequests returned an unexpected shape");
         const page = parsed.data;
         if (page.restart === true) {
           restarts += 1;
@@ -897,13 +822,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
           continue;
         }
         json += page.json ?? "";
-        if (page.nextCursor === null || page.nextCursor === undefined) {
-          try {
-            return parseChatRequests(json, loggedUnreadable);
-          } catch (err) {
-            throw shapeFailure(err instanceof Error ? err.message : "agentSession.currentRequests returned an invalid payload", r.runtimeId);
-          }
-        }
+        if (page.nextCursor === null || page.nextCursor === undefined) return parseChatRequests(json);
         cursor = page.nextCursor;
       }
       throw new Error("agentSession.currentRequests did not finish");
@@ -917,34 +836,31 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
         fields: { body: { kind: "message", role: "user", blocks: [{ type: "text", text }] } },
       });
       const m = chatMutation(r, chatContentFailure);
-      return m.ok ? { ok: true } : sendFromFailure(noted(m, r.runtimeId));
+      return m.ok ? { ok: true } : sendFromFailure(noted(m));
     },
 
     async cancelChat(sessionId, turnId) {
-      const r = await rpc.mutate({ method: "agentSession.cancel", sessionId, fields: { turnId } });
-      const m = chatMutation(r);
-      if (!m.ok) return noted(m, r.runtimeId);
+      const m = chatMutation(await rpc.mutate({ method: "agentSession.cancel", sessionId, fields: { turnId } }));
+      if (!m.ok) return noted(m);
       const value = cancelledSchema.safeParse(m.value);
       return { ok: true, cancelled: value.success && value.data.cancelled === true };
     },
 
     async respondApproval(sessionId, itemId, revision, optionId) {
       // RPC 名与指纹域名不同：指纹用 `agentSession.respondTo:approval`。
-      const r = await rpc.mutate({
+      const m = chatMutation(await rpc.mutate({
         method: "agentSession.respondToApproval", fingerprintMethod: "agentSession.respondTo:approval", sessionId,
         fields: { itemId, expectedRevision: revision, optionId },
-      });
-      const m = chatMutation(r, chatContentFailure);
-      return m.ok ? { ok: true } : noted(m, r.runtimeId);
+      }), chatContentFailure);
+      return m.ok ? { ok: true } : noted(m);
     },
 
     async respondQuestion(sessionId, itemId, revision, questionId, optionId) {
-      const r = await rpc.mutate({
+      const m = chatMutation(await rpc.mutate({
         method: "agentSession.respondToQuestion", fingerprintMethod: "agentSession.respondTo:question", sessionId,
         fields: { itemId, expectedRevision: revision, answers: [{ questionId, optionIds: [optionId] }] },
-      });
-      const m = chatMutation(r, chatContentFailure);
-      return m.ok ? { ok: true } : noted(m, r.runtimeId);
+      }), chatContentFailure);
+      return m.ok ? { ok: true } : noted(m);
     },
 
     async launchChat(worktreeId, agent) {
@@ -964,12 +880,17 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
     async closeChat(sessionId) {
       // close 参数严格为 { sessionId }，不带 envelope。
       const r = await rpc.call("agentSession.close", { sessionId });
-      return r.ok ? { ok: true } : noted(chatFailure(r), r.runtimeId);
+      return r.ok ? { ok: true } : noted(chatFailure(r));
     },
 
-    onTick(handler: (tick: TickEvent) => void): () => void {
-      tickHandlers.add(handler);
-      return () => { tickHandlers.delete(handler); };
+    onChange(handler) {
+      handlers.add(handler);
+      return () => { handlers.delete(handler); };
+    },
+
+    onPoll(handler) {
+      pollHandlers.add(handler);
+      return () => { pollHandlers.delete(handler); };
     },
 
     async listInstalledAgents() {
@@ -995,7 +916,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
 
     async closeTerminal(handle) {
       const c = await call(["terminal", "close", `--terminal=${handle}`, "--json"], WRITE_TIMEOUT_MS);
-      kickPoll();
+      await pollOnce();
       if (c.ok) return { ok: true };
       const detail = failureText(c);
       if (c.kind !== "cli") return { ok: false, reason: "failed", detail };
@@ -1007,7 +928,7 @@ export function createOrcaPort(options: OrcaPortOptions): OrcaPort {
 
     async createWorkspace(repoId, name) {
       const c = await call(["worktree", "create", `--repo=id:${repoId}`, `--name=${name}`, "--no-parent", "--json"], WRITE_TIMEOUT_MS);
-      kickPoll();
+      await pollOnce();
       if (!c.ok) return { ok: false, detail: c.message };
       const parsed = createdWorktreeSchema.safeParse(c.result);
       return parsed.success

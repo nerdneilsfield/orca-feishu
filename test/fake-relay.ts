@@ -10,16 +10,14 @@ export const FAKE_TOKEN = "fake-auth-token-0123456789";
 export const RUNTIME_ID = "runtime-test-1";
 
 export interface RelayRequest { id: string; authToken: string; method: string; params: Record<string, unknown> }
-/** silent：连接开着但不回；close：直接断开。keepalive / foreign 会继续取下一段脚本。
- *  gated：先等 gate，再按 reply 回。用来测“请求发出后、响应回来前，运行时换了”这类时序。 */
+/** silent：连接开着但不回；close：直接断开。keepalive / foreign 会继续取下一段脚本。 */
 export type RelayReply =
   | { kind: "result"; result: unknown }
   | { kind: "error"; code: string; message?: string }
   | { kind: "keepalive" }
   | { kind: "foreign" }
   | { kind: "close" }
-  | { kind: "silent" }
-  | { kind: "gated"; gate: Promise<void>; reply: RelayReply };
+  | { kind: "silent" };
 
 export function metadataFile(userDataPath: string, over: Record<string, unknown> = {}): void {
   mkdirSync(userDataPath, { recursive: true });
@@ -77,7 +75,6 @@ export class FakeRelay {
     for (;;) {
       const next = this.queue.shift() ?? { kind: "error", code: "no_script", message: "no scripted reply" } satisfies RelayReply;
       if (next.kind === "keepalive") { socket.write('{"_keepalive":true}\n'); continue; }
-      if (next.kind === "gated") { void next.gate.then(() => { this.queue.unshift(next.reply); this.reply(request, socket); }); return; }
       if (next.kind === "foreign") { socket.write(`${JSON.stringify({ id: "not-my-id", ok: true, result: null })}\n`); continue; }
       if (next.kind === "silent") return;
       if (next.kind === "close") { socket.destroy(); return; }

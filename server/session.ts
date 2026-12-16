@@ -197,6 +197,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     onTurnSettled: (scope) => flushQueue(scopeKey(scope)),
     onAgentLeft: (scope) => { void dropQueue(scopeKey(scope), "终端的 agent 已退出"); },
     onChatGone: (scope) => { void loseBinding("这个 Chat 会话已不在", scope.target); },
+    live: state.liveRefresh,
   });
   // 上次绑定的终端要等飞书连上、startup() 核对过之后才开始跟进：
   // 太早绑定的话，回复卡会发到一个还没连上的飞书。
@@ -2100,6 +2101,22 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         const scope = currentScope();
         if (!scope || scope.target.kind !== "chat" || scope.chatId !== evt.chatId) return toast("info", "这个会话已不是当前绑定");
         return liveReplies.respondChatCancel(scope, action.t);
+      }
+      case "reply_refresh":
+        if (state.binding?.chatId !== evt.chatId) return toast("error", "无操作权限");
+        return liveReplies.refreshReply(evt.messageId)
+          ? toast("loading", "正在刷新…")
+          : toast("info", "这一轮已结束，卡上是最终内容");
+      case "reply_live": {
+        if (state.binding?.chatId !== evt.chatId) return toast("error", "无操作权限");
+        state.liveRefresh = action.live;
+        liveReplies.setLive(action.live);
+        try {
+          await enqueueSave();
+        } catch (err) {
+          logErr("save live refresh", err);
+        }
+        return toast("success", action.live ? "已改为实时刷新" : "已改为手动刷新：点“刷新”更新画面");
       }
       case "send_key": {
         // 一收到点击就给这张卡的按钮换 value：SDK 按 value 去重，不换的话同一个键只能按一次。

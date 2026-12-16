@@ -231,6 +231,8 @@ export interface ReplyView {
   cancelToken?: string;
   /** 终端画面尾部；还没读过画面时为 null。 */
   screen: string[] | null;
+  /** 进行中的回复卡才有：当前是否实时刷新。有它时卡上带“刷新”和切换按钮。 */
+  live?: boolean;
 }
 
 /**
@@ -262,6 +264,10 @@ export interface LiveReplies {
   respondChatRequest(scope: BindingScope, token: string): Promise<CardResponse>;
   /** Chat 回复卡上的“取消”按钮。 */
   respondChatCancel(scope: BindingScope, token: string): Promise<CardResponse>;
+  /** 切换实时刷新：关掉后进行中的回复卡只在建卡、点“刷新”、切换模式和轮次结束时更新。 */
+  setLive(live: boolean): void;
+  /** 回复卡上的“刷新”：messageId 是本轮进行中的回复卡时重读并更新，返回 true；否则返回 false。 */
+  refreshReply(messageId: string): boolean;
   close(): void;
 }
 
@@ -320,6 +326,8 @@ export interface PersistedState {
    * queue：等本轮结束后再发。持久化，重启后保持用户的选择。
    */
   sendBehavior: SendBehavior;
+  /** 回复卡是否实时刷新；false 时只在点“刷新”和轮次结束时更新。全局，持久化。 */
+  liveRefresh: boolean;
   /** 后台 shell 任务，最新在后。进程与本进程解耦，记录持久化，重启后继续跟进。 */
   shellJobs: ShellJob[];
   /** 等待二次确认的命令；同一时刻最多一条。 */
@@ -409,6 +417,7 @@ export function emptyState(): PersistedState {
     queue: {},
     inFlight: {},
     sendBehavior: "queue",
+    liveRefresh: true,
     shellJobs: [],
     shellPending: null,
   };
@@ -558,7 +567,9 @@ export type CardAction =
   | { action: "switch_terminal"; worktreeId: string; paneKey: string }
   | { action: "switch_chat"; worktreeId: string; sessionId: string }
   | { action: "chat_option"; o: number; t: string }
-  | { action: "chat_cancel"; t: string };
+  | { action: "chat_cancel"; t: string }
+  | { action: "reply_refresh" }
+  | { action: "reply_live"; live: boolean };
 
 /** channel 已完成鉴权、私聊及消息类型校验。 */
 export interface IncomingText {

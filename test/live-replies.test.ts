@@ -92,6 +92,32 @@ describe("live replies: 回复卡与完成提醒 (A4)", () => {
     t.live.close();
   });
 
+  it("手动刷新：画面变了也不写卡，点“刷新”才写；轮次结束照常写最终卡", async () => {
+    const t = setup(working());
+    await flush();
+    t.live.setLive(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const writes = () => t.feishu.sendCard.mock.calls.length + t.feishu.updateCard.mock.calls.length;
+    expect(t.lastCard()).toContain("手动刷新");
+    const before = writes();
+    t.orca.screen = ["changed"];
+    await cycle(t);
+    await vi.advanceTimersByTimeAsync(3_000);
+    await cycle(t);
+    expect(writes()).toBe(before);
+    expect(t.live.refreshReply("other")).toBe(false);
+    expect(t.live.refreshReply("card-1")).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    expect(t.feishu.updateCard).toHaveBeenCalledTimes(2);
+    expect(t.lastCard()).toContain("changed");
+    await cycle(t, done("FINAL"));
+    expect(t.lastCard()).toContain("FINAL");
+    expect(t.lastCard()).toContain("已完成");
+    expect(t.live.refreshReply("card-1")).toBe(false);
+    t.live.close();
+  });
+
   it("A4: done 时 lastAssistantMessage 还没回填，晚一个周期出现 → 提醒正文是它", async () => {
     const t = setup(working());
     await flush();

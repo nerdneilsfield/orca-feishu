@@ -87,7 +87,7 @@ Picking is two levels, in one card that is edited in place. Older picker and nav
 
 | Card | When | Content and buttons |
 | --- | --- | --- |
-| Reply card, header "Orca · 处理中", "Orca · 正在使用工具" or "Orca · 等待处理" | The bound agent starts working | Terminal: title, current tool, the last 20 screen lines, elapsed time. Chat: title, assistant text, the last 5 tool calls with status, elapsed time, and a **取消** button. Updated at most once a second. |
+| Reply card, header "Orca · 处理中", "Orca · 正在使用工具" or "Orca · 等待处理" | The bound agent starts working | Terminal: title, current tool, the last 20 screen lines, elapsed time. Chat: title, assistant text, the last 5 tool calls with status, elapsed time, and a **取消** button. Both carry **刷新** and **改为手动刷新**/**改为实时刷新** buttons. In live mode the card is updated at most once a second. |
 | Reply card, header "Orca · 已完成" | The turn ended | The final answer, cut at 12,000 characters with a note. "回答不完整（只有终端画面的尾部），请到 Orca 查看完整内容。" when only the screen tail was available. No buttons. |
 | Reply card, header "Orca · 已取消" or "Orca · 失败" | A Chat turn was cancelled or failed | The assistant text so far, as usual. |
 | Reply card, header "Orca · 已结束" | A terminal's agent row disappeared (the agent quit or the terminal closed), or a Chat was cleared | The reason "agent 已退出" or "会话已清空". |
@@ -104,6 +104,8 @@ Terminal keys are sent to the terminal as they are. Before each key, orca-feishu
 An old Chat approval or question card can carry these notes: "这个请求已经在别处处理了。", "请求已更新，请看最新的卡。", "Chat 会话已不在。", "会话已切换。". Toasts after a click: "已允许", "已拒绝", "已回答：<option>", "这个请求已经处理过了", "请求已更新，请看最新的卡", "卡片已过期，请看最新的卡", "发送失败，请稍后重试". For **取消**: "已取消这一轮", "这一轮已经结束了", "取消失败，请稍后重试".
 
 When a turn ends, the bot also sends a short text, "`<title>` · 已完成"; for a cancelled or failed Chat turn it says "已取消" or "失败". If the reply card could not be updated, the text carries the answer. When the agent quits, the text is "`<title>` · agent 已退出". A Chat cleared with `/clear` gets no text and does not advance the queue.
+
+An in-progress reply card updates live by default. After you press **改为手动刷新**, the card is written only when it is created, when you press **刷新**, when you switch the mode, and when the turn ends, and it carries the note "手动刷新：点“刷新”更新画面，本轮结束时自动更新。". The mode applies to every terminal and Chat, is saved, and survives a restart; press **改为实时刷新** to switch back. The "需要处理" card and the completion text are not affected. Pressing **刷新** on an old card after its turn ended shows "这一轮已结束，卡上是最终内容".
 
 ### Targets you are not bound to
 

@@ -76,6 +76,8 @@ const SHARED_STATE_FIELDS = {
   // 旧的状态文件没有这个字段；缺省就是空的，不算损坏。
   inFlight: z.record(z.string(), queuedSchema).default({}),
   sendBehavior: z.enum(["steer", "interrupt", "queue"]),
+  // 旧的状态文件没有这个字段：缺省是实时刷新。
+  liveRefresh: z.boolean().default(true),
   shellJobs: z.array(shellJobSchema),
   shellPending: pendingShellSchema.nullable(),
   deliveries: z.record(z.string(), deliverySchema),
@@ -114,6 +116,7 @@ function trimState(state: PersistedState): PersistedState {
     queue: state.queue,
     inFlight: state.inFlight,
     sendBehavior: state.sendBehavior,
+    liveRefresh: state.liveRefresh,
     shellJobs: state.shellJobs.slice(-SHELL_JOB_LIMIT),
     shellPending: state.shellPending,
     deliveries: takeNewestRecord(state.deliveries),

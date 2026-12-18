@@ -157,13 +157,13 @@ describe("live replies: 回复卡与完成提醒 (A4)", () => {
     t.live.markSent(scope);
     await cycle(t, done("SHORT"));
     expect(JSON.stringify(t.feishu.sendCard.mock.calls.at(-1)![1])).toContain("SHORT");
-    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", `${TITLE} · 已完成`);
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
     expect(t.settled).toHaveBeenCalledTimes(1);
 
     // 桌面端刷新了 done 的时间（例如 Codex 的 /clear）：没有未观察到的发送，不算轮次结束。
     await cycle(t, done(null, 30_000));
     for (let i = 0; i < 3; i++) await cycle(t);
-    expect(t.feishu.sendText).toHaveBeenCalledTimes(1);
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
     expect(t.settled).toHaveBeenCalledTimes(1);
     t.live.close();
   });
@@ -359,7 +359,7 @@ describe("live replies: 已发出但快照没观察到", () => {
     expect(t.live.isBusy(scope)).toBe(true);
 
     await cycle(t);
-    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", `${TITLE} · 已完成`);
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
     expect(JSON.stringify(t.feishu.sendCard.mock.calls.at(-1)![1])).toContain("ANSWER");
     expect(t.settled).toHaveBeenCalledTimes(1);
     expect(t.live.isBusy(scope)).toBe(false);
@@ -387,9 +387,9 @@ describe("live replies: 已发出但快照没观察到", () => {
     await cycle(t, done("ANSWER", NOW + 500));
     for (let i = 0; i < 6; i++) await cycle(t);
     // 时间更新了：按原来的规则收尾（正文和进行中见到的一样，所以先等满回填的 3 个周期），只提醒一次。
-    expect(t.feishu.sendText).toHaveBeenCalledExactlyOnceWith("c", `${TITLE} · 已完成`);
+    expect(t.feishu.sendText).not.toHaveBeenCalled();
     expect(t.settled).toHaveBeenCalledTimes(1);
-    expect(t.feishu.sendText).toHaveBeenCalledTimes(1);
+    expect(t.feishu.sendCard).toHaveBeenCalledTimes(1);
     expect(t.settled).toHaveBeenCalledTimes(1);
     t.live.close();
   });

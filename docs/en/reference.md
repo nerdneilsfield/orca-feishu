@@ -66,7 +66,7 @@ A command with extra arguments gets a usage reply, for example "用法：/help",
 
 ## Cards and buttons
 
-All cards come from the bot and use Feishu card schema 2.0. A navigation row at the bottom of most cards has **选择终端**, **总览**, **状态**, **历史** and **命令说明** (the card's own entry is left out; on the command list card the last button is **帮助**).
+Most cards use a two-column menu. Tap **返回帮助** to return to the main menu, or **刷新** to update the current view.
 
 ### Picking
 
@@ -103,7 +103,7 @@ Terminal keys are sent to the terminal as they are. Before each key, orca-feishu
 
 An old Chat approval or question card can carry these notes: "这个请求已经在别处处理了。", "请求已更新，请看最新的卡。", "Chat 会话已不在。", "会话已切换。". Toasts after a click: "已允许", "已拒绝", "已回答：<option>", "这个请求已经处理过了", "请求已更新，请看最新的卡", "卡片已过期，请看最新的卡", "发送失败，请稍后重试". For **取消**: "已取消这一轮", "这一轮已经结束了", "取消失败，请稍后重试".
 
-When a turn ends, the bot also sends a short text, "`<title>` · 已完成"; for a cancelled or failed Chat turn it says "已取消" or "失败". If the reply card could not be updated, the text carries the answer. When the agent quits, the text is "`<title>` · agent 已退出". A Chat cleared with `/clear` gets no text and does not advance the queue.
+When a turn ends by updating an existing card, the bot also sends a short text, "`<title>` · 已完成"; for a cancelled or failed Chat turn it says "已取消" or "失败". If the reply card could not be updated, the text carries the answer. When the agent quits, the text is "`<title>` · agent 已退出". A Chat cleared with `/clear` gets no text and does not advance the queue.
 
 An in-progress reply card updates live by default. After you press **改为手动刷新**, the card is written only when it is created, when you press **刷新**, when you switch the mode, and when the turn ends, and it carries the note "手动刷新：点“刷新”更新画面，本轮结束时自动更新。". The mode applies to every terminal and Chat, is saved, and survives a restart; press **改为实时刷新** to switch back. The "需要处理" card and the completion text are not affected. Pressing **刷新** on an old card after its turn ended shows "这一轮已结束，卡上是最终内容".
 

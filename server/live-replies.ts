@@ -361,6 +361,7 @@ export function createLiveReplies(deps: {
   /** 写最终卡；写不成就把正文并进提醒。reminder 为 null 表示不另发提醒（/clear）。调用方负责 onTurnSettled。 */
   async function writeFinalCard(s: BindingScope, t: CardTurn | null, view: ReplyView, reminder: string | null): Promise<void> {
     const v = version;
+    let updating = false;
     let finalized = false;
     try {
       // 上一次进展写卡可能永远不返回；不能让收尾通知跟着一起消失。
@@ -369,6 +370,7 @@ export function createLiveReplies(deps: {
       const card = cards.reply(view);
       if (t?.creationFailed) throw new Error("progress card failed");
       if (t?.messageId) {
+        updating = true;
         const sent = await bounded(feishu.updateCard(t.messageId, card));
         if (sent instanceof WriteTimeout) throw new Error("update timed out");
       } else {
@@ -378,7 +380,8 @@ export function createLiveReplies(deps: {
       }
       finalized = true;
     } catch { /* 只有卡片操作失败，才把正文并进提醒。 */ }
-    if (!valid(v) || reminder === null) return;
+    // 新发的最终卡自身就会通知；更新已有进度卡时仍需单独提醒。
+    if (!valid(v) || reminder === null || (finalized && !updating)) return;
     try {
       await bounded(feishu.sendText(s.chatId, finalized ? reminder : `${reminder}${view.text ? `\n${view.text}` : ""}`));
     } catch { /* 至多试一次，包括这条短提醒。 */ }
@@ -501,12 +504,13 @@ export function createLiveReplies(deps: {
   }
 
   function chatReplyView(branch: ChatBranch, view: ChatTurnView, startedAt: number, phase: string): ReplyView {
+    const text = chatAssistantText(view);
     return {
       title: chatTitle(branch),
       phase,
       updatedAt: now(),
       startedAt,
-      text: excerpt(chatAssistantText(view), FINAL_TEXT_LIMIT),
+      text: text.length > FINAL_TEXT_LIMIT ? "（前文省略）\n" + text.slice(-FINAL_TEXT_LIMIT) : text,
       incomplete: false,
       tool: null,
       tools: chatTools(view),

@@ -32,7 +32,13 @@ function collectButtons(card: Record<string, unknown>): Array<Record<string, unk
 }
 
 /** 飞书 2.0 回调值在 behaviors 里；按钮顶层 value 不会回到 card.action.trigger。 */
-function callbackValue(button: Record<string, unknown>): Record<string, unknown> {
+function callbackValue(button: Record<string, unknown>) {
+  const { revision, ...value } = rawValue(button);
+  expect(typeof revision).toBe("string");
+  return value;
+}
+
+function rawValue(button: Record<string, unknown>): Record<string, unknown> {
   const behaviors = button["behaviors"] as Array<Record<string, unknown>>;
   return (behaviors.find((b) => b["type"] === "callback")?.["value"] ?? {}) as Record<string, unknown>;
 }
@@ -328,12 +334,26 @@ describe("回复卡", () => {
     });
     expect(blocks(card)).toEqual([
       "**修复登录回调丢失**",
-      "工具：Bash · sleep 25; echo T1-LONG",
+
       "```\n  125 egg\n  ⎿  running\n```",
       "已用时间：1 分钟",
       "最近更新：2 分钟前",
     ]);
+    expect(card.body).toMatchObject({ elements: expect.arrayContaining([
+      expect.objectContaining({ tag: "collapsible_panel", expanded: false,
+        elements: [{ tag: "markdown", content: "工具：Bash · sleep 25; echo T1-LONG" }] }),
+    ]) });
     expect(header(card)).toEqual({ title: "Orca · 正在使用工具", template: "blue" });
+  });
+
+  test("长输出实时显示最新内容，完成后从头阅读", () => {
+    const text = "开头" + "中".repeat(2000) + "末尾";
+    const reply = (phase: "处理中" | "已完成") => builders.reply({
+      title: "Chat", phase, text, startedAt: null, updatedAt: NOW, tool: null, screen: null, incomplete: false,
+    });
+    expect(blocks(reply("处理中"))[1]).toMatch(/末尾$/);
+    expect(blocks(reply("已完成"))[1]).toMatch(/^开头/);
+    expect(JSON.stringify(reply("已完成"))).toContain("末尾");
   });
 
   test("还没读到画面时说等待画面；有原因时跟在标题后面", () => {
@@ -435,12 +455,20 @@ describe("历史、帮助、当前终端", () => {
     expect(collectButtons(rpc).map(callbackValue).filter((v) => v["action"] === "history_page")).toEqual([{ latest: true, action: "history_page" }]);
   });
 
+  test("同卡重新渲染后 SDK 前 128 字符内的去重键变化", () => {
+    const key = () => JSON.stringify(rawValue(collectButtons(builders.help({ commands: false }))[0]!)).slice(0, 128);
+    expect(key()).toMatch(/^\{"revision":/);
+    expect(key()).not.toBe(key());
+  });
+
   test("帮助卡的命令说明和本地导航", () => {
     expect(collectButtons(builders.help({ commands: false })).map(callbackValue)).toEqual([
       { action: "navigate", destination: "sessions" },
-      { action: "navigate", destination: "overview" },
       { action: "navigate", destination: "status" },
       { action: "navigate", destination: "history" },
+      { action: "navigate", destination: "queue" },
+      { action: "navigate", destination: "behavior" },
+      { action: "navigate", destination: "overview" },
       { action: "navigate", destination: "commands" },
     ]);
     const commands = blocks(builders.help({ commands: true })).find((c) => c.includes("/history more"))!;
@@ -608,7 +636,7 @@ describe("Chat 卡片", () => {
   test("Chat 回复卡的取消按钮：value 是 chat_cancel + token", () => {
     const card = builders.reply({ title: "My Chat", phase: "处理中", updatedAt: 1000, startedAt: 0, text: "部分", incomplete: false, tool: null, tools: [{ name: "Bash", status: "running" }], screen: null, cancelToken: "d".repeat(16) });
     expect(collectButtons(card).map(callbackValue).find((v) => v["action"] === "chat_cancel")).toEqual({ action: "chat_cancel", t: "d".repeat(16) });
-    expect(collectMarkdown(card)).toContain("工具：Bash（running）");
+    expect(JSON.stringify(card)).toContain("工具：Bash（running）");
     expect(collectMarkdown(card)).toContain("部分");
   });
 });

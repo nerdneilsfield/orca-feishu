@@ -261,8 +261,11 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return { toast: { type, content } };
   }
 
-  // 发出新的选择卡：revision +1，记录新 pickerMessageId。本条触发文本不转发。
-  async function sendPicker(chatId: string, page = 0): Promise<void> {
+  // 文本命令新发卡，按钮回调复用原消息。
+  const sendCard = feishu.sendCard.bind(feishu);
+  type ShowCard = typeof sendCard;
+
+  async function sendPicker(chatId: string, page = 0, show: ShowCard = sendCard): Promise<void> {
     if (switching) {
       await safeSendText(chatId, "切换中，请稍后选择终端。");
       return;
@@ -281,7 +284,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     });
     let messageId: string;
     try {
-      messageId = await feishu.sendCard(chatId, card);
+      messageId = await show(chatId, card);
     } catch (err) {
       logErr(`sendCard to ${short(chatId)}`, err);
       return;
@@ -303,60 +306,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
   }
 
-  /**
-   * 第二层：展开某个 workspace 下的终端。要点一次 CLI（terminal list），
-   * 所以在后台跑，不在 3 秒的卡片回调里等它。
-   */
-  async function sendSessionPicker(chatId: string, workspaceId: string, messageId: string, rev: number): Promise<void> {
-    let terminals: TerminalSummary[];
-    const workspace = orca.isReady() ? orca.listWorkspaces().find((w) => w.id === workspaceId) ?? null : null;
-    if (!workspace) {
-      await safeSendText(chatId, orca.isReady() ? "这个 workspace 已不可用，请重新打开选择卡。" : "Orca 未连接，读不了终端列表，请稍后刷新。");
-      return;
-    }
-    try {
-      terminals = await orca.listTerminals(workspaceId);
-    } catch (err) {
-      logErr("listTerminals", err);
-      await safeSendText(chatId, "终端列表读取失败，请稍后刷新。");
-      return;
-    }
-    if (closed) return;
-    terminalRefs = new Map(terminals.flatMap((t) => (t.handle ? [[t.paneKey, { worktreeId: workspaceId, paneKey: t.paneKey, handle: t.handle }] as const] : [])));
-    const bound = state.binding?.target ?? null;
-    // 先画卡再记层级：层级落盘即代表这次绘制已经结束（成功或失败），
-    // 否则「刷新留在原层」可能和用户眼前那张卡不一致。
-    await paintSessionCard(
-      nextCardEpoch(),
-      messageId,
-      cards.sessionPicker({
-        workspace,
-        terminals,
-        chats: workspace.chats,
-        pickerRevision: rev,
-        currentPaneKey: bound?.kind === "terminal" ? bound.paneKey : null,
-        currentChatSessionId: bound?.kind === "chat" ? bound.sessionId : null,
-        connected: true,
-        truncated: orca.truncated(),
-      }),
-      generation,
-    );
-    if (state.binding && state.binding.pickerMessageId === messageId) {
-      state.binding = { ...state.binding, pickerWorkspaceId: workspaceId };
-      try {
-        await enqueueSave();
-      } catch (err) {
-        logErr("save picker level", err);
-      }
-    }
-  }
-
-  async function sendNavigationCard(chatId: string, card: FeishuCard, expectedGeneration = generation): Promise<void> {
-    if (closed || expectedGeneration !== generation) return;
-    const messageId = await feishu.sendCard(chatId, card);
-  }
-
-  async function sendStatus(chatId: string): Promise<void> {
+  async function sendStatus(chatId: string, show: ShowCard): Promise<void> {
     const scope = currentScope();
     if (!scope) {
       await safeSendText(chatId, switching ? "切换中，请稍后查询状态。" : "当前未绑定终端，请先选择终端。");
@@ -374,7 +324,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           await safeSendText(chatId, "这个 Chat 会话不在快照里（可能刚建还没用过，或被隐藏）。");
           return;
         }
-        await sendNavigationCard(chatId, cards.chatCurrent({ chat, workspace: workspaceOf(scope), availability: orca.chatAvailabilityCached() }), scope.generation);
+        await show(chatId, cards.chatCurrent({ chat, workspace: workspaceOf(scope), availability: orca.chatAvailabilityCached() }));
         return;
       }
       const terminal = await verifyBound(scope);
@@ -387,7 +337,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         await safeSendText(chatId, "当前终端不可用（不存在或已关闭），请重新选择终端。");
         return;
       }
-      await sendNavigationCard(chatId, cards.current({ terminal, workspace: workspaceOf(scope) }), scope.generation);
+      await show(chatId, cards.current({ terminal, workspace: workspaceOf(scope) }));
     } catch (err) {
       logErr("read status", err);
       if (isCurrentScope(scope)) await safeSendText(chatId, "状态读取失败，请稍后重试。");
@@ -398,7 +348,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     return orca.listWorkspaces().find((w) => w.id === scope.target.worktreeId) ?? null;
   }
 
-  function sendHistory(chatId: string, more: boolean): Promise<void> {
+  function sendHistory(chatId: string, more: boolean, show: ShowCard = sendCard): Promise<void> {
     const requestedGeneration = generation;
     const work = historyChain.then(async () => {
       if (closed || requestedGeneration !== generation) return;
@@ -435,7 +385,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
           // 接口可用时走 RPC 往前翻；不可用时 readChatHistoryPage 自己回退 CLI 的 agent read。
           const page = await readChatHistoryPage(orca, scope.target.sessionId, more ? history!.chatPosition : null);
           if (!isCurrentScope(scope)) return;
-          await feishu.sendCard(chatId, cards.chatHistory({
+          await show(chatId, cards.chatHistory({
             chat: chatSummaryOf(orca, scope.target.sessionId) ?? startingChat(scope.target, null),
             workspace: workspaceOf(scope), messages: page.messages, hasOlder: page.hasOlder, via: page.position.source,
           }));
@@ -452,7 +402,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         // 读不到对话记录时 readHistory 自己退回终端画面，不算失败。
         const page = await readHistory(orca, terminal, more ? history!.position : null);
         if (!isCurrentScope(scope)) return;
-        await feishu.sendCard(chatId, cards.history({
+        await show(chatId, cards.history({
           terminal, workspace: workspaceOf(scope), messages: page.messages, hasOlder: page.hasOlder, screen: page.screen,
         }));
         if (!isCurrentScope(scope)) return;
@@ -666,18 +616,18 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   };
 
   /** /behavior 切换忙时处置方式；/queue 查看或清空队列。都是本地命令，不产生 agent turn。 */
-  async function handleQueueCommands(chatId: string, command: "/behavior" | "/queue", args: string[]): Promise<void> {
+  async function handleQueueCommands(chatId: string, command: "/behavior" | "/queue", args: string[], respond = safeSendText): Promise<void> {
     if (command === "/behavior") {
       if (args.length === 0) {
         const lines = (Object.keys(BEHAVIOR_LABEL) as SendBehavior[])
           .map((k) => `${k === state.sendBehavior ? "**→**" : "　"} \`${k}\` ${BEHAVIOR_LABEL[k]}`)
           .join("\n");
-        await safeSendText(chatId, `忙时新消息的处理方式：\n${lines}\n\n用 /behavior queue|steer|interrupt 切换。`);
+        await respond(chatId, `忙时新消息的处理方式：\n${lines}\n\n用 /behavior queue|steer|interrupt 切换。`);
         return;
       }
       const value = args[0];
       if (value !== "queue" && value !== "steer" && value !== "interrupt") {
-        await safeSendText(chatId, "用法：/behavior queue|steer|interrupt");
+        await respond(chatId, "用法：/behavior queue|steer|interrupt");
         return;
       }
       state.sendBehavior = value;
@@ -686,13 +636,13 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       } catch (err) {
         logErr("save send behavior", err);
       }
-      await safeSendText(chatId, `已切换为：${BEHAVIOR_LABEL[value]}`);
+      await respond(chatId, `已切换为：${BEHAVIOR_LABEL[value]}`);
       return;
     }
 
     const key = state.binding?.target ? targetKey(state.binding.target) : null;
     if (!key) {
-      await safeSendText(chatId, "当前未绑定终端，没有队列。");
+      await respond(chatId, "当前未绑定终端，没有队列。");
       return;
     }
     if (args[0] === "clear") {
@@ -703,22 +653,22 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       } catch (err) {
         logErr("save queue clear", err);
       }
-      await safeSendText(chatId, `已清空 ${removed} 条排队消息。`);
+      await respond(chatId, `已清空 ${removed} 条排队消息。`);
       return;
     }
     if (args.length > 0) {
-      await safeSendText(chatId, "用法：/queue 或 /queue clear");
+      await respond(chatId, "用法：/queue 或 /queue clear");
       return;
     }
     const queue = state.queue[key] ?? [];
     if (queue.length === 0) {
-      await safeSendText(chatId, `队列为空。当前方式：${BEHAVIOR_LABEL[state.sendBehavior]}`);
+      await respond(chatId, `队列为空。当前方式：${BEHAVIOR_LABEL[state.sendBehavior]}`);
       return;
     }
     const lines = queue
       .map((q, i) => `${i + 1}. ${q.text.replace(/\s+/g, " ").slice(0, 80)}`)
       .join("\n");
-    await safeSendText(chatId, `排队中 ${queue.length} 条（本轮结束后逐条发送）：\n${lines}\n\n用 /queue clear 清空。`);
+    await respond(chatId, `排队中 ${queue.length} 条（本轮结束后逐条发送）：\n${lines}\n\n用 /queue clear 清空。`);
   }
 
   async function enqueueMessage(key: string, text: string): Promise<{ ok: true; depth: number } | { ok: false; reason: "full" }> {
@@ -955,7 +905,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
   }
 
   /** 状态页：只读，不改绑定。Orca、宿主机、终端三层一起看。 */
-  async function sendOverview(chatId: string): Promise<void> {
+  async function sendOverview(chatId: string, show: ShowCard): Promise<void> {
     const expectedGeneration = generation;
     let status: StatusSnapshot;
     try {
@@ -967,7 +917,7 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     }
     if (closed || expectedGeneration !== generation) return;
     const bound = state.binding?.target ?? null;
-    await sendNavigationCard(
+    await show(
       chatId,
       cards.overview({
         workspaces: orca.listWorkspaces(),
@@ -978,18 +928,24 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         chatAvailability: orca.chatAvailabilityCached(),
         status,
       }),
-      expectedGeneration,
     );
   }
 
-  async function navigate(chatId: string, destination: "sessions" | "status" | "overview" | "history" | "help" | "commands"): Promise<void> {
+  async function navigate(chatId: string, destination: Extract<CardAction, { action: "navigate" }>["destination"], show: ShowCard = sendCard): Promise<void> {
     switch (destination) {
-      case "sessions": return sendPicker(chatId);
-      case "overview": return sendOverview(chatId);
-      case "status": return sendStatus(chatId);
-      case "history": return sendHistory(chatId, false);
+      case "sessions": return sendPicker(chatId, 0, show);
+      case "overview": return sendOverview(chatId, show);
+      case "status": return sendStatus(chatId, show);
+      case "history": return sendHistory(chatId, false, show);
+      case "queue":
+      case "behavior":
+        return handleQueueCommands(chatId, destination === "queue" ? "/queue" : "/behavior", [], async (id, text) => {
+          await show(id, cards.help({ commands: false, detail: {
+            title: destination === "queue" ? "消息队列" : "忙时处理", text, destination,
+          } }));
+        });
       case "help":
-      case "commands": return sendNavigationCard(chatId, cards.help({ commands: destination === "commands" }));
+      case "commands": await show(chatId, cards.help({ commands: destination === "commands" }));
     }
   }
 
@@ -1936,63 +1892,28 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
       : `没能创建 workspace（${detailLine(result.detail)}）。`);
   }
 
-  async function handlePickerRefresh(evt: IncomingCardAction, rev: number, page: number): Promise<CardResponse> {
-    if (switching) return toast("loading", "正在切换，请稍候");
+  async function openPickerLevel(evt: IncomingCardAction, workspaceId: string | null, page: number, show: ShowCard): Promise<void> {
     const binding = state.binding;
-    if (!binding || binding.chatId !== evt.chatId) {
-      return toast("warning", "卡片已过期，请重新打开");
-    }
-    // 列表查询和卡片更新都是网络调用。卡片回调必须在 3 秒内返回，
-    // 所以这里只做同步校验，耗时工作放后台。
-    const chatId = binding.chatId;
-    const pickerRevision = binding.pickerRevision;
-    const currentPaneKey = binding.target?.kind === "terminal" ? binding.target.paneKey : null;
-    const currentChatSessionId = binding.target?.kind === "chat" ? binding.target.sessionId : null;
+    if (!binding) return;
+    if (!workspaceId) return sendPicker(evt.chatId, page, show);
+    const workspace = orca.isReady() && orca.listWorkspaces().find(w => w.id === workspaceId);
+    if (!workspace) return sendPicker(evt.chatId, 0, show);
+    const epoch = nextCardEpoch();
     const expectedGeneration = generation;
-    const cardEpoch = nextCardEpoch();
-    runBackground(
-      (async () => {
-        const connected = orca.isReady();
-        // 刷新留在用户当前那一层：在终端列表里点刷新不该被弹回 workspace 列表。
-        const openWorkspaceId = state.binding?.pickerWorkspaceId ?? null;
-        let open: { workspace: WorkspaceSummary; terminals: TerminalSummary[] } | null = null;
-        if (connected && openWorkspaceId) {
-          const workspace = orca.listWorkspaces().find((w) => w.id === openWorkspaceId);
-          if (workspace) {
-            try {
-              open = { workspace, terminals: await orca.listTerminals(openWorkspaceId) };
-            } catch (err) {
-              logErr("listTerminals", err);
-            }
-          }
-        }
-        if (closed || generation !== expectedGeneration) return;
-        try {
-          if (open) {
-            const openWorktreeId = open.workspace.id;
-            terminalRefs = new Map(open.terminals.flatMap((t) => (t.handle ? [[t.paneKey, { worktreeId: openWorktreeId, paneKey: t.paneKey, handle: t.handle }] as const] : [])));
-            await paintSessionCard(cardEpoch, evt.messageId, cards.sessionPicker({
-              workspace: open.workspace, terminals: open.terminals, chats: open.workspace.chats,
-              pickerRevision, currentPaneKey, currentChatSessionId, connected, truncated: orca.truncated(),
-            }), expectedGeneration);
-          } else {
-            await paintSessionCard(cardEpoch, evt.messageId, cards.workspacePicker({
-              workspaces: connected ? orca.listWorkspaces() : [],
-              page,
-              pickerRevision,
-              currentWorktreeId: state.binding?.target?.worktreeId ?? null,
-              connected,
-              truncated: orca.truncated(),
-            }), expectedGeneration);
-          }
-        } catch (err) {
-          logErr(`updateCard ${short(evt.messageId)}`, err);
-          await safeSendText(chatId, "刷新失败：卡片更新失败");
-        }
-      })(),
-      "refresh_picker",
-    );
-    return toast("loading", "正在刷新…");
+    const terminals = await orca.listTerminals(workspaceId);
+    if (closed || generation !== expectedGeneration || epoch !== sessionCardEpoch) return;
+    terminalRefs = new Map(terminals.flatMap(t => t.handle ? [[t.paneKey, { worktreeId: workspaceId, paneKey: t.paneKey, handle: t.handle }] as const] : []));
+    const bound = binding.target;
+    await show(evt.chatId, cards.sessionPicker({
+      workspace, terminals, chats: workspace.chats, pickerRevision: binding.pickerRevision,
+      currentPaneKey: bound?.kind === "terminal" ? bound.paneKey : null,
+      currentChatSessionId: bound?.kind === "chat" ? bound.sessionId : null,
+      connected: true, truncated: orca.truncated(),
+    }));
+    if (binding.pickerWorkspaceId !== workspaceId || binding.pickerMessageId !== evt.messageId) {
+      state.binding = { ...binding, pickerMessageId: evt.messageId, pickerWorkspaceId: workspaceId };
+      await enqueueSave();
+    }
   }
 
   /** 需要处理卡上的按键。发键之前重新核对终端，旧卡上的按键不能落到新的提示或 shell 里。 */
@@ -2053,28 +1974,33 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
     if (closed) return toast("error", "服务已关闭");
     const action = evt.action;
     switch (action.action) {
-      case "navigate": {
-        runBackground(navigate(evt.chatId, action.destination), "navigate");
-        return toast("loading", "正在打开…");
-      }
+      case "navigate":
       case "history_page":
-        runBackground(sendHistory(evt.chatId, !action.latest), "history_page");
-        return toast("loading", "正在读取历史…");
-      case "select_workspace": {
-        const binding = state.binding;
-        if (!binding || binding.chatId !== evt.chatId) {
-          return toast("warning", "卡片已过期，请重新打开");
-        }
-        runBackground(sendSessionPicker(evt.chatId, action.workspaceId, evt.messageId, action.pickerRevision), "select_workspace");
-        return toast("loading", "正在打开…");
-      }
+      case "select_workspace":
+      case "refresh_agents":
+      case "page_agents":
       case "back_workspaces": {
-        const binding = state.binding;
-        if (!binding || binding.chatId !== evt.chatId) {
-          return toast("warning", "卡片已过期，请重新打开");
+        const epoch = nextCardEpoch();
+        const response = toast("success", "已更新");
+        const show: ShowCard = async (_, data) => {
+          response.card = { type: "raw", data };
+          return evt.messageId;
+        };
+        if (action.action === "navigate") {
+          await navigate(evt.chatId, action.destination, show);
+          if (action.destination !== "sessions" && epoch !== sessionCardEpoch) return toast("info", "页面已切换");
+        } else if (action.action === "history_page") {
+          await sendHistory(evt.chatId, !action.latest, show);
+          if (epoch !== sessionCardEpoch) return toast("info", "页面已切换");
+        } else {
+          const binding = state.binding;
+          if (!binding || binding.chatId !== evt.chatId) return toast("warning", "卡片已过期，请重新打开");
+          if (switching) return toast("loading", "正在切换，请稍候");
+          const workspaceId = action.action === "select_workspace" ? action.workspaceId
+            : action.action === "refresh_agents" ? action.workspaceId ?? binding.pickerWorkspaceId : null;
+          await openPickerLevel(evt, workspaceId, action.action === "page_agents" ? action.page : 0, show);
         }
-        runBackground(sendPicker(evt.chatId), "back_workspaces");
-        return toast("loading", "正在返回…");
+        return response.card ? response : toast("info", "未更新");
       }
       case "select_terminal":
         return handleSelect(evt, action);
@@ -2135,10 +2061,6 @@ export async function createSession(deps: SessionDeps): Promise<SessionControlle
         return handleShellConfirm(evt, action.id, true);
       case "shell_cancel":
         return handleShellConfirm(evt, action.id, false);
-      case "refresh_agents":
-        return handlePickerRefresh(evt, action.pickerRevision, 0);
-      case "page_agents":
-        return handlePickerRefresh(evt, action.pickerRevision, action.page);
     }
   }
 

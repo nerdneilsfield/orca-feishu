@@ -8,6 +8,10 @@ The bot's replies and button labels are in Chinese. This guide quotes them exact
 
 Two terms come up repeatedly. The **target** is the one terminal or Chat the chat is bound to; the plain text you send goes to it. The **reply card** is the card the bot keeps for each turn and updates while the agent works.
 
+## Quick menu
+
+Send `/help` and tap **选择终端 / Chat**. Expand a workspace, select a target, or tap **返回 workspace**. Use **返回帮助** for status, history, queue and busy-message settings. Navigation and refresh reuse the card. If you see **正在处理…**, wait for the update. Tap a collapsed section to see tool details or more output.
+
 ## Pick a workspace and a session
 
 Send `/sessions`, or send any text while nothing is bound. The bot answers with a card titled "Orca · 选择 workspace".
@@ -31,11 +35,11 @@ The bot then sends the reply card for the turn and updates it at most once a sec
 - Terminal mode: the card shows the terminal title, the tool in use, the last 20 lines of the screen and the elapsed time. The header reads "Orca · 处理中", "Orca · 正在使用工具" or "Orca · 等待处理". The answer does not appear word by word; it shows when the turn ends.
 - Chat mode: the card shows the assistant text so far, the last 5 tool calls and the elapsed time. The header reads "Orca · 处理中" or "Orca · 等待处理", and the card has a **取消** button.
 
-When the turn ends, the header becomes "Orca · 已完成" and the card shows the final answer. The bot also sends a text message, "`<title>` · 已完成". If a Chat turn was cancelled or failed, the header and the message say "已取消" or "失败".
+When the turn ends, the header becomes "Orca · 已完成" and the card shows the final answer. If an existing card is updated, the bot also sends a text message, "`<title>` · 已完成". If a Chat turn was cancelled or failed, the header and the message say "已取消" or "失败".
 
 When a Chat turn ends with no text, the card says "已结束，正文请看 /history。".
 
-Selecting a Chat does not replay anything. The turn that had already ended is not announced. A turn that was already running when you selected the Chat gets no reply card while it runs; when it ends you get one card with the answer and the usual message. The same applies to the Chat that was bound before a restart.
+Selecting a Chat does not replay anything. The turn that had already ended is not announced. A turn that was already running when you selected the Chat gets no reply card while it runs; when it ends you get one card with the answer. The same applies to the Chat that was bound before a restart.
 
 ## Send a message while the agent is busy
 
